@@ -28,6 +28,7 @@
 #include "qemu/mprotect.h"
 #include "qemu/memalign.h"
 #include "qemu/cacheinfo.h"
+#include "qemu/error-report.h"
 #include "qemu/qtree.h"
 #include "qapi/error.h"
 #include "tcg/tcg.h"
@@ -45,6 +46,11 @@
 #define PROT_READ   1
 #define PROT_WRITE  2
 #define PROT_EXEC   4
+#ifdef CONFIG_TCG_INTERPRETER
+#define TCG_WIN_PROTECT PAGE_READWRITE
+#else
+#define TCG_WIN_PROTECT PAGE_EXECUTE_READWRITE
+#endif
 #endif
 
 struct tcg_region_tree {
@@ -367,6 +373,18 @@ static bool tcg_region_alloc__locked(TCGContext *s)
     if (region.current == region.n) {
         return true;
     }
+#ifdef _WIN32
+    /*
+     * x64 的代码和 TB 描述符从区域两端相向增长。分配区域时一次提交两端，
+     * 避免在每个 TB 的生成路径上插入检查，并保留相邻的未提交保护页。
+     */
+    void *start, *end;
+    tcg_region_bounds(region.current, &start, &end);
+    if (!VirtualAlloc(start, end - start, MEM_COMMIT, TCG_WIN_PROTECT)) {
+        /* 新区域提交失败时复用现有的缓存耗尽处理，不能向未提交页写入。 */
+        return true;
+    }
+#endif
     tcg_region_assign(s, region.current);
     region.current++;
     return false;
@@ -398,6 +416,12 @@ bool tcg_region_alloc(TCGContext *s)
 static void tcg_region_initial_alloc__locked(TCGContext *s)
 {
     bool err = tcg_region_alloc__locked(s);
+#ifdef _WIN32
+    if (err) {
+        error_setg_win32(&error_fatal, GetLastError(),
+                         "commit initial TCG region %zu", region.current);
+    }
+#endif
     assert(!err);
 }
 
@@ -414,9 +438,23 @@ void tcg_region_reset_all(void)
     unsigned int n_ctxs = qatomic_read(&tcg_cur_ctxs);
     unsigned int i;
 
+    /* 销毁树节点仍需读取旧区域内的跳转锁，必须在归还页面前完成。 */
+    tcg_region_tree_reset_all();
     qemu_mutex_lock(&region.lock);
 #if defined(SINAPIS_SHADOW_PROBE) && !defined(CONFIG_PLUGIN)
     sinapis_fault_sites_reset();
+#endif
+#ifdef _WIN32
+    /* 保留序言和各线程即将重用的区域。整段归还包括本来就未提交的保护页。 */
+    size_t keep = MAX(n_ctxs, 1u);
+    if (region.current > keep) {
+        void *tail = region.start_aligned + keep * region.stride;
+        size_t bytes = region.start_aligned + region.total_size - tail;
+        if (!VirtualFree(tail, bytes, MEM_DECOMMIT)) {
+            warn_report_once("TCG region decommit failed (Windows error %lu)",
+                             GetLastError());
+        }
+    }
 #endif
     region.current = 0;
     region.agg_size_full = 0;
@@ -426,8 +464,6 @@ void tcg_region_reset_all(void)
         tcg_region_initial_alloc__locked(s);
     }
     qemu_mutex_unlock(&region.lock);
-
-    tcg_region_tree_reset_all();
 }
 
 static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
@@ -493,18 +529,19 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         return -1;
     }
 
-    buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT,
-                             PAGE_EXECUTE_READWRITE);
+    /* 保留连续地址以满足直接跳转的距离约束，未使用的区域不占提交额度。 */
+    buf = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
     if (buf == NULL) {
         error_setg_win32(errp, GetLastError(),
                          "allocate %zu bytes for jit buffer", size);
-        return false;
+        return -1;
     }
 
     region.start_aligned = buf;
     region.total_size = size;
 
-    return PROT_READ | PROT_WRITE | PROT_EXEC;
+    return TCG_WIN_PROTECT == PAGE_READWRITE ? PROT_READ | PROT_WRITE :
+           PROT_READ | PROT_WRITE | PROT_EXEC;
 }
 #else
 static int alloc_code_gen_buffer_anon(size_t size, int prot,
@@ -800,10 +837,12 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
                                  "mprotect of jit buffer");
             }
         }
+#ifndef _WIN32
         if (have_prot != 0) {
             /* Guard pages are nice for bug detection but are not essential. */
             (void)qemu_mprotect_none(end, page_size);
         }
+#endif
     }
 
     tcg_region_trees_init();
