@@ -21,6 +21,9 @@ typedef struct FastQVMProfile {
     uint64_t translations;
     uint64_t translate_ns;
     uint64_t code_bytes;
+    uint64_t duplicates;
+    uint64_t rebuilt;
+    uint64_t temporary;
 } FastQVMProfile;
 
 extern __thread FastQVMProfile *fastqvm_profile;

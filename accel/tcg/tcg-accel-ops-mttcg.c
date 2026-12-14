@@ -65,9 +65,11 @@ static void sample_vcpu(FastQVMProfile *p)
         cpu_us = ((((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
                   (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime)) / 10;
         fprintf(stderr, "fqcpu %" PRId64 " %lu %d %" PRIx64 " %" PRIu64
-                " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
+                " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u"
+                " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
                 stamp, GetCurrentProcessId(), index, pc, cpu_us, p->translations,
-                p->translate_ns, p->code_bytes, flush, invalid);
+                p->translate_ns, p->code_bytes, flush, invalid,
+                p->duplicates, p->rebuilt, p->temporary);
     }
     bql_lock();
     schedule_probe(p);

@@ -916,6 +916,7 @@ static inline TranslationBlock *generate_tb(CPUState *cpu, TCGTBCPUState s)
         p->translate_ns += get_clock() - start;
         p->translations++;
         p->code_bytes += tb->tc.size;
+        p->temporary += tb_page_addr0(tb) == -1;
         return tb;
     }
 #endif

@@ -35,6 +35,13 @@
 #include "internal-common.h"
 #include "system/runstate.h"
 
+#ifdef _WIN32
+#include "qemu/rcu.h"
+#include "tcg-accel-ops-mttcg.h"
+/* 只在诊断时保留本轮已失效的键。复用 TB 自身，避免复制整个翻译缓存。 */
+static struct qht invalidated_tbs;
+static bool track_invalidations;
+#endif
 
 /* List iterators for lists of tagged pointers in TranslationBlock. */
 #define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
@@ -62,6 +69,12 @@ void tb_htable_init(void)
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
 
     qht_init(&tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
+#ifdef _WIN32
+    track_invalidations = !g_strcmp0(g_getenv("FASTQVM_CPU_PROFILE"), "1");
+    if (track_invalidations) {
+        qht_init(&invalidated_tbs, tb_cmp, 256, mode);
+    }
+#endif
 }
 
 typedef struct PageDesc PageDesc;
@@ -686,6 +699,12 @@ void tb_flush__exclusive_or_serial(void)
     }
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+#ifdef _WIN32
+    /* 全量清空后描述符可被覆盖或归还宿主，须先丢弃所有诊断引用。 */
+    if (track_invalidations) {
+        qht_reset_size(&invalidated_tbs, 256);
+    }
+#endif
     tb_remove_all();
 
     tcg_region_reset_all();
@@ -861,6 +880,11 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     if (!qht_remove(&tb_ctx.htable, tb, h)) {
         return;
     }
+#ifdef _WIN32
+    if (unlikely(track_invalidations)) {
+        qht_insert(&invalidated_tbs, tb, h, NULL);
+    }
+#endif
 
     /* remove the TB from the page list */
     if (rm_from_page_list) {
@@ -923,6 +947,19 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
     h = tb_hash_func(tb_page_addr0(tb), (tb->cflags & CF_PCREL ? 0 : tb->pc),
                      tb->flags, tb->cs_base, tb->cflags);
     qht_insert(&tb_ctx.htable, tb, h, &existing_tb);
+#ifdef _WIN32
+    if (unlikely(fastqvm_profile && track_invalidations)) {
+        /* 页锁仍在，完整比较物理页和执行上下文。重复插入优先计入并发竞争。 */
+        if (existing_tb) {
+            fastqvm_profile->duplicates++;
+        } else {
+            RCU_READ_LOCK_GUARD();
+            if (qht_lookup(&invalidated_tbs, tb, h)) {
+                fastqvm_profile->rebuilt++;
+            }
+        }
+    }
+#endif
 
     /* remove TB from the page(s) if we couldn't insert it */
     if (unlikely(existing_tb)) {
