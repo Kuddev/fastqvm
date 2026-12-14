@@ -14,6 +14,16 @@ QMP 兼容版本取自 `QEMU_VERSION`。
 完整图形引擎还依赖 reims-vgpu、Nettle、LZFSE、Pixman、libslirp 和 zstd。
 Sinapis 的 `scripts/ios-engine` 提供配套渲染器、依赖与冒烟测试。该目录的默认构建脚本从固定的上游提交应用补丁，构建本仓库时请直接使用这里的 `configure` 和 Ninja 目标。
 
+## x64 向量窄化
+
+启动进程前设置 `SINAPIS_TCG_NEON=narrow`，可在支持 AVX2 的 x64 宿主上复用
+`pixels` 的像素读写优化，并把 A64 整数向量的 16 位转 8 位、32 位转 16 位操作
+翻译成成组移位和打包。该路径处理截断、舍入、有符号和无符号饱和，保留 FPSR.QC
+累积状态。64 位转 32 位、标量及浮点转换沿用既有实现。
+
+对照时将变量设为 `pixels` 并重新启动引擎。Sinapis 的 `tcg-compare.py neon-narrow`
+用相同 A64 程序核对两种模式的计算结果。真实应用耗时单独使用 SinapisBench 采集。
+
 ## 来源与许可
 
 基线为 [qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone/tree/74a7cda52b41843da77fc1091c439c03dd56104d)

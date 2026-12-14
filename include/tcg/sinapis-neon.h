@@ -23,6 +23,13 @@ typedef enum SinapisNeonWide {
     SINAPIS_WIDE_ABA,
 } SinapisNeonWide;
 
+typedef enum SinapisNeonNarrow {
+    SINAPIS_NARROW_TRUNC,
+    SINAPIS_NARROW_SIGNED,
+    SINAPIS_NARROW_UNSIGNED,
+    SINAPIS_NARROW_SIGNED_TO_UNSIGNED,
+} SinapisNeonNarrow;
+
 #if defined(__x86_64__) && !defined(__ILP32__) && !defined(CONFIG_TCG_INTERPRETER)
 #define SINAPIS_X64_NEON
 typedef enum SinapisNeonLevel {
@@ -32,9 +39,12 @@ typedef enum SinapisNeonLevel {
     SINAPIS_NEON_PERMUTE,
     SINAPIS_NEON_ALL,
     SINAPIS_NEON_PIXELS,
+    SINAPIS_NEON_NARROW,
 } SinapisNeonLevel;
 
 bool sinapis_neon_available(SinapisNeonLevel required);
+void sinapis_neon_narrow(SinapisNeonNarrow op, TCGArg dst, TCGArg src,
+                         TCGArg qc, unsigned esz, unsigned shift, bool round);
 void sinapis_neon_widen(SinapisNeonWide op, TCGArg rd, TCGArg rn, TCGArg rm,
                         unsigned esz, bool sign, bool top, int idx);
 void sinapis_neon_tbl(TCGArg rd, TCGArg rm, const TCGArg *regs,

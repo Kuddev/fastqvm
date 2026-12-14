@@ -19,6 +19,8 @@ bool sinapis_neon_available(SinapisNeonLevel required)
             mode = SINAPIS_NEON_TABLE;
         } else if (!g_strcmp0(opt, "pixels")) {
             mode = SINAPIS_NEON_PIXELS;
+        } else if (!g_strcmp0(opt, "narrow")) {
+            mode = SINAPIS_NEON_NARROW;
         } else if (!g_strcmp0(opt, "1")) {
             mode = SINAPIS_NEON_ALL;
         } else {
@@ -26,6 +28,60 @@ bool sinapis_neon_available(SinapisNeonLevel required)
         }
     }
     return mode >= required;
+}
+
+void sinapis_neon_narrow(SinapisNeonNarrow op, TCGArg dst, TCGArg src,
+                         TCGArg qc, unsigned esz, unsigned shift, bool round)
+{
+    unsigned wide = esz + 1;
+    unsigned bits = 8 << esz;
+    int mask = (1 << bits) - 1;
+    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec tmp = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_debug_assert(esz <= MO_16 && shift <= bits && (!round || shift));
+    tcg_gen_ld_vec(v, tcg_env, src);
+    if (round) {
+        /* 先提取进位再相加，避免最大正数加舍入偏置时在宽元素内溢出。 */
+        tcg_gen_shri_vec(wide, tmp, v, shift - 1);
+        tcg_gen_and_vec(wide, tmp, tmp, tcg_constant_vec(TCG_TYPE_V128, wide, 1));
+    }
+    if (op == SINAPIS_NARROW_SIGNED || op == SINAPIS_NARROW_SIGNED_TO_UNSIGNED) {
+        tcg_gen_sari_vec(wide, v, v, shift);
+    } else {
+        tcg_gen_shri_vec(wide, v, v, shift);
+    }
+    if (round) {
+        tcg_gen_add_vec(wide, v, v, tmp);
+    }
+
+    if (op == SINAPIS_NARROW_TRUNC) {
+        /* PACKUS 将输入视为有符号数，截断前先去掉高位。 */
+        tcg_gen_and_vec(wide, v, v, tcg_constant_vec(TCG_TYPE_V128, wide, mask));
+    } else {
+        TCGv_vec old_qc = tcg_temp_new_vec(TCG_TYPE_V128);
+        if (op == SINAPIS_NARROW_UNSIGNED) {
+            tcg_gen_umin_vec(wide, tmp, v, tcg_constant_vec(TCG_TYPE_V128, wide, mask));
+        } else {
+            int hi = op == SINAPIS_NARROW_SIGNED ? mask >> 1 : mask;
+            int lo = op == SINAPIS_NARROW_SIGNED ? -hi - 1 : 0;
+            tcg_gen_smax_vec(wide, tmp, v, tcg_constant_vec(TCG_TYPE_V128, wide, lo));
+            tcg_gen_smin_vec(wide, tmp, tmp, tcg_constant_vec(TCG_TYPE_V128, wide, hi));
+        }
+        /* FPSR.QC 取整个 qc 数组的非零性；保留此前指令置位的饱和状态。 */
+        tcg_gen_ld_vec(old_qc, tcg_env, qc);
+        tcg_gen_xor_vec(wide, v, v, tmp);
+        tcg_gen_or_vec(wide, old_qc, old_qc, v);
+        tcg_gen_st_vec(old_qc, tcg_env, qc);
+        tcg_temp_free_vec(old_qc);
+        tcg_gen_mov_vec(v, tmp);
+    }
+    vec_gen_op3(op == SINAPIS_NARROW_SIGNED ? INDEX_op_x86_packss_vec
+                                            : INDEX_op_x86_packus_vec,
+                esz, v, v, v);
+    tcg_gen_stl_vec(v, tcg_env, dst, TCG_TYPE_V64);
+    tcg_temp_free_vec(tmp);
+    tcg_temp_free_vec(v);
 }
 
 void sinapis_neon_tbl(TCGArg rd, TCGArg rm, const TCGArg *regs,

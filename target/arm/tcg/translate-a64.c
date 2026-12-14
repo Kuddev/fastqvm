@@ -9810,17 +9810,40 @@ static void gen_sli_d(TCGv_i64 dst, TCGv_i64 src, int64_t shift)
     tcg_gen_deposit_i64(dst, dst, src, shift, 64 - shift);
 }
 
+static bool try_vec_narrow(DisasContext *s, int rd, int rn, int esz, bool top,
+                           SinapisNeonNarrow op, unsigned shift, bool round)
+{
+#ifdef SINAPIS_X64_NEON
+    if (esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_NARROW)) {
+        if (!fp_access_check(s)) {
+            return true;
+        }
+        /* 源可能与目标重叠。先读完整向量，第二种编码只改高 64 位。 */
+        sinapis_neon_narrow(op, vec_full_reg_offset(s, rd) + (top ? 8 : 0),
+                            vec_full_reg_offset(s, rn),
+                            offsetof(CPUARMState, vfp.qc), esz, shift, round);
+        clear_vec_high(s, top, rd);
+        return true;
+    }
+#endif
+    return false;
+}
+
 static bool do_vec_shift_imm_narrow(DisasContext *s, arg_qrri_e *a,
-                                    WideShiftImmFn * const fns[3], MemOp sign)
+                                    WideShiftImmFn * const fns[3],
+                                    SinapisNeonNarrow op, bool round)
 {
     TCGv_i64 tcg_rn, tcg_rd;
     int esz = a->esz;
     int esize;
     WideShiftImmFn *fn;
+    MemOp sign = (op == SINAPIS_NARROW_SIGNED ||
+                  op == SINAPIS_NARROW_SIGNED_TO_UNSIGNED) ? MO_SIGN : 0;
 
     tcg_debug_assert(esz >= MO_8 && esz <= MO_32);
 
-    if (!fp_access_check(s)) {
+    if (try_vec_narrow(s, a->rd, a->rn, esz, a->q, op, a->imm, round) ||
+        !fp_access_check(s)) {
         return true;
     }
 
@@ -9962,56 +9985,56 @@ static WideShiftImmFn * const shrn_fns[] = {
     tcg_gen_shri_i64,
     gen_ushr_d,
 };
-TRANS(SHRN_v, do_vec_shift_imm_narrow, a, shrn_fns, 0)
+TRANS(SHRN_v, do_vec_shift_imm_narrow, a, shrn_fns, SINAPIS_NARROW_TRUNC, false)
 
 static WideShiftImmFn * const rshrn_fns[] = {
     gen_urshr_bhs,
     gen_urshr_bhs,
     gen_urshr_d,
 };
-TRANS(RSHRN_v, do_vec_shift_imm_narrow, a, rshrn_fns, 0)
+TRANS(RSHRN_v, do_vec_shift_imm_narrow, a, rshrn_fns, SINAPIS_NARROW_TRUNC, true)
 
 static WideShiftImmFn * const sqshrn_fns[] = {
     gen_sqshrn_b,
     gen_sqshrn_h,
     gen_sqshrn_s,
 };
-TRANS(SQSHRN_v, do_vec_shift_imm_narrow, a, sqshrn_fns, MO_SIGN)
+TRANS(SQSHRN_v, do_vec_shift_imm_narrow, a, sqshrn_fns, SINAPIS_NARROW_SIGNED, false)
 
 static WideShiftImmFn * const uqshrn_fns[] = {
     gen_uqshrn_b,
     gen_uqshrn_h,
     gen_uqshrn_s,
 };
-TRANS(UQSHRN_v, do_vec_shift_imm_narrow, a, uqshrn_fns, 0)
+TRANS(UQSHRN_v, do_vec_shift_imm_narrow, a, uqshrn_fns, SINAPIS_NARROW_UNSIGNED, false)
 
 static WideShiftImmFn * const sqshrun_fns[] = {
     gen_sqshrun_b,
     gen_sqshrun_h,
     gen_sqshrun_s,
 };
-TRANS(SQSHRUN_v, do_vec_shift_imm_narrow, a, sqshrun_fns, MO_SIGN)
+TRANS(SQSHRUN_v, do_vec_shift_imm_narrow, a, sqshrun_fns, SINAPIS_NARROW_SIGNED_TO_UNSIGNED, false)
 
 static WideShiftImmFn * const sqrshrn_fns[] = {
     gen_sqrshrn_b,
     gen_sqrshrn_h,
     gen_sqrshrn_s,
 };
-TRANS(SQRSHRN_v, do_vec_shift_imm_narrow, a, sqrshrn_fns, MO_SIGN)
+TRANS(SQRSHRN_v, do_vec_shift_imm_narrow, a, sqrshrn_fns, SINAPIS_NARROW_SIGNED, true)
 
 static WideShiftImmFn * const uqrshrn_fns[] = {
     gen_uqrshrn_b,
     gen_uqrshrn_h,
     gen_uqrshrn_s,
 };
-TRANS(UQRSHRN_v, do_vec_shift_imm_narrow, a, uqrshrn_fns, 0)
+TRANS(UQRSHRN_v, do_vec_shift_imm_narrow, a, uqrshrn_fns, SINAPIS_NARROW_UNSIGNED, true)
 
 static WideShiftImmFn * const sqrshrun_fns[] = {
     gen_sqrshrun_b,
     gen_sqrshrun_h,
     gen_sqrshrun_s,
 };
-TRANS(SQRSHRUN_v, do_vec_shift_imm_narrow, a, sqrshrun_fns, MO_SIGN)
+TRANS(SQRSHRUN_v, do_vec_shift_imm_narrow, a, sqrshrun_fns, SINAPIS_NARROW_SIGNED_TO_UNSIGNED, true)
 
 /*
  * Advanced SIMD Scalar Shift by Immediate
@@ -12416,15 +12439,22 @@ static bool do_2misc_narrow_vector(DisasContext *s, arg_qrr_e *a,
     return true;
 }
 
+static bool do_int_narrow_vector(DisasContext *s, arg_qrr_e *a,
+                                 ArithOneOp * const fn[3], SinapisNeonNarrow op)
+{
+    return try_vec_narrow(s, a->rd, a->rn, a->esz, a->q, op, 0, false) ||
+           do_2misc_narrow_vector(s, a, fn);
+}
+
 static ArithOneOp * const f_scalar_xtn[] = {
     gen_helper_neon_narrow_u8,
     gen_helper_neon_narrow_u16,
     tcg_gen_ext32u_i64,
 };
-TRANS(XTN, do_2misc_narrow_vector, a, f_scalar_xtn)
-TRANS(SQXTUN_v, do_2misc_narrow_vector, a, f_scalar_sqxtun)
-TRANS(SQXTN_v, do_2misc_narrow_vector, a, f_scalar_sqxtn)
-TRANS(UQXTN_v, do_2misc_narrow_vector, a, f_scalar_uqxtn)
+TRANS(XTN, do_int_narrow_vector, a, f_scalar_xtn, SINAPIS_NARROW_TRUNC)
+TRANS(SQXTUN_v, do_int_narrow_vector, a, f_scalar_sqxtun, SINAPIS_NARROW_SIGNED_TO_UNSIGNED)
+TRANS(SQXTN_v, do_int_narrow_vector, a, f_scalar_sqxtn, SINAPIS_NARROW_SIGNED)
+TRANS(UQXTN_v, do_int_narrow_vector, a, f_scalar_uqxtn, SINAPIS_NARROW_UNSIGNED)
 
 static void gen_fcvtn_hs(TCGv_i64 d, TCGv_i64 n)
 {
