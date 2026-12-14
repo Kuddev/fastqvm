@@ -860,10 +860,11 @@ static MachineClass *find_default_machine(GSList *machines)
 
 static void version(void)
 {
-    printf("QEMU emulator version " QEMU_FULL_VERSION "\n"
+    printf("Sinapis Engine " SINAPIS_ENGINE_VERSION "\n"
+           "Based on QEMU " QEMU_FULL_VERSION "\n"
            QEMU_COPYRIGHT "\n\n"
            "qemu-vphone, derived from ChefKissInc/QEMUAppleSilicon\n"
-           "Copyright (c) 2023-2026 Visual Ehrmanntraut and Inferno team");
+           "Copyright (c) 2023-2026 Visual Ehrmanntraut and Inferno team\n");
 }
 
 static void help(int exitcode)

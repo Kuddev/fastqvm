@@ -1,4 +1,4 @@
-project('qemu', ['c'], meson_version: '>=1.5.0',
+project('sinapis-engine', ['c'], meson_version: '>=1.5.0',
         default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++11', 'b_colorout=auto',
                           'b_staticpic=false', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
         version: files('VERSION'))
@@ -2434,10 +2434,17 @@ if xen.found()
     ('0' + xen_version[2]).substring(-2)
   config_host_data.set('CONFIG_XEN_CTRL_INTERFACE_VERSION', xen_ctrl_version)
 endif
-config_host_data.set('QEMU_VERSION', '"@0@"'.format(meson.project_version()))
-config_host_data.set('QEMU_VERSION_MAJOR', meson.project_version().split('QEMU-')[1].split('_')[0].split('.')[0])
-config_host_data.set('QEMU_VERSION_MINOR', meson.project_version().split('QEMU-')[1].split('_')[0].split('.')[1])
-config_host_data.set('QEMU_VERSION_MICRO', meson.project_version().split('QEMU-')[1].split('_')[0].split('.')[2])
+# The engine release and the QMP compatibility version evolve independently.
+config_host_data.set_quoted('SINAPIS_ENGINE_VERSION', meson.project_version())
+engine_version = meson.project_version().split('.')
+config_host_data.set('SINAPIS_ENGINE_MAJOR', engine_version[0])
+config_host_data.set('SINAPIS_ENGINE_MINOR', engine_version[1])
+config_host_data.set('SINAPIS_ENGINE_MICRO', engine_version[2])
+qemu_version = fs.read('QEMU_VERSION').strip()
+config_host_data.set_quoted('QEMU_VERSION', qemu_version)
+config_host_data.set('QEMU_VERSION_MAJOR', qemu_version.split('.')[0])
+config_host_data.set('QEMU_VERSION_MINOR', qemu_version.split('.')[1])
+config_host_data.set('QEMU_VERSION_MICRO', qemu_version.split('.')[2])
 
 config_host_data.set_quoted('CONFIG_HOST_DSOSUF', host_dsosuf)
 config_host_data.set('HAVE_HOST_BLOCK_DEVICE', have_host_block_device)
@@ -3309,7 +3316,7 @@ tracetool_depends = files(
 
 qemu_version_cmd = [find_program('scripts/qemu-version.sh'),
                     meson.current_source_dir(),
-                    get_option('pkgversion'), meson.project_version()]
+                    get_option('pkgversion'), qemu_version]
 qemu_version = custom_target('qemu-version.h',
                              output: 'qemu-version.h',
                              command: qemu_version_cmd,
@@ -3974,15 +3981,16 @@ foreach target : target_dirs
                  build_by_default: false)
 
   if target.endswith('-softmmu')
+    system_name = target_name == 'aarch64' ? 'sinapis-engine' : 'qemu-system-' + target_name
     execs = [{
-      'name': 'qemu-system-' + target_name,
+      'name': system_name,
       'win_subsystem': 'console',
       'sources': files('system/main.c'),
       'dependencies': [sdl]
     }]
     if host_os == 'windows' and (sdl.found() or gtk.found())
       execs += [{
-        'name': 'qemu-system-' + target_name + 'w',
+        'name': system_name + 'w',
         'win_subsystem': 'windows',
         'sources': files('system/main.c'),
         'dependencies': [sdl]
@@ -4158,7 +4166,7 @@ if host_machine.system() == 'windows'
   endif
 
   nsis = custom_target('nsis',
-                       output: 'qemu-setup-' + meson.project_version() + '.exe',
+                       output: 'sinapis-engine-setup-' + meson.project_version() + '.exe',
                        input: files('qemu.nsi'),
                        build_always_stale: true,
                        command: nsis_cmd + ['@INPUT@'])
