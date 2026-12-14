@@ -1,9 +1,9 @@
 #!/bin/sh
 # Runs fptest.elf twice on the same QEMU, native FP on and off, and compares.
-#   QEMU=path (default ../../../build/qemu-system-aarch64)  ELF=path  CPU=max
+#   QEMU=path (default ../../../build/fastqvm)  ELF=path  CPU=max
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 ELF=${ELF:-$here/fptest.elf}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {

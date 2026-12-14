@@ -2,10 +2,10 @@
 # Runs zvatest.elf on the same QEMU (neoverse-v1) with VPHONE_INLINE_ZVA=1 (no EL2: EL1 DC ZVA
 # skips the access check), 0 (QEMU's helpers) and 1 with virtualization=on (EL2 present, the
 # check stays); all must pass and print the same lines.
-#   QEMU=path (default ../../../build/qemu-system-aarch64)
+#   QEMU=path (default ../../../build/fastqvm)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {
     VPHONE_INLINE_ZVA=$1 timeout "${TIMEOUT:-300}" "$QEMU" -M virt$3 -accel tcg -cpu neoverse-v1 \

@@ -1,4 +1,4 @@
-project('sinapis-engine', ['c'], meson_version: '>=1.5.0',
+project('fastqvm', ['c'], meson_version: '>=1.5.0',
         default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++11', 'b_colorout=auto',
                           'b_staticpic=false', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
         version: files('VERSION'))
@@ -2435,11 +2435,11 @@ if xen.found()
   config_host_data.set('CONFIG_XEN_CTRL_INTERFACE_VERSION', xen_ctrl_version)
 endif
 # The engine release and the QMP compatibility version evolve independently.
-config_host_data.set_quoted('SINAPIS_ENGINE_VERSION', meson.project_version())
+config_host_data.set_quoted('FASTQVM_VERSION', meson.project_version())
 engine_version = meson.project_version().split('.')
-config_host_data.set('SINAPIS_ENGINE_MAJOR', engine_version[0])
-config_host_data.set('SINAPIS_ENGINE_MINOR', engine_version[1])
-config_host_data.set('SINAPIS_ENGINE_MICRO', engine_version[2])
+config_host_data.set('FASTQVM_MAJOR', engine_version[0])
+config_host_data.set('FASTQVM_MINOR', engine_version[1])
+config_host_data.set('FASTQVM_MICRO', engine_version[2])
 qemu_version = fs.read('QEMU_VERSION').strip()
 config_host_data.set_quoted('QEMU_VERSION', qemu_version)
 config_host_data.set('QEMU_VERSION_MAJOR', qemu_version.split('.')[0])
@@ -3981,7 +3981,7 @@ foreach target : target_dirs
                  build_by_default: false)
 
   if target.endswith('-softmmu')
-    system_name = target_name == 'aarch64' ? 'sinapis-engine' : 'qemu-system-' + target_name
+    system_name = target_name == 'aarch64' ? 'fastqvm' : 'qemu-system-' + target_name
     execs = [{
       'name': system_name,
       'win_subsystem': 'console',
@@ -4166,7 +4166,7 @@ if host_machine.system() == 'windows'
   endif
 
   nsis = custom_target('nsis',
-                       output: 'sinapis-engine-setup-' + meson.project_version() + '.exe',
+                       output: 'fastqvm-setup-' + meson.project_version() + '.exe',
                        input: files('qemu.nsi'),
                        build_always_stale: true,
                        command: nsis_cmd + ['@INPUT@'])

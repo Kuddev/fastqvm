@@ -860,7 +860,7 @@ static MachineClass *find_default_machine(GSList *machines)
 
 static void version(void)
 {
-    printf("Sinapis Engine " SINAPIS_ENGINE_VERSION "\n"
+    printf("FastQVM " FASTQVM_VERSION "\n"
            "Based on QEMU " QEMU_FULL_VERSION "\n"
            QEMU_COPYRIGHT "\n\n"
            "qemu-vphone, derived from ChefKissInc/QEMUAppleSilicon\n"

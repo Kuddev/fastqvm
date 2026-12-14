@@ -2,8 +2,8 @@
 #include "config-host.h"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION SINAPIS_ENGINE_MAJOR,SINAPIS_ENGINE_MINOR,SINAPIS_ENGINE_MICRO,0
-PRODUCTVERSION SINAPIS_ENGINE_MAJOR,SINAPIS_ENGINE_MINOR,SINAPIS_ENGINE_MICRO,0
+FILEVERSION FASTQVM_MAJOR,FASTQVM_MINOR,FASTQVM_MICRO,0
+PRODUCTVERSION FASTQVM_MAJOR,FASTQVM_MINOR,FASTQVM_MICRO,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -14,12 +14,12 @@ FILESUBTYPE VFT2_UNKNOWN
     BLOCK "040904E4"
     {
       VALUE "CompanyName", "Sinapis"
-      VALUE "FileDescription", "Sinapis Engine for iOS"
-      VALUE "FileVersion", SINAPIS_ENGINE_VERSION
-      VALUE "ProductVersion", SINAPIS_ENGINE_VERSION
+      VALUE "FileDescription", "FastQVM for iOS"
+      VALUE "FileVersion", FASTQVM_VERSION
+      VALUE "ProductVersion", FASTQVM_VERSION
       VALUE "LegalCopyright", "Copyright ChefKiss and the Inferno team. Released under the GNU General Public License, version 3."
       VALUE "LegalTrademarks", "QEMU is a trademark of Fabrice Bellard."
-      VALUE "ProductName", "Sinapis Engine"
+      VALUE "ProductName", "FastQVM"
     }
   }
   BLOCK "VarFileInfo"

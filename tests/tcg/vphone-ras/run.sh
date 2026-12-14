@@ -1,10 +1,10 @@
 #!/bin/sh
 # Runs rastest.elf with the return-address stack on and off on the same QEMU
 # (single vCPU, and the 'ras' and 'lookup' statistics logged with it on).
-#   QEMU=path (default ../../../build/qemu-system-aarch64)
+#   QEMU=path (default ../../../build/fastqvm)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {
     VPHONE_RAS=$1 VPHONE_RAS_STATS=$(($1 * 16)) timeout "${TIMEOUT:-600}" "$QEMU" -M virt \

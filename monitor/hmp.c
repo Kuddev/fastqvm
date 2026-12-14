@@ -1428,8 +1428,8 @@ static void monitor_event(void *opaque, QEMUChrEvent event)
         break;
 
     case CHR_EVENT_OPENED:
-        monitor_printf(mon, "Sinapis Engine %s monitor - type 'help' for more "
-                       "information\n", SINAPIS_ENGINE_VERSION);
+        monitor_printf(mon, "FastQVM %s monitor - type 'help' for more "
+                       "information\n", FASTQVM_VERSION);
         qemu_mutex_lock(&mon->mon_lock);
         mon->reset_seen = 1;
         if (!mon->mux_out) {

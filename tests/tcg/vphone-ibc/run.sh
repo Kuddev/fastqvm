@@ -4,10 +4,10 @@
 #   B: both off, C: the cache on and the refill off, D: no checked cross-page links
 #   and no cache (QEMU's own ways),
 # and compares the outputs.
-#   QEMU=path (default ../../../build/qemu-system-aarch64)
+#   QEMU=path (default ../../../build/fastqvm)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {
     VPHONE_XPAGE_LINKS=$2 VPHONE_IBC=$3 VPHONE_XPAGE_REFILL=$4 VPHONE_IBC_STATS=$5 \

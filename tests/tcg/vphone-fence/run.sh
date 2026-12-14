@@ -3,10 +3,10 @@
 # pass (no forbidden store-buffering outcome, and the plain pair reordered so the test can see
 # one), and with VPHONE_FENCE=0 (QEMU's mapping), whose result is only reported: on an x86
 # host it lets STLR;LDAR reorder.
-#   QEMU=path (default ../../../build/qemu-system-aarch64)
+#   QEMU=path (default ../../../build/fastqvm)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {
     VPHONE_FENCE=$1 timeout "${TIMEOUT:-600}" "$QEMU" -M virt -accel tcg -cpu neoverse-v1 \

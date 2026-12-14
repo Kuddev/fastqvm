@@ -1,9 +1,9 @@
 #!/bin/sh
 # Runs cnttest.elf with VPHONE_FAST_CNT=1 and 0 on the same QEMU; both must pass and print the
-# same lines.   QEMU=path (default ../../../build/qemu-system-aarch64)
+# same lines.   QEMU=path (default ../../../build/fastqvm)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-QEMU=${QEMU:-$here/../../../build/qemu-system-aarch64}
+QEMU=${QEMU:-$here/../../../build/fastqvm}
 OUTDIR=${OUTDIR:-$(mktemp -d)}
 run() {
     VPHONE_FAST_CNT=$1 timeout "${TIMEOUT:-300}" "$QEMU" -M virt -accel tcg -cpu neoverse-v1 \
