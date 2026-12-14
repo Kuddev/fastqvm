@@ -458,7 +458,7 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     size_t free_bytes = audio_ring_dist(ppos, hw->pos_emul, size);
     /* 写满一圈时写入位置正好等于上次播放位置，不能误判为断流。 */
     bool overtaken = hw->pos_emul != ds->last_play &&
-                     audio_ring_dist(ppos, ds->last_play, size) >
+                     audio_ring_dist(ppos, ds->last_play, size) >=
                      audio_ring_dist(hw->pos_emul, ds->last_play, size);
     if (ds->first_time || free_bytes > safe || overtaken ||
         now - ds->last_poll_us >= (int64_t)size * G_USEC_PER_SEC / hw->info.bytes_per_second) {
