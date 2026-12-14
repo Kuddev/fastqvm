@@ -54,6 +54,11 @@ typedef struct {
     HWVoiceOut hw;
     LPDIRECTSOUNDBUFFER dsound_buffer;
     bool first_time;
+    bool check_output;
+    DWORD last_play;
+    int64_t last_poll_us;
+    uint64_t frames, gaps, jumps, missed, silence, max_silence;
+    int previous;
     dsound *s;
 } DSoundVoiceOut;
 
@@ -404,6 +409,11 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
         }
 
         dsound_clear_sample (hw, dsb, s);
+        ds->first_time = true;
+        ds->check_output = !g_strcmp0(g_getenv("FASTQVM_AUDIO_CHECK"), "1");
+        ds->frames = ds->gaps = ds->jumps = ds->missed = 0;
+        ds->silence = ds->max_silence = 0;
+        ds->previous = 0;
 
         hr = IDirectSoundBuffer_Play (dsb, 0, 0, DSBPLAY_LOOPING);
         if (FAILED (hr)) {
@@ -434,19 +444,34 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     HRESULT hr;
     DWORD ppos, wpos;
 
-    hr = IDirectSoundBuffer_GetCurrentPosition(
-        dsb, &ppos, ds->first_time ? &wpos : NULL);
+    hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
         dsound_logerr(hr, "Could not get playback buffer position\n");
         return 0;
     }
 
-    if (ds->first_time) {
+    /* 驱动已接管播放游标到写游标之间的区域。阻塞跨过一圈时，
+     * 仅比较取模后的指针会把上一圈的数据误作新样本。 */
+    int64_t now = g_get_monotonic_time();
+    size_t size = hw->size_emul;
+    size_t safe = audio_ring_dist(ppos, wpos, size);
+    size_t free_bytes = audio_ring_dist(ppos, hw->pos_emul, size);
+    /* 写满一圈时写入位置正好等于上次播放位置，不能误判为断流。 */
+    bool overtaken = hw->pos_emul != ds->last_play &&
+                     audio_ring_dist(ppos, ds->last_play, size) >
+                     audio_ring_dist(hw->pos_emul, ds->last_play, size);
+    if (ds->first_time || free_bytes > safe || overtaken ||
+        now - ds->last_poll_us >= (int64_t)size * G_USEC_PER_SEC / hw->info.bytes_per_second) {
+        if (ds->check_output && !ds->first_time && ds->frames) {
+            ds->missed++;
+        }
         hw->pos_emul = wpos;
         ds->first_time = false;
+        free_bytes = safe;
     }
-
-    return audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
+    ds->last_play = ppos;
+    ds->last_poll_us = now;
+    return free_bytes;
 }
 
 static void *dsound_get_buffer_out(HWVoiceOut *hw, size_t *size)
@@ -477,6 +502,36 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
+    /* 仅在隔离测试显式开启时统计 48 kHz 参考音，不保存音频。 */
+    if (unlikely(ds->check_output) && hw->info.freq == 48000 &&
+        hw->info.bits == 16 && hw->info.nchannels == 2) {
+        const int16_t *samples = buf;
+        uint64_t before = ds->frames;
+        for (size_t i = 0; i < len / 4; i++) {
+            int left = samples[2 * i];
+            if (abs(left) <= 1 && abs(samples[2 * i + 1]) <= 1) {
+                ds->silence++;
+                ds->max_silence = MAX(ds->max_silence, ds->silence);
+            } else {
+                if (ds->silence >= 240 && ds->frames > ds->silence) {
+                    ds->gaps++;
+                }
+                ds->silence = 0;
+            }
+            /* 997 Hz、峰值 1024 的正常相邻差值约 134。 */
+            if (abs(left - ds->previous) > 300) {
+                ds->jumps++;
+            }
+            ds->previous = left;
+            ds->frames++;
+        }
+        if (before / 48000 != ds->frames / 48000) {
+            fprintf(stderr, "fastqvm-audio frames=%" PRIu64 " gaps5ms=%" PRIu64
+                    " longest_silence=%" PRIu64 " jumps=%" PRIu64
+                    " resync=%" PRIu64 "\n", ds->frames, ds->gaps,
+                    ds->max_silence, ds->jumps, ds->missed);
+        }
+    }
     int err = dsound_unlock_out(dsb, buf, NULL, len, 0);
 
     if (err) {
@@ -665,6 +720,15 @@ static void *dsound_audio_init(Audiodev *dev, Error **errp)
         }
         g_free(s);
         return NULL;
+    }
+
+    if (dso->in && dso->in->has_voices && !dso->in->voices) {
+        /* 纯播放设备不初始化宿主录音接口。 */
+        if (dsound_set_cooperative_level(s)) {
+            dsound_audio_fini(s);
+            return NULL;
+        }
+        return s;
     }
 
     hr = CoCreateInstance (

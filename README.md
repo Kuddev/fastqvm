@@ -45,6 +45,12 @@ PC 采样包含客体所有进程和内核，偏向能响应退出请求的指�
 相同虚拟地址可以由多个进程使用。诊断日志包含客体地址，请保留在本机。
 采样会引入额外退出和日志写入。要比较实际运行速度，请在两轮中都关闭此开关。
 
+## Windows 日用设备
+
+配套启动器读取引擎清单的 `capabilities`。`input_keyboard` 对应 `vresearch101` 的 USB 键盘。RTC 使用宿主 UTC，客体代理单独同步时区。客体自身保存的系统时间偏移仍可能造成实际时间差。
+
+`virtio_sound` 表示引擎可提供 VirtIO 音频设备。Windows 播放使用 DirectSound 和一个输出流。需要匹配的客体 HAL 组件，设备枚举本身不足以确认声音可用。在隔离测试中设置 `FASTQVM_AUDIO_CHECK=1` 可统计 SinapisBench 参考音的缓冲连续性。日志仅保留数字，未实现对扬声器实体输出的验证。
+
 ## 来源与许可
 
 基线为 [qemu-vphone](https://github.com/YahiaAngelo/qemu-vphone/tree/74a7cda52b41843da77fc1091c439c03dd56104d)
