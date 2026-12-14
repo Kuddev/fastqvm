@@ -165,13 +165,18 @@ static bool qemu_loadvm_thread_pool_wait(MigrationState *s,
 /***********************************************************/
 /* savevm/loadvm support */
 
-static QEMUFile *qemu_fopen_bdrv(BlockDriverState *bs, int is_writable)
+static QEMUFile *qemu_fopen_bdrv(BlockDriverState *bs, uint64_t read_size)
 {
-    if (is_writable) {
-        return qemu_file_new_output(QIO_CHANNEL(qio_channel_block_new(bs)));
-    } else {
-        return qemu_file_new_input(QIO_CHANNEL(qio_channel_block_new(bs)));
+    g_autoptr(QIOChannel) ioc = QIO_CHANNEL(qio_channel_block_new(bs));
+
+    if (!read_size) {
+        return qemu_file_new_output(ioc);
     }
+#ifdef __linux__
+    return qemu_file_new_snapshot_input(ioc, read_size);
+#else
+    return qemu_file_new_input(ioc);
+#endif
 }
 
 
@@ -3294,7 +3299,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
     }
 
     /* save the VM state */
-    f = qemu_fopen_bdrv(bs, 1);
+    f = qemu_fopen_bdrv(bs, 0);
     if (!f) {
         error_setg(errp, "Could not open VM state file");
         goto the_end;
@@ -3457,19 +3462,19 @@ bool load_snapshot(const char *name, const char *vmstate,
     }
 
     /* restore the VM state */
-    f = qemu_fopen_bdrv(bs_vm_state, 0);
+    f = qemu_fopen_bdrv(bs_vm_state, sn.vm_state_size);
     if (!f) {
         error_setg(errp, "Could not open VM state file");
         goto err_drain;
     }
 
     qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
-    mis->from_src_file = f;
-
     if (!yank_register_instance(MIGRATION_YANK_INSTANCE, errp)) {
+        qemu_fclose(f);
         ret = -EINVAL;
         goto err_drain;
     }
+    mis->from_src_file = f;
     ret = qemu_loadvm_state(f);
     migration_incoming_state_destroy();
 
