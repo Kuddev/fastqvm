@@ -39,6 +39,7 @@
 #include "system/tcg.h"
 #include "exec/helper-proto-common.h"
 #include "tcg-accel-ops.h"
+#include "tcg-accel-ops-mttcg.h"
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
@@ -903,6 +904,24 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     assert_no_pages_locked();
 }
 
+/* 只给翻译慢路径计时，已链接的翻译块无需添加指令或读取时钟。 */
+static inline TranslationBlock *generate_tb(CPUState *cpu, TCGTBCPUState s)
+{
+#ifdef _WIN32
+    FastQVMProfile *p = fastqvm_profile;
+    if (unlikely(p)) {
+        int64_t start = get_clock();
+        TranslationBlock *tb = tb_gen_code(cpu, s);
+
+        p->translate_ns += get_clock() - start;
+        p->translations++;
+        p->code_bytes += tb->tc.size;
+        return tb;
+    }
+#endif
+    return tb_gen_code(cpu, s);
+}
+
 extern uint64_t vphone_excl_atomic_steps;
 void cpu_exec_step_atomic(CPUState *cpu)
 {
@@ -933,7 +952,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
 
         tb = tb_lookup(cpu, s);
         if (tb == NULL) {
-            tb = tb_gen_code(cpu, s);
+            tb = generate_tb(cpu, s);
         }
 
         cpu_exec_enter(cpu);
@@ -1330,7 +1349,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 CPUJumpCache *jc;
                 uint32_t h;
 
-                tb = tb_gen_code(cpu, s);
+                tb = generate_tb(cpu, s);
 
                 /*
                  * We add the TB in the virtual pc hash table

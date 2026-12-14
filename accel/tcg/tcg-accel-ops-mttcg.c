@@ -35,6 +35,59 @@
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-mttcg.h"
 
+#ifdef _WIN32
+#include "qemu/timer.h"
+#include "tb-context.h"
+
+__thread FastQVMProfile *fastqvm_profile;
+
+static void schedule_probe(FastQVMProfile *probe)
+{
+    /* 23 ms 避免始终与 60 Hz 的同一帧相位重合。 */
+    timer_mod(probe->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 23);
+}
+
+static void sample_vcpu(FastQVMProfile *p)
+{
+    CPUState *cpu = p->cpu;
+    FILETIME born, exited, kernel, user;
+    int64_t stamp = g_get_real_time();
+    int index = cpu->cpu_index;
+    uint64_t pc = cpu->cc->get_pc(cpu);
+    unsigned flush = qatomic_read(&tb_ctx.tb_flush_count);
+    unsigned invalid = qatomic_read(&tb_ctx.tb_phys_invalidate_count);
+    uint64_t cpu_us;
+
+    /* 在安全点记录 PC，释放全局锁后再写日志，避免慢设备拖住其他核。 */
+    p->pending = false;
+    bql_unlock();
+    if (GetThreadTimes(GetCurrentThread(), &born, &exited, &kernel, &user)) {
+        cpu_us = ((((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+                  (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime)) / 10;
+        fprintf(stderr, "fqcpu %" PRId64 " %lu %d %" PRIx64 " %" PRIu64
+                " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
+                stamp, GetCurrentProcessId(), index, pc, cpu_us, p->translations,
+                p->translate_ns, p->code_bytes, flush, invalid);
+    }
+    bql_lock();
+    schedule_probe(p);
+}
+
+static void request_probe(void *opaque)
+{
+    FastQVMProfile *probe = opaque;
+    CPUState *cpu = probe->cpu;
+
+    /* 只请求活跃核退出当前执行链。pending 与定时器均由全局锁保护。 */
+    if (!cpu->unplug && qatomic_read(&cpu->running)) {
+        probe->pending = true;
+        cpu_exit(cpu);
+    } else {
+        schedule_probe(probe);
+    }
+}
+#endif
+
 typedef struct MttcgForceRcuNotifier {
     Notifier notifier;
     CPUState *cpu;
@@ -84,6 +137,15 @@ static void *mttcg_cpu_thread_fn(void *arg)
     cpu_thread_signal_created(cpu);
     qemu_guest_random_seed_thread_part2(cpu->random_seed);
 
+#ifdef _WIN32
+    FastQVMProfile probe = { .cpu = cpu };
+    if (cpu->cc->get_pc && !g_strcmp0(g_getenv("FASTQVM_CPU_PROFILE"), "1")) {
+        fastqvm_profile = &probe;
+        probe.timer = timer_new_ms(QEMU_CLOCK_REALTIME, request_probe, &probe);
+        schedule_probe(&probe);
+    }
+#endif
+
     do {
         qemu_process_cpu_events(cpu);
 
@@ -110,9 +172,18 @@ static void *mttcg_cpu_thread_fn(void *arg)
                 /* Ignore everything else? */
                 break;
             }
+#ifdef _WIN32
+            if (unlikely(probe.pending) && !cpu->unplug) {
+                sample_vcpu(&probe);
+            }
+#endif
         }
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+#ifdef _WIN32
+    timer_free(probe.timer);
+    fastqvm_profile = NULL;
+#endif
     tcg_cpu_destroy(cpu);
     bql_unlock();
     rcu_remove_force_rcu_notifier(&force_rcu.notifier);
