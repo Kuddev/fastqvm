@@ -30,6 +30,9 @@ typedef struct HIDKeyboardState {
     uint8_t leds;
     uint8_t key[16];
     int32_t keys;
+    /* 客体忙时保留短时积压。主队列及指针设备的快照布局不变。 */
+    uint8_t pending[128];
+    uint8_t pending_head, pending_count;
 } HIDKeyboardState;
 
 struct HIDState {
