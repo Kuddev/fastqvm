@@ -37,6 +37,7 @@ typedef struct SinapisDisplay {
 #endif
     uint32_t width, height, fps;
     int64_t next_ns;
+    bool waiting_for_slot;
     SinapisFrameWrite *binding;
 } SinapisDisplay;
 /* At most one AppleGFX render per binding. Unbind drops the owner reference;
@@ -92,16 +93,34 @@ static void binding_unref(SinapisFrameWrite *w)
     }
 }
 
+static void schedule_frame(SinapisDisplay *d, int64_t deadline, int64_t now)
+{
+    /* 连续提交不能推迟已排队的最后一帧。QEMU 定时器负责派发。 */
+    timer_mod_anticipate_ns(d->timer, deadline);
+#ifdef _WIN32
+    deadline = timer_expire_time_ns(d->timer);
+    if (d->wake_timer && deadline > now && d->armed_ns != deadline) {
+        LARGE_INTEGER due;
+        due.QuadPart = -((deadline - now + 99) / 100);
+        if (SetWaitableTimerEx(d->wake_timer, &due, 0, NULL, NULL, NULL, 0)) {
+            d->armed_ns = deadline;
+        }
+    }
+#endif
+}
+
 #ifdef _WIN32
 static void wake_main_loop(void *opaque)
 {
     SinapisDisplay *d = opaque;
     d->armed_ns = 0;
-    /* QEMU dispatches its normal timer after the wait. If the clocks disagree
-     * slightly, re-arm for the remaining fraction of the display period. */
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (d->binding && now < d->next_ns) {
-        sinapis_display_due(d - displays);
+    /* 仅在 Windows 提前唤醒时补足余量，已取消的定时器不能触发新读回。 */
+    if (d->binding && timer_pending(d->timer)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int64_t deadline = timer_expire_time_ns(d->timer);
+        if (now < deadline) {
+            schedule_frame(d, deadline, now);
+        }
     }
 }
 #endif
@@ -121,6 +140,7 @@ static void unbind(SinapisDisplay *d)
 #endif
     binding_unref(d->binding);
     d->binding = NULL;
+    d->waiting_for_slot = false;
     d->next_ns = 0;
 }
 
@@ -178,6 +198,7 @@ void sinapis_display_invalidate(int id)
     SinapisDisplay *display = &displays[id];
     assert(display->binding->slot < 0);
     display->binding->previous = -1;
+    display->waiting_for_slot = false;
     display->next_ns = 0;
     timer_del(display->timer);
 }
@@ -188,31 +209,6 @@ bool sinapis_display_watched(int id)
            atomic_load_explicit(&displays[id].binding->frames->subscribers, memory_order_acquire);
 }
 
-bool sinapis_display_due(int id)
-{
-    if (!sinapis_display_watched(id)) {
-        return false;
-    }
-    SinapisDisplay *d = &displays[id];
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (now < d->next_ns) {
-        timer_mod(d->timer, d->next_ns);
-#ifdef _WIN32
-        /* The native handle wakes g_poll on the same queue as input and QMP.
-         * The regular QEMU timer owns dispatch and remains the fallback. */
-        if (d->wake_timer && d->armed_ns != d->next_ns) {
-            LARGE_INTEGER due;
-            due.QuadPart = -((d->next_ns - now + 99) / 100);
-            if (SetWaitableTimerEx(d->wake_timer, &due, 0, NULL, NULL, NULL, 0)) {
-                d->armed_ns = d->next_ns;
-            }
-        }
-#endif
-        return false;
-    }
-    return true;
-}
-
 SinapisFrameWrite *sinapis_display_begin(int id, uint32_t width, uint32_t height)
 {
     if (!sinapis_display_watched(id)) {
@@ -220,11 +216,24 @@ SinapisFrameWrite *sinapis_display_begin(int id, uint32_t width, uint32_t height
     }
     SinapisDisplay *d = &displays[id];
     SinapisFrameWrite *w = d->binding;
+    if (w->slot >= 0 || width != w->width || height != w->height) {
+        return NULL;
+    }
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (w->slot >= 0 || width != w->width || height != w->height || now < d->next_ns) {
+    if (now < d->next_ns) {
+        schedule_frame(d, d->next_ns, now);
         return NULL;
     }
     int64_t period = 1000000000 / d->fps;
+    w->slot = sinapis_frame_begin_preferred(w->frames, w->preferred_slots);
+    if (w->slot < 0) {
+        /* 首次满槽尽早补交，持续背压时恢复帧周期，避免高频唤醒。 */
+        int64_t delay = d->waiting_for_slot ? period : period / 4;
+        d->waiting_for_slot = true;
+        schedule_frame(d, now + delay, now);
+        return NULL;
+    }
+    d->waiting_for_slot = false;
     /* Retain phase across late callbacks, skip missed ticks, and re-anchor
      * after a long stall. Never issue a burst of catch-up requests. */
     if (!d->next_ns || now - d->next_ns > 2 * period) {
@@ -233,10 +242,6 @@ SinapisFrameWrite *sinapis_display_begin(int id, uint32_t width, uint32_t height
         d->next_ns += ((now - d->next_ns) / period + 1) * period;
     }
     timer_del(d->timer);
-    w->slot = sinapis_frame_begin_preferred(w->frames, w->preferred_slots);
-    if (w->slot < 0) {
-        return NULL;
-    }
     w->refs++;
     w->generation++;
     w->first = w->out_height;
@@ -454,14 +459,12 @@ static void desktop_present(void *opaque)
 {
     DisplayChangeListener *dcl = opaque;
     DisplaySurface *s = qemu_console_surface(dcl->con);
-    if (!s || surface_is_placeholder(s) || !sinapis_display_due(0)) {
+    if (!s || surface_is_placeholder(s)) {
         return;
     }
     int width = surface_width(s), height = surface_height(s);
     SinapisFrameWrite *w = sinapis_display_begin(0, width, height);
     if (!w) {
-        /* The last guest update can arrive with every slot leased. */
-        sinapis_display_due(0);
         return;
     }
     pixman_format_code_t format = surface_format(s);

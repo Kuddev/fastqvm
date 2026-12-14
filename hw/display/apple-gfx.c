@@ -171,16 +171,15 @@ static bool apple_gfx_render_new_frame(AppleGFXDisplay *d, bool force)
     if (d->state->quiescing || !d->frame_dirty || !d->surface || !d->target) {
         return false;
     }
-    if (!force && !apple_gfx_console_watched(d) &&
-        !sinapis_display_due(d->sinapis_display)) {
-        return false;
-    }
     uint32_t width = surface_width(d->surface), height = surface_height(d->surface);
     SinapisFrameWrite *write = sinapis_display_begin(d->sinapis_display, width, height);
-    if (!write && !force && !apple_gfx_console_watched(d)) {
-        /* All slots leased: retry the dirty frame at the next deadline. */
-        sinapis_display_due(d->sinapis_display);
-        return false;
+    if (!write && !force) {
+        /* 原生订阅已安排重试。旁听的控制台不能提前消耗最后一次更新，
+         * 也不必为同一帧多做一次 GPU 编码和读回。显式刷新仍立即响应。 */
+        if (sinapis_display_watched(d->sinapis_display) ||
+            !apple_gfx_console_watched(d)) {
+            return false;
+        }
     }
     d->frame_dirty = false;
     d->rendering = true;
