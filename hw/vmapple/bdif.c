@@ -28,6 +28,8 @@ struct VMAppleBdifState {
 
     BlockBackend *aux;
     BlockBackend *root;
+    BlockBackend *pci_aux;
+    BlockBackend *pci_root;
     MemoryRegion mmio;
 };
 
@@ -223,10 +225,10 @@ static void bdif_write(void *opaque, hwaddr offset,
     case REG_CMD:
         switch (devid) {
         case DEVID_ROOT:
-            vblk_cmd(devid, s->root, value, 0x0);
+            vblk_cmd(devid, s->pci_root ?: s->root, value, 0x0);
             break;
         case DEVID_AUX:
-            vblk_cmd(devid, s->aux, value, 0x0);
+            vblk_cmd(devid, s->pci_aux ?: s->aux, value, 0x0);
             break;
         }
         break;
@@ -256,10 +258,42 @@ static void bdif_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
+/*
+ * The firmware and the OS access the same sectors at different boot stages.
+ * VirtIO owns the drive properties and permissions. Keep references here,
+ * without attaching a second device or opening another qcow2 metadata cache.
+ */
+void vmapple_bdif_share_pci(DeviceState *dev, BlockBackend *aux,
+                            BlockBackend *root)
+{
+    VMAppleBdifState *s = VMAPPLE_BDIF(dev);
+
+    assert(!dev->realized && !s->pci_aux && !s->pci_root);
+    blk_ref(aux);
+    blk_ref(root);
+    s->pci_aux = aux;
+    s->pci_root = root;
+}
+
+static void bdif_finalize(Object *obj)
+{
+    VMAppleBdifState *s = VMAPPLE_BDIF(obj);
+
+    if (s->pci_aux) {
+        blk_unref(s->pci_aux);
+        blk_unref(s->pci_root);
+    }
+}
+
 static void bdif_realize(DeviceState *dev, Error **errp)
 {
     VMAppleBdifState *s = VMAPPLE_BDIF(dev);
     BlockBackend *blks[] = { s->aux, s->root };
+
+    if (s->pci_aux && (s->aux || s->root)) {
+        error_setg(errp, "BDIF cannot mix shared PCI disks and private drives");
+        return;
+    }
 
     /* iBoot saves NVRAM to the aux device, so both can be written */
     for (int i = 0; i < ARRAY_SIZE(blks); i++) {
@@ -290,6 +324,7 @@ static const TypeInfo bdif_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(VMAppleBdifState),
     .instance_init = bdif_init,
+    .instance_finalize = bdif_finalize,
     .class_init    = bdif_class_init,
 };
 

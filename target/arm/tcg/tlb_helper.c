@@ -351,9 +351,18 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
     } else if (!get_phys_addr(&cpu->env, address, access_type, memop,
                               core_to_arm_mmu_idx(&cpu->env, mmu_idx),
                               &res, fi)) {
+        /*
+         * Record actual fills, not intermediate PTW, AT or debug results.
+         * The bit covers the main and victim tables and is sticky across
+         * page/range invalidations. Only the owning vCPU updates this map.
+         */
+        if (cpu->env.sprr_cfg.unified_perms && !res.ttbr1_global) {
+            cpu->env.tlb_ng_dirty |= 1u << mmu_idx;
+        }
         res.f.extra.arm.pte_attrs = res.cacheattrs.attrs;
         res.f.extra.arm.shareability = res.cacheattrs.shareability;
-        if (cs->cpu_index == current_machine->smp.cpus &&
+        if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+            cs->cpu_index == current_machine->smp.cpus &&
             arm_current_el(&cpu->env) == 0 && access_type != MMU_INST_FETCH) {
             /* Diagnostic: SEP-core EL0 data translations */
             static unsigned sep_tlb_log;
@@ -364,6 +373,11 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
                               (uint64_t)address, (uint64_t)res.f.phys_addr,
                               access_type, cpu->env.pc);
             }
+        }
+        if (cpu->env.sprr_cfg.unified_perms &&
+            mmu_idx == arm_to_core_mmu_idx(ARMMMUIdx_E10_0) &&
+            arm_current_el(&cpu->env) == 1) {
+            cpu->env.sprr_cfg.el1_filled_user = true;
         }
         *out = res.f;
         return true;

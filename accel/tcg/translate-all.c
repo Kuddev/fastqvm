@@ -470,17 +470,19 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
-    tb->jmp_list_head = (uintptr_t)NULL;
-    tb->jmp_list_next[0] = (uintptr_t)NULL;
-    tb->jmp_list_next[1] = (uintptr_t)NULL;
-    tb->jmp_dest[0] = (uintptr_t)NULL;
+    tb->jmp_list_head = 0;
+    tb->jmp_list_next[0] = 0;
+    tb->jmp_list_next[1] = 0;
+    tb->jmp_dest[0] = 0;
     tb->vphone_jmp_host[0] = 0;
     tb->vphone_jmp_host[1] = 0;
+#ifndef SINAPIS_X64_COMPACT_TB
     tb->vphone_ret_tb = NULL;
     tb->vphone_ibr_tb = NULL;
+#endif
     tb->vphone_host = (phys_pc != -1 && tb_page_addr1(tb) == -1) ?
                       (uintptr_t)host_pc : 0;
-    tb->jmp_dest[1] = (uintptr_t)NULL;
+    tb->jmp_dest[1] = 0;
 
     /* init original jump addresses which have been set during tcg_gen_code() */
     if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
@@ -525,10 +527,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
+#ifdef SINAPIS_X64_COMPACT_TB
+        /* A duplicate never escaped to the jump cache. Reclaim both ends. */
+        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)gen_code_buf);
+        qatomic_set(&tcg_ctx->code_gen_highwater,
+                    tcg_ctx->code_gen_highwater + TCG_TB_STRIDE);
+#else
         uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
 
         orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
         qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+#endif
         tcg_tb_remove(tb);
         return existing_tb;
     }
@@ -625,6 +634,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
     tb_jmp_cache_ras_stale(jc);
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         qatomic_set(&jc->array[i].tb, NULL);
+#ifdef VPHONE_IBC_HAS_VICTIM
+        qatomic_set(&jc->array[i].victim, NULL);
+#endif
     }
 }
 

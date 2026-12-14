@@ -493,6 +493,10 @@ win32_close_exception_handler(struct _EXCEPTION_RECORD *exception_record,
 }
 
 #undef close
+#if defined(__MINGW64__) && defined(__x86_64__)
+/* MinGW 的 __try1 固定切回 .text，LTO 内联或拆分函数段会截断关闭路径。 */
+__attribute__((noinline, section(".text")))
+#endif
 int qemu_close_socket_osfhandle(int fd)
 {
     SOCKET s = _get_osfhandle(fd);

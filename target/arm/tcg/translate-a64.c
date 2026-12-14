@@ -18,7 +18,9 @@
  */
 #include "qemu/osdep.h"
 #include "exec/target_page.h"
+#include "accel/tcg/vphone.h"
 #include "tcg/tcg-op-common.h"
+#include "tcg/sinapis-neon.h"
 #include "translate.h"
 #include "translate-a64.h"
 #include "host-fpcr.h"
@@ -477,6 +479,24 @@ static void vphone_gen_lookup_stat(DisasContext *s, int reason)
  * updated pc, not a constant: A64 TBs are CF_PCREL, run at any virtual
  * address that maps their code.
  */
+/* Keep both generated probes in sync with tb_jmp_cache_hash_func(). */
+static void vphone_gen_jc_offset(TCGv_i64 h, TCGv_i64 pc)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+    int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
+
+    tcg_gen_shri_i64(h, pc, TB_JMP_INSN_SHIFT);
+    tcg_gen_shri_i64(t, pc, TB_JMP_FOLD_SHIFT);
+    tcg_gen_xor_i64(h, h, t);
+    tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
+    tcg_gen_shri_i64(t, pc, sh);
+    tcg_gen_xor_i64(t, t, pc);
+    tcg_gen_shri_i64(t, t, sh);
+    tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
+    tcg_gen_or_i64(h, h, t);
+    tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
+}
+
 /* VPHONE_RET_PREFETCH=1: at a call, prefetch the return address's jump cache entry. */
 static void vphone_gen_prefetch_ret(DisasContext *s, TCGv_i64 lr)
 {
@@ -497,16 +517,8 @@ static void vphone_gen_prefetch_ret(DisasContext *s, TCGv_i64 lr)
          */
         TCGv_i64 h = tcg_temp_new_i64(), t = tcg_temp_new_i64();
         TCGv_ptr jc = tcg_temp_new_ptr(), e = tcg_temp_new_ptr();
-        int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
 
-        tcg_gen_shri_i64(t, lr, sh);
-        tcg_gen_xor_i64(t, t, lr);
-        tcg_gen_shri_i64(t, t, sh);
-        tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
-        tcg_gen_shri_i64(h, lr, TB_JMP_INSN_SHIFT);
-        tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
-        tcg_gen_or_i64(h, h, t);
-        tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
+        vphone_gen_jc_offset(h, lr);
         tcg_gen_ld_ptr(jc, tcg_env,
                        offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState));
         tcg_gen_trunc_i64_ptr(e, h);
@@ -518,11 +530,11 @@ static void vphone_gen_prefetch_ret(DisasContext *s, TCGv_i64 lr)
 
 static bool vphone_xpage_links(void)
 {
-    static int on = -1;
+    static __thread int on = -1;
 
     if (unlikely(on < 0)) {
         const char *e = getenv("VPHONE_XPAGE_LINKS");
-        on = e && *e && *e != '0';
+        on = e && *e ? *e != '0' : vphone_tcg_defaults();
     }
     return on;
 }
@@ -595,8 +607,7 @@ static void gen_goto_tb_checked(DisasContext *s, int n)
      */
     if (vphone_xpage_refill() && !(tb_cflags(s->base.tb) & CF_NO_GOTO_PTR) &&
         !(s->base.tb->cs_base & R_TBFLAG_A64_BTYPE_MASK)) {
-        tcg_gen_vphone_xpage_slow(s->base.tb->cs_base, s->base.tb->flags,
-                                  tb_cflags(s->base.tb) & ~CF_INVALID);
+        tcg_gen_vphone_xpage_slow(cpu_pc, s->base.tb, fi);
     } else {
         tcg_gen_lookup_and_goto_ptr();
     }
@@ -631,8 +642,6 @@ static int vphone_inline_lookup(void)
  * is exactly as without it). Needs the jump cache helper path
  * (VPHONE_INLINE_LOOKUP >= 1) and position-independent TBs.
  */
-static int vphone_inline_lookup(void);
-
 static bool vphone_ras(DisasContext *s)
 {
     static int mode = -1;
@@ -668,26 +677,22 @@ static TCGv_ptr vphone_gen_jc(void)
     return jc;
 }
 
-/* jc + (top & mask) * sizeof(entry): the entry's base, minus offsetof(ras) */
-static TCGv_ptr vphone_gen_ras_entry(TCGv_ptr jc, TCGv_i32 top)
+/* The byte cursor includes the empty sentinel. */
+static TCGv_ptr vphone_gen_ras_entry(TCGv_ptr jc, TCGv_i64 top)
 {
-    TCGv_i32 i = tcg_temp_new_i32();
     TCGv_ptr e = tcg_temp_new_ptr();
 
     QEMU_BUILD_BUG_ON(sizeof(VphoneRasEntry) != 32);
-    tcg_gen_andi_i32(i, top, VPHONE_RAS_SIZE - 1);
-    tcg_gen_shli_i32(i, i, 5);
-    tcg_gen_ext_i32_ptr(e, i);
+    tcg_gen_trunc_i64_ptr(e, top);
     tcg_gen_add_ptr(e, e, jc);
     return e;
 }
 
-/* A call: push @lr, the call site's return TB and the stamp. */
+/* A call: push @lr, the call site's return TB and its training slot. */
 static void vphone_gen_ras_push(DisasContext *s, TCGv_i64 lr)
 {
     TCGv_ptr jc, e;
-    TCGv_i32 top;
-    TCGv_i64 t;
+    TCGv_i64 t, top;
     TranslationBlock **slot = NULL;
 
     if (!vphone_ras(s)) {
@@ -703,10 +708,10 @@ static void vphone_gen_ras_push(DisasContext *s, TCGv_i64 lr)
         slot = &s->base.tb->vphone_ret_tb;
     }
     jc = vphone_gen_jc();
-    top = tcg_temp_new_i32();
-    tcg_gen_ld_i32(top, jc, VPHONE_JC(ras_top));
-    tcg_gen_addi_i32(top, top, 1);
-    tcg_gen_st_i32(top, jc, VPHONE_JC(ras_top));
+    top = tcg_temp_new_i64();
+    tcg_gen_ld_i64(top, jc, VPHONE_JC(ras_top));
+    tcg_gen_andi_i64(top, top, (VPHONE_RAS_SIZE - 1) * sizeof(VphoneRasEntry));
+    tcg_gen_addi_i64(top, top, sizeof(VphoneRasEntry));
     e = vphone_gen_ras_entry(jc, top);
     tcg_gen_st_i64(lr, e, VPHONE_RAS_E(pc));
     t = tcg_temp_new_i64();
@@ -717,12 +722,38 @@ static void vphone_gen_ras_push(DisasContext *s, TCGv_i64 lr)
         tcg_gen_st_i64(tcg_constant_i64(0), e, VPHONE_RAS_E(tb));
     }
     tcg_gen_st_i64(tcg_constant_i64((uintptr_t)slot), e, VPHONE_RAS_E(slot));
-    tcg_gen_ld_i64(t, jc, VPHONE_JC(ras_stamp));
-    tcg_gen_st_i64(t, e, VPHONE_RAS_E(stamp));
+    tcg_gen_st_i64(top, jc, VPHONE_JC(ras_top));
+}
+
+/* Test the complete translation context before using a predicted TB. */
+static void vphone_gen_check_keys(TranslationBlock *tb, TCGv_ptr rtb,
+                                  uint32_t cflags, TCGLabel *miss)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+#if defined(__x86_64__) && !defined(__ILP32__)
+    /* A single aligned x64 load includes CF_INVALID, even when another
+     * vCPU invalidates a block with a 32-bit write to cflags. */
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8);
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                      offsetof(TranslationBlock, flags) + 4);
+    uint64_t key = ((uint64_t)cflags << 32) | tb->flags;
+    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, flags));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t, key, miss);
+#else
+    TCGv_i32 w = tcg_temp_new_i32();
+
+    /* cflags first: CF_INVALID makes it differ */
+    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, cflags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, w, cflags, miss);
+    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, flags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, miss);
+#endif
+    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, cs_base));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
 }
 
 /*
- * A return: pop the top entry; when it is for this target, in this stamp,
+ * A return: pop the top entry when it is for this target,
  * with a valid TB of this TB's flags, cs_base and cflags (a return changes
  * none of them, as for helper_vphone_lookup_fast), go straight to that TB.
  */
@@ -733,40 +764,30 @@ static void vphone_gen_ras_ret(DisasContext *s)
     TCGLabel *miss = gen_new_label();
     TCGv_ptr jc = vphone_gen_jc();
     TCGv_ptr e, rtb, code;
-    TCGv_i32 top = tcg_temp_new_i32(), w = tcg_temp_new_i32();
-    TCGv_i64 t = tcg_temp_new_i64(), t2 = tcg_temp_new_i64();
+    TCGv_i64 top = tcg_temp_new_i64(), t = tcg_temp_new_i64();
 
-    tcg_gen_ld_i32(top, jc, VPHONE_JC(ras_top));
+    tcg_gen_ld_i64(top, jc, VPHONE_JC(ras_top));
     e = vphone_gen_ras_entry(jc, top);
-    tcg_gen_subi_i32(top, top, 1);
-    tcg_gen_st_i32(top, jc, VPHONE_JC(ras_top));
 
     tcg_gen_ld_i64(t, e, VPHONE_RAS_E(pc));
     tcg_gen_brcond_i64(TCG_COND_NE, t, cpu_pc, miss);
-    tcg_gen_ld_i64(t, e, VPHONE_RAS_E(stamp));
-    tcg_gen_ld_i64(t2, jc, VPHONE_JC(ras_stamp));
-    tcg_gen_brcond_i64(TCG_COND_NE, t, t2, miss);
     rtb = tcg_temp_new_ptr();
     tcg_gen_ld_ptr(rtb, e, VPHONE_RAS_E(tb));
     tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
-    /* cflags first: CF_INVALID makes it differ */
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, cflags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, cflags, miss);
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, flags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, miss);
-    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, cs_base));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+    vphone_gen_check_keys(tb, rtb, cflags, miss);
+    /* Entry zero has no TB, even for a return to address zero. The
+     * miss helper owns its pop, so no underflow can reach the next TB. */
+    tcg_gen_subi_i64(top, top, sizeof(VphoneRasEntry));
+    tcg_gen_st_i64(top, jc, VPHONE_JC(ras_top));
     if (vphone_ras_stats_on()) {
         tcg_gen_vphone_ras_hit();
     }
-    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
     code = tcg_temp_new_ptr();
     tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
     tcg_gen_goto_ptr(code);
 
     gen_set_label(miss);
-    tcg_gen_vphone_ras_miss(tb->cs_base, tb->flags, cflags);
+    tcg_gen_vphone_ras_miss(cpu_pc, tb);
 }
 
 /*
@@ -821,6 +842,59 @@ static bool vphone_ibc_stats_on(void)
     return on;
 }
 
+static bool vphone_ibc_jcache(void)
+{
+    static __thread int enabled = -1;
+
+    if (unlikely(enabled < 0)) {
+        const char *v = getenv("VPHONE_IBC_JCACHE");
+        enabled = v && *v ? !strcmp(v, "1") : vphone_tcg_defaults();
+    }
+    return enabled;
+}
+
+/* Select a prediction within the same cache line. A different VA is a
+ * hint only. Both pointers need the same fetch and live TB checks. */
+static void vphone_gen_ibc_candidate(TCGv_ptr candidate, TCGv_ptr slot)
+{
+#ifdef VPHONE_IBC_HAS_VICTIM
+    static __thread int enabled = -1;
+
+    if (unlikely(enabled < 0)) {
+        const char *v = getenv("VPHONE_IBC_VICTIM");
+        enabled = !v || !*v || !strcmp(v, "1");
+    }
+    if (enabled) {
+        TCGv_i64 primary = tcg_temp_new_i64();
+        TCGv_i64 victim = tcg_temp_new_i64();
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        tcg_gen_ld_i64(primary, slot, offsetof(CPUJumpCache, array[0].tb));
+        tcg_gen_ld_i64(victim, slot, offsetof(CPUJumpCache, array[0].victim));
+        tcg_gen_ld_i64(pc, slot, offsetof(CPUJumpCache, array[0].pc));
+        tcg_gen_movcond_i64(TCG_COND_EQ, primary, pc, cpu_pc, primary, victim);
+        tcg_gen_trunc_i64_ptr(candidate, primary);
+        return;
+    }
+#endif
+    tcg_gen_ld_ptr(candidate, slot, offsetof(CPUJumpCache, array[0].tb));
+}
+
+/* Emit the checks in both paths. Joining them before the checks forces
+ * the common single-target case to spill and reload its TB pointer. */
+static void vphone_gen_ibc_target(TranslationBlock *tb, TCGv_ptr rtb,
+                                   uint32_t cflags, TCGLabel *miss)
+{
+    TCGv_ptr code = tcg_temp_new_ptr();
+
+    vphone_gen_check_keys(tb, rtb, cflags, miss);
+    if (vphone_ibc_stats_on()) {
+        tcg_gen_vphone_ibc_hit();
+    }
+    tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
+    tcg_gen_goto_ptr(code);
+}
+
 static void vphone_gen_ibc(DisasContext *s)
 {
     TranslationBlock *tb = s->base.tb;
@@ -832,10 +906,10 @@ static void vphone_gen_ibc(DisasContext *s)
     TCGv_ptr rtb = tcg_temp_new_ptr();
     TCGv_ptr table = tcg_temp_new_ptr();
     TCGv_ptr entry = tcg_temp_new_ptr();
-    TCGv_ptr code = tcg_temp_new_ptr();
+    TCGLabel *other = vphone_ibc_jcache() ? gen_new_label() : miss;
     TCGv_i64 t = tcg_temp_new_i64();
     TCGv_i64 t2 = tcg_temp_new_i64();
-    TCGv_i32 w = tcg_temp_new_i32();
+    TCGv_i64 host = tcg_temp_new_i64();
 
     tcg_gen_ld_ptr(rtb, tcg_constant_ptr(&tb->vphone_ibr_tb), 0);
     tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
@@ -853,28 +927,44 @@ static void vphone_gen_ibc(DisasContext *s)
     tcg_gen_brcond_i64(TCG_COND_NE, t2, t, miss);
     /* host = addend + pc: the cached TB's code */
     tcg_gen_ld_i64(t, entry, offsetof(CPUTLBEntry, addend));
-    tcg_gen_add_i64(t, t, cpu_pc);
+    tcg_gen_add_i64(host, t, cpu_pc);
     tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
-    tcg_gen_brcond_i64(TCG_COND_NE, t, t2, miss);
-    /* cflags first: CF_INVALID makes it differ */
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, cflags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, cflags, miss);
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, flags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, miss);
-    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, cs_base));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
-    if (vphone_ibc_stats_on()) {
-        tcg_gen_vphone_ibc_hit();
+    tcg_gen_brcond_i64(TCG_COND_NE, host, t2, other);
+    vphone_gen_ibc_target(tb, rtb, cflags, miss);
+
+    if (other != miss) {
+        TCGv_ptr jc, slot = tcg_temp_new_ptr();
+        TCGv_ptr candidate = tcg_temp_new_ptr();
+        TCGv_i64 predicted = tcg_temp_new_i64();
+        TCGv_i64 h = tcg_temp_new_i64();
+
+        gen_set_label(other);
+        /* A polymorphic site need not overwrite another vCPU's prediction.
+         * Use the per-CPU jump cache only as a second TB prediction. Never
+         * take an unchecked tc_ptr from it: even a stale entry must match
+         * the live code TLB translation and all keys, including CF_PCREL.
+         * Two-page TBs have no vphone_host. */
+        vphone_gen_jc_offset(h, cpu_pc);
+        jc = vphone_gen_jc();
+        tcg_gen_trunc_i64_ptr(slot, h);
+        tcg_gen_add_ptr(slot, slot, jc);
+        vphone_gen_ibc_candidate(candidate, slot);
+        tcg_gen_brcondi_ptr(TCG_COND_EQ, candidate, 0, miss);
+        tcg_gen_ld_i64(predicted, candidate,
+                       offsetof(TranslationBlock, vphone_host));
+        tcg_gen_brcond_i64(TCG_COND_NE, host, predicted, miss);
+        vphone_gen_ibc_target(tb, candidate, cflags, miss);
     }
-    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
-    tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
-    tcg_gen_goto_ptr(code);
 
     gen_set_label(miss);
-    tcg_gen_vphone_ibc_miss(&tb->vphone_ibr_tb, tb->cs_base, tb->flags, cflags);
+    tcg_gen_vphone_ibc_miss(cpu_pc, tb);
 }
 
+/*
+ * Called only from aarch64_tr_tb_stop for the final instruction.
+ * translator_loop already sets can_do_io before that instruction.
+ * RAS, IBC and jump-cache hits can chain without storing it again.
+ */
 static void vphone_gen_lookup_and_goto(DisasContext *s)
 {
     TranslationBlock *tb = s->base.tb;
@@ -882,7 +972,6 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
     TCGv_i64 h, t;
     TCGv_ptr jc, e;
     TCGv_i32 w;
-    int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
 
     if (!vphone_inline_lookup() || (tb_cflags(tb) & CF_NO_GOTO_PTR)) {
         tcg_gen_lookup_and_goto_ptr();
@@ -893,6 +982,13 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
      * checked in the helper only: the inline check (1) takes the helper too.
      */
     if (s->vphone_ras_ret && vphone_ras(s)) {
+#ifdef SINAPIS_RAS_X64
+        if (sinapis_ras_x64) {
+            /* The x64 call emitter performs the check before the helper. */
+            tcg_gen_vphone_ras_miss(cpu_pc, tb);
+            return;
+        }
+#endif
         vphone_gen_ras_ret(s);
         return;
     }
@@ -901,22 +997,14 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
         return;
     }
     if (vphone_inline_lookup() >= 1) {
-        tcg_gen_vphone_lookup_fast(tb->cs_base, tb->flags,
+        tcg_gen_vphone_lookup_fast(cpu_pc, tb->cs_base, tb->flags,
                                    tb_cflags(tb) & ~CF_INVALID);
         return;
     }
     slow = gen_new_label();
     h = tcg_temp_new_i64();
     t = tcg_temp_new_i64();
-    /* tb_jmp_cache_hash_func(pc) */
-    tcg_gen_shri_i64(t, cpu_pc, sh);
-    tcg_gen_xor_i64(t, t, cpu_pc);
-    tcg_gen_shri_i64(t, t, sh);
-    tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
-    tcg_gen_shri_i64(h, cpu_pc, TB_JMP_INSN_SHIFT);
-    tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
-    tcg_gen_or_i64(h, h, t);
-    tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
+    vphone_gen_jc_offset(h, cpu_pc);
     jc = tcg_temp_new_ptr();
     tcg_gen_ld_ptr(jc, tcg_env,
                    offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState));
@@ -949,8 +1037,6 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
         tcg_gen_ld_i32(g, jc, offsetof(CPUJumpCache, gen));
         tcg_gen_brcond_i32(TCG_COND_NE, w, g, slow);
     }
-    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
     {
         TCGv_ptr code = tcg_temp_new_ptr();
 
@@ -994,7 +1080,8 @@ static void gen_goto_tb(DisasContext *s, int n, int64_t diff)
         gen_a64_update_pc(s, diff);
         if (s->ss_active) {
             gen_step_complete_exception(s);
-        } else if ((tb_cflags(s->base.tb) & CF_PCREL) && vphone_xpage_links()) {
+        } else if ((tb_cflags(s->base.tb) & (CF_PCREL | CF_NO_GOTO_TB)) ==
+                   CF_PCREL && vphone_xpage_links()) {
             gen_goto_tb_checked(s, n);
         } else {
             vphone_gen_lookup_stat(s, n == 1 && diff == 4 ? 10 : 11);
@@ -1450,9 +1537,54 @@ static inline void gen_logic_CC(int sf, TCGv_i64 result)
     tcg_gen_movi_i32(cpu_VF, 0);
 }
 
+typedef enum {
+    A64_SET_FLAGS,
+    A64_CARRY_SET_FLAGS,
+    A64_CARRY_KEEP_FLAGS,
+} A64CarryMode;
+
+static bool gen_addsub_cv(TCGv_i64 dst, TCGv_i64 a, TCGv_i64 b,
+                          bool wide, bool sub, A64CarryMode mode)
+{
+#ifdef TCG_TARGET_HAS_addsub_cv
+    bool with_carry = mode != A64_SET_FLAGS;
+    static __thread int enabled = -1, carry_enabled;
+    if (unlikely(enabled < 0)) {
+        const char *v = getenv("SINAPIS_TCG_ADDSUB_CV");
+        enabled = !v || *v != '0';
+        v = getenv("SINAPIS_TCG_ADCS_CV");
+        carry_enabled = !v || *v != '0';
+    }
+    /* Leave compare against zero to constant folding. */
+    if (with_carry ? carry_enabled : enabled && b != tcg_constant_i64(0)) {
+        if (mode == A64_CARRY_KEEP_FLAGS) {
+            /* ADC/SBC consume C without replacing the guest flags. Dead
+             * outputs let the allocator forward the last limb's carry. */
+            tcg_gen_addsub_cv(dst, tcg_temp_new_i32(), tcg_temp_new_i32(),
+                              a, b, cpu_CF, wide, sub);
+            return true;
+        }
+        tcg_gen_addsub_cv(dst, cpu_CF, cpu_VF, a, b,
+                          with_carry ? cpu_CF : tcg_constant_i32(sub),
+                          wide, sub);
+        if (wide) {
+            gen_set_NZ64(dst);
+        } else {
+            tcg_gen_extrl_i64_i32(cpu_NF, dst);
+            tcg_gen_mov_i32(cpu_ZF, cpu_NF);
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
 /* dest = T0 + T1; compute C, N, V and Z flags */
 static void gen_add64_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 {
+    if (gen_addsub_cv(dest, t0, t1, true, false, A64_SET_FLAGS)) {
+        return;
+    }
     TCGv_i64 result, flag, tmp;
     result = tcg_temp_new_i64();
     flag = tcg_temp_new_i64();
@@ -1474,6 +1606,9 @@ static void gen_add64_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 
 static void gen_add32_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 {
+    if (gen_addsub_cv(dest, t0, t1, false, false, A64_SET_FLAGS)) {
+        return;
+    }
     TCGv_i32 t0_32 = tcg_temp_new_i32();
     TCGv_i32 t1_32 = tcg_temp_new_i32();
     TCGv_i32 tmp = tcg_temp_new_i32();
@@ -1501,6 +1636,9 @@ static void gen_add_CC(int sf, TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 /* dest = T0 - T1; compute C, N, V and Z flags */
 static void gen_sub64_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 {
+    if (gen_addsub_cv(dest, t0, t1, true, true, A64_SET_FLAGS)) {
+        return;
+    }
     /* 64 bit arithmetic */
     TCGv_i64 result, flag, tmp;
 
@@ -1523,6 +1661,9 @@ static void gen_sub64_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 
 static void gen_sub32_CC(TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
 {
+    if (gen_addsub_cv(dest, t0, t1, false, true, A64_SET_FLAGS)) {
+        return;
+    }
     /* 32 bit arithmetic */
     TCGv_i32 t0_32 = tcg_temp_new_i32();
     TCGv_i32 t1_32 = tcg_temp_new_i32();
@@ -3116,18 +3257,15 @@ static void gen_sysreg_undef(DisasContext *s, bool isread,
  * ended the TB with an exit to the main loop. Outside icount neither is needed: the readfn reads
  * env and the virtual clock (a seqlock reader). VPHONE_FAST_CNT=1 reads them
  * through helper_vphone_cnt_read without the BQL and keeps the TB going;
- * 0 (the default) = QEMU's way. The access check is unchanged. Off by
- * default: VPHONE_SYSREG_STATS showed iOS 27 reads CNTVCT_EL0 only ~14
- * thousand times a second (EL1; user code does not use MRS for its clock),
- * too few to matter.
+ * 0 restores the generic path. The access check is unchanged.
  */
 static bool vphone_fast_cnt(DisasContext *s, const ARMCPRegInfo *ri, bool isread)
 {
-    static int on = -1;
+    static __thread int on = -1;
 
     if (unlikely(on < 0)) {
         const char *e = getenv("VPHONE_FAST_CNT");
-        on = e && *e ? atoi(e) != 0 : 0;
+        on = e && *e ? atoi(e) != 0 : vphone_tcg_defaults();
     }
     return on && isread && ri->readfn && !(ri->type & ARM_CP_CONST) &&
            !(tb_cflags(s->base.tb) & CF_USE_ICOUNT) && vphone_is_counter_read(ri);
@@ -3138,11 +3276,10 @@ static bool vphone_fast_cnt(DisasContext *s, const ARMCPRegInfo *ri, bool isread
  * page with DC ZVA, 64 bytes at a time (256 per 16 KiB page, millions a
  * second when a process touches fresh memory), and each one called the
  * access-check helper and helper_dc_zva (a TLB lookup in C and a memset).
- * 1 (the default): the block is zeroed by stores in the generated code
- * through the softmmu fast path: first one byte at the operand's own
- * address, so that a fault reports that address as the helper's probe did,
- * then the aligned block in 16-byte stores; the slow path handles faults,
- * watchpoints, code pages and I/O. At EL1 on a core without EL2 the access
+ * 1 (the default): inline the block stores. On x86-64, a 64-byte block
+ * can use one TLB check; the generic sequence first stores one byte at
+ * the operand's own address so that a fault reports the original VA,
+ * then clears the block in 16-byte stores. At EL1 without EL2 the access
  * check (aa64_zva_access) cannot trap and is left out. Not with MTE.
  * 0: QEMU's helpers.
  */
@@ -3164,8 +3301,61 @@ static void vphone_gen_zva(DisasContext *s, TCGv_i64 va)
     TCGv_i64 zero = tcg_constant_i64(0);
     TCGv_i64 base = tcg_temp_new_i64();
     TCGv_i64 addr = tcg_temp_new_i64();
-    TCGv_i128 z = tcg_temp_new_i128();
+    TCGv_i128 z;
 
+#if defined(__x86_64__) && !defined(CONFIG_PLUGIN) && \
+    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_USER_ONLY)
+    if (len == 64 && !s->ata[0] && !s->ss_active &&
+        !(tb_cflags(s->base.tb) &
+          (CF_USE_ICOUNT | CF_MEMI_ONLY | CF_SINGLE_STEP))) {
+        int fi = mmuidx_to_fast_index(midx);
+        intptr_t f = offsetof(CPUNegativeOffsetState, tlb.f[fi]) -
+                     sizeof(CPUNegativeOffsetState);
+        TCGv_ptr table = tcg_temp_new_ptr();
+        TCGv_ptr entry = tcg_temp_new_ptr();
+        TCGLabel *slow = gen_new_label();
+        TCGLabel *done = gen_new_label();
+
+        /*
+         * The aligned block fits in one target page (checked at realize).
+         * Require a bare write tag: even one flag, including NOTDIRTY,
+         * FORCE_SLOW, INVALID or MMIO, excludes direct host stores.
+         */
+        tcg_gen_shri_i64(addr, va, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+        tcg_gen_ld_i64(base, tcg_env, f + offsetof(CPUTLBDescFast, mask));
+        tcg_gen_and_i64(addr, addr, base);
+        tcg_gen_ld_ptr(table, tcg_env, f + offsetof(CPUTLBDescFast, table));
+        tcg_gen_trunc_i64_ptr(entry, addr);
+        tcg_gen_add_ptr(entry, entry, table);
+        tcg_gen_ld_i64(addr, entry, offsetof(CPUTLBEntry, addr_write));
+        tcg_gen_andi_i64(base, va, TARGET_PAGE_MASK);
+        tcg_gen_brcond_i64(TCG_COND_NE, addr, base, slow);
+
+        tcg_gen_ld_i64(addr, entry, offsetof(CPUTLBEntry, addend));
+        tcg_gen_andi_i64(base, va, -64);
+        tcg_gen_add_i64(addr, addr, base);
+        tcg_gen_trunc_i64_ptr(entry, addr);
+        if (tcg_op_supported(INDEX_op_st_vec, TCG_TYPE_V256, 0)) {
+            TCGv_vec zeros = tcg_constant_vec(TCG_TYPE_V256, MO_64, 0);
+
+            tcg_gen_st_vec(zeros, entry, 0);
+            tcg_gen_st_vec(zeros, entry, 32);
+        } else {
+            for (int i = 0; i < 64; i += 8) {
+                tcg_gen_st_i64(zero, entry, i);
+            }
+        }
+        tcg_gen_br(done);
+
+        gen_set_label(slow);
+        /* Probe the original VA for faults and the block for watchpoints. */
+        gen_helper_dc_zva(tcg_env, va);
+        gen_set_label(done);
+        return;
+    }
+#endif
+
+    z = tcg_temp_new_i128();
     tcg_gen_qemu_st_i64(zero, va, midx, MO_UB);
     tcg_gen_andi_i64(base, va, -(int64_t)len);
     tcg_gen_concat_i64_i128(z, zero, zero);
@@ -4742,16 +4932,27 @@ static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
     }
     mop = endian | size | align;
 
-    elements = (a->q ? 16 : 8) >> size;
-    tcg_ebytes = tcg_constant_i64(1 << size);
-    for (r = 0; r < a->rpt; r++) {
-        int e;
-        for (e = 0; e < elements; e++) {
-            int xs;
-            for (xs = 0; xs < a->selem; xs++) {
-                int tt = (a->rt + r + xs) % 32;
-                do_vec_ld(s, tt, e, clean_addr, mop);
-                tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
+#if defined(SINAPIS_X64_NEON) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+    if (a->selem == 4 && size == MO_8 &&
+        sinapis_neon_available(SINAPIS_NEON_PIXELS)) {
+        tcg_debug_assert(a->rpt == 1);
+        gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
+                                  tcg_constant_i32(get_mem_index(s)),
+                                  tcg_constant_i32(a->q));
+    } else
+#endif
+    {
+        elements = (a->q ? 16 : 8) >> size;
+        tcg_ebytes = tcg_constant_i64(1 << size);
+        for (r = 0; r < a->rpt; r++) {
+            int e;
+            for (e = 0; e < elements; e++) {
+                int xs;
+                for (xs = 0; xs < a->selem; xs++) {
+                    int tt = (a->rt + r + xs) % 32;
+                    do_vec_ld(s, tt, e, clean_addr, mop);
+                    tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
+                }
             }
         }
     }
@@ -4833,16 +5034,27 @@ static bool trans_ST_mult(DisasContext *s, arg_ldst_mult *a)
     }
     mop = endian | size | align;
 
-    elements = (a->q ? 16 : 8) >> size;
-    tcg_ebytes = tcg_constant_i64(1 << size);
-    for (r = 0; r < a->rpt; r++) {
-        int e;
-        for (e = 0; e < elements; e++) {
-            int xs;
-            for (xs = 0; xs < a->selem; xs++) {
-                int tt = (a->rt + r + xs) % 32;
-                do_vec_st(s, tt, e, clean_addr, mop);
-                tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
+#if defined(SINAPIS_X64_NEON) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+    if (a->selem == 4 && size == MO_8 &&
+        sinapis_neon_available(SINAPIS_NEON_PIXELS)) {
+        tcg_debug_assert(a->rpt == 1);
+        gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
+                                  tcg_constant_i32(get_mem_index(s)),
+                                  tcg_constant_i32(a->q | 2));
+    } else
+#endif
+    {
+        elements = (a->q ? 16 : 8) >> size;
+        tcg_ebytes = tcg_constant_i64(1 << size);
+        for (r = 0; r < a->rpt; r++) {
+            int e;
+            for (e = 0; e < elements; e++) {
+                int xs;
+                for (xs = 0; xs < a->selem; xs++) {
+                    int tt = (a->rt + r + xs) % 32;
+                    do_vec_st(s, tt, e, clean_addr, mop);
+                    tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
+                }
             }
         }
     }
@@ -5685,6 +5897,20 @@ static bool trans_TBL_TBX(DisasContext *s, arg_TBL_TBX *a)
     if (fp_access_check(s)) {
         int len = (a->len + 1) * 16;
 
+#ifdef SINAPIS_X64_NEON
+        if (sinapis_neon_available(SINAPIS_NEON_TABLE)) {
+            TCGArg regs[4];
+
+            for (unsigned i = 0; i <= a->len; i++) {
+                regs[i] = vec_full_reg_offset(s, (a->rn + i) & 31);
+            }
+            sinapis_neon_tbl(vec_full_reg_offset(s, a->rd),
+                             vec_full_reg_offset(s, a->rm), regs,
+                             a->len + 1, a->tbx, a->q);
+            clear_vec_high(s, a->q, a->rd);
+            return true;
+        }
+#endif
         tcg_gen_gvec_2_ptr(vec_full_reg_offset(s, a->rd),
                            vec_full_reg_offset(s, a->rm), tcg_env,
                            a->q ? 16 : 8, vec_full_reg_size(s),
@@ -5694,10 +5920,8 @@ static bool trans_TBL_TBX(DisasContext *s, arg_TBL_TBX *a)
     return true;
 }
 
-typedef int simd_permute_idx_fn(int i, int part, int elements);
-
 static bool do_simd_permute(DisasContext *s, arg_qrrr_e *a,
-                            simd_permute_idx_fn *fn, int part)
+                            SinapisNeonPermute op, int part)
 {
     MemOp esz = a->esz;
     int datasize = a->q ? 16 : 8;
@@ -5711,6 +5935,15 @@ static bool do_simd_permute(DisasContext *s, arg_qrrr_e *a,
         return true;
     }
 
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_permute(op, vec_full_reg_offset(s, a->rd),
+                             vec_full_reg_offset(s, a->rn),
+                             vec_full_reg_offset(s, a->rm), esz, part, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
     tcg_res[0] = tcg_temp_new_i64();
     tcg_res[1] = a->q ? tcg_temp_new_i64() : NULL;
     tcg_ele = tcg_temp_new_i64();
@@ -5718,7 +5951,19 @@ static bool do_simd_permute(DisasContext *s, arg_qrrr_e *a,
     for (int i = 0; i < elements; i++) {
         int o, w, idx;
 
-        idx = fn(i, part, elements);
+        switch (op) {
+        case SINAPIS_NEON_UZP:
+            idx = 2 * i + part;
+            break;
+        case SINAPIS_NEON_TRN:
+            idx = (i & 1) * elements + (i & ~1) + part;
+            break;
+        case SINAPIS_NEON_ZIP:
+            idx = (i & 1) * elements + ((part * elements + i) >> 1);
+            break;
+        default:
+            g_assert_not_reached();
+        }
         read_vec_element(s, tcg_ele, (idx & elements ? a->rm : a->rn),
                          idx & (elements - 1), esz);
 
@@ -5738,29 +5983,12 @@ static bool do_simd_permute(DisasContext *s, arg_qrrr_e *a,
     return true;
 }
 
-static int permute_load_uzp(int i, int part, int elements)
-{
-    return 2 * i + part;
-}
-
-TRANS(UZP1, do_simd_permute, a, permute_load_uzp, 0)
-TRANS(UZP2, do_simd_permute, a, permute_load_uzp, 1)
-
-static int permute_load_trn(int i, int part, int elements)
-{
-    return (i & 1) * elements + (i & ~1) + part;
-}
-
-TRANS(TRN1, do_simd_permute, a, permute_load_trn, 0)
-TRANS(TRN2, do_simd_permute, a, permute_load_trn, 1)
-
-static int permute_load_zip(int i, int part, int elements)
-{
-    return (i & 1) * elements + ((part * elements + i) >> 1);
-}
-
-TRANS(ZIP1, do_simd_permute, a, permute_load_zip, 0)
-TRANS(ZIP2, do_simd_permute, a, permute_load_zip, 1)
+TRANS(UZP1, do_simd_permute, a, SINAPIS_NEON_UZP, 0)
+TRANS(UZP2, do_simd_permute, a, SINAPIS_NEON_UZP, 1)
+TRANS(TRN1, do_simd_permute, a, SINAPIS_NEON_TRN, 0)
+TRANS(TRN2, do_simd_permute, a, SINAPIS_NEON_TRN, 1)
+TRANS(ZIP1, do_simd_permute, a, SINAPIS_NEON_ZIP, 0)
+TRANS(ZIP2, do_simd_permute, a, SINAPIS_NEON_ZIP, 1)
 
 /*
  * Cryptographic AES, SHA, SHA512
@@ -7688,11 +7916,9 @@ static bool trans_FCMLA_v(DisasContext *s, arg_FCMLA_v *a)
 /* For low half, iterating up. */
 static bool do_3op_widening(DisasContext *s, MemOp memop, int top,
                             int rd, int rn, int rm, int idx,
-                            NeonGenTwo64OpFn *fn, bool acc)
+                            NeonGenTwo64OpFn *fn, bool acc, SinapisNeonWide op)
 {
-    TCGv_i64 tcg_op0 = tcg_temp_new_i64();
-    TCGv_i64 tcg_op1 = tcg_temp_new_i64();
-    TCGv_i64 tcg_op2 = tcg_temp_new_i64();
+    TCGv_i64 tcg_op0, tcg_op1, tcg_op2;
     MemOp esz = memop & MO_SIZE;
     int half = 8 >> esz;
     int top_swap, top_half;
@@ -7705,6 +7931,20 @@ static bool do_3op_widening(DisasContext *s, MemOp memop, int top,
         return true;
     }
 
+#ifdef SINAPIS_X64_NEON
+    if (op != SINAPIS_WIDE_SCALAR && esz <= MO_16 &&
+        sinapis_neon_available(SINAPIS_NEON_ALL)) {
+        sinapis_neon_widen(op, vec_full_reg_offset(s, rd),
+                          vec_full_reg_offset(s, rn), vec_full_reg_offset(s, rm),
+                          esz, memop & MO_SIGN, top, idx);
+        clear_vec_high(s, 1, rd);
+        return true;
+    }
+#endif
+
+    tcg_op0 = tcg_temp_new_i64();
+    tcg_op1 = tcg_temp_new_i64();
+    tcg_op2 = tcg_temp_new_i64();
     if (idx >= 0) {
         read_vec_element(s, tcg_op2, rm, idx, memop);
     }
@@ -7751,41 +7991,41 @@ static void gen_mulsub_i64(TCGv_i64 d, TCGv_i64 n, TCGv_i64 m)
 
 TRANS(SMULL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_mul_i64, false)
+      tcg_gen_mul_i64, false, SINAPIS_WIDE_MUL)
 TRANS(UMULL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_mul_i64, false)
+      tcg_gen_mul_i64, false, SINAPIS_WIDE_MUL)
 TRANS(SMLAL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      gen_muladd_i64, true)
+      gen_muladd_i64, true, SINAPIS_WIDE_MLA)
 TRANS(UMLAL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      gen_muladd_i64, true)
+      gen_muladd_i64, true, SINAPIS_WIDE_MLA)
 TRANS(SMLSL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      gen_mulsub_i64, true)
+      gen_mulsub_i64, true, SINAPIS_WIDE_MLS)
 TRANS(UMLSL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      gen_mulsub_i64, true)
+      gen_mulsub_i64, true, SINAPIS_WIDE_MLS)
 
 TRANS(SMULL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      tcg_gen_mul_i64, false)
+      tcg_gen_mul_i64, false, SINAPIS_WIDE_MUL)
 TRANS(UMULL_vi, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, a->idx,
-      tcg_gen_mul_i64, false)
+      tcg_gen_mul_i64, false, SINAPIS_WIDE_MUL)
 TRANS(SMLAL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      gen_muladd_i64, true)
+      gen_muladd_i64, true, SINAPIS_WIDE_MLA)
 TRANS(UMLAL_vi, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, a->idx,
-      gen_muladd_i64, true)
+      gen_muladd_i64, true, SINAPIS_WIDE_MLA)
 TRANS(SMLSL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      gen_mulsub_i64, true)
+      gen_mulsub_i64, true, SINAPIS_WIDE_MLS)
 TRANS(UMLSL_vi, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, a->idx,
-      gen_mulsub_i64, true)
+      gen_mulsub_i64, true, SINAPIS_WIDE_MLS)
 
 static void gen_sabd_i64(TCGv_i64 d, TCGv_i64 n, TCGv_i64 m)
 {
@@ -7823,28 +8063,28 @@ static void gen_uaba_i64(TCGv_i64 d, TCGv_i64 n, TCGv_i64 m)
 
 TRANS(SADDL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_add_i64, false)
+      tcg_gen_add_i64, false, SINAPIS_WIDE_ADD)
 TRANS(UADDL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_add_i64, false)
+      tcg_gen_add_i64, false, SINAPIS_WIDE_ADD)
 TRANS(SSUBL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_sub_i64, false)
+      tcg_gen_sub_i64, false, SINAPIS_WIDE_SUB)
 TRANS(USUBL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      tcg_gen_sub_i64, false)
+      tcg_gen_sub_i64, false, SINAPIS_WIDE_SUB)
 TRANS(SABDL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      gen_sabd_i64, false)
+      gen_sabd_i64, false, SINAPIS_WIDE_ABD)
 TRANS(UABDL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      gen_uabd_i64, false)
+      gen_uabd_i64, false, SINAPIS_WIDE_ABD)
 TRANS(SABAL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      gen_saba_i64, true)
+      gen_saba_i64, true, SINAPIS_WIDE_ABA)
 TRANS(UABAL_v, do_3op_widening,
       a->esz, a->q, a->rd, a->rn, a->rm, -1,
-      gen_uaba_i64, true)
+      gen_uaba_i64, true, SINAPIS_WIDE_ABA)
 
 static void gen_sqdmull_h(TCGv_i64 d, TCGv_i64 n, TCGv_i64 m)
 {
@@ -7898,23 +8138,23 @@ static void gen_sqdmlsl_s(TCGv_i64 d, TCGv_i64 n, TCGv_i64 m)
 
 TRANS(SQDMULL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      a->esz == MO_16 ? gen_sqdmull_h : gen_sqdmull_s, false)
+      a->esz == MO_16 ? gen_sqdmull_h : gen_sqdmull_s, false, SINAPIS_WIDE_SCALAR)
 TRANS(SQDMLAL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      a->esz == MO_16 ? gen_sqdmlal_h : gen_sqdmlal_s, true)
+      a->esz == MO_16 ? gen_sqdmlal_h : gen_sqdmlal_s, true, SINAPIS_WIDE_SCALAR)
 TRANS(SQDMLSL_v, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, -1,
-      a->esz == MO_16 ? gen_sqdmlsl_h : gen_sqdmlsl_s, true)
+      a->esz == MO_16 ? gen_sqdmlsl_h : gen_sqdmlsl_s, true, SINAPIS_WIDE_SCALAR)
 
 TRANS(SQDMULL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      a->esz == MO_16 ? gen_sqdmull_h : gen_sqdmull_s, false)
+      a->esz == MO_16 ? gen_sqdmull_h : gen_sqdmull_s, false, SINAPIS_WIDE_SCALAR)
 TRANS(SQDMLAL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      a->esz == MO_16 ? gen_sqdmlal_h : gen_sqdmlal_s, true)
+      a->esz == MO_16 ? gen_sqdmlal_h : gen_sqdmlal_s, true, SINAPIS_WIDE_SCALAR)
 TRANS(SQDMLSL_vi, do_3op_widening,
       a->esz | MO_SIGN, a->q, a->rd, a->rn, a->rm, a->idx,
-      a->esz == MO_16 ? gen_sqdmlsl_h : gen_sqdmlsl_s, true)
+      a->esz == MO_16 ? gen_sqdmlsl_h : gen_sqdmlsl_s, true, SINAPIS_WIDE_SCALAR)
 
 static bool do_addsub_wide(DisasContext *s, arg_qrrr_e *a,
                            MemOp sign, bool sub)
@@ -7933,6 +8173,16 @@ static bool do_addsub_wide(DisasContext *s, arg_qrrr_e *a,
     if (!fp_access_check(s)) {
         return true;
     }
+#ifdef SINAPIS_X64_NEON
+    if (esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_ALL)) {
+        sinapis_neon_widen(sub ? SINAPIS_WIDE_SUBW : SINAPIS_WIDE_ADDW,
+                          vec_full_reg_offset(s, a->rd),
+                          vec_full_reg_offset(s, a->rn),
+                          vec_full_reg_offset(s, a->rm), esz, sign, top, -1);
+        clear_vec_high(s, 1, a->rd);
+        return true;
+    }
+#endif
     tcg_op0 = tcg_temp_new_i64();
     tcg_op1 = tcg_temp_new_i64();
 
@@ -8813,6 +9063,15 @@ static bool trans_EXT_q(DisasContext *s, arg_EXT_q *a)
         return true;
     }
 
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_TABLE)) {
+        sinapis_neon_ext(vec_full_reg_offset(s, a->rd),
+                         vec_full_reg_offset(s, a->rn),
+                         vec_full_reg_offset(s, a->rm), a->imm);
+        clear_vec_high(s, true, a->rd);
+        return true;
+    }
+#endif
     lo = tcg_temp_new_i64();
     hi = tcg_temp_new_i64();
 
@@ -8983,6 +9242,46 @@ TRANS(FNMSUB, do_fmadd, a, true, false)
  * Advanced SIMD Across Lanes
  */
 
+#ifdef SINAPIS_X64_NEON
+/* Sum each adjacent byte pair in a separate halfword. The combined sum
+ * of both 64-bit halves is at most 4 * 255 per halfword. */
+static TCGv_i64 neon_byte_pairs(DisasContext *s, int rn, int half, bool sign)
+{
+    const uint64_t mask = UINT64_C(0x00ff00ff00ff00ff);
+    TCGv_i64 even = tcg_temp_new_i64();
+    TCGv_i64 odd = tcg_temp_new_i64();
+
+    read_vec_element(s, even, rn, half, MO_64);
+    if (sign) {
+        tcg_gen_xori_i64(even, even, UINT64_C(0x8080808080808080));
+    }
+    tcg_gen_shri_i64(odd, even, 8);
+    tcg_gen_andi_i64(even, even, mask);
+    tcg_gen_andi_i64(odd, odd, mask);
+    tcg_gen_add_i64(even, even, odd);
+    return even;
+}
+
+static void neon_byte_sum(DisasContext *s, arg_qrr_e *a, bool widen, bool sign)
+{
+    TCGv_i64 sum = neon_byte_pairs(s, a->rn, 0, sign);
+
+    if (a->q) {
+        TCGv_i64 high = neon_byte_pairs(s, a->rn, 1, sign);
+        tcg_gen_add_i64(sum, sum, high);
+    }
+    /* The top halfword of the product is the sum of all four partials.
+     * Even 16 * 255 cannot carry out of any halfword. */
+    tcg_gen_muli_i64(sum, sum, UINT64_C(0x0001000100010001));
+    tcg_gen_shri_i64(sum, sum, 48);
+    if (sign) {
+        tcg_gen_subi_i64(sum, sum, (a->q ? 16 : 8) * 128);
+    }
+    tcg_gen_ext_i64(sum, sum, widen ? MO_16 : MO_8);
+    write_fp_dreg(s, a->rd, sum);
+}
+#endif
+
 static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
                              MemOp src_sign, NeonGenTwo64OpFn *fn)
 {
@@ -8998,6 +9297,13 @@ static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
         return true;
     }
 
+#ifdef SINAPIS_X64_NEON
+    if (a->esz == MO_8 && fn == tcg_gen_add_i64 &&
+        sinapis_neon_available(SINAPIS_NEON_INTEGER)) {
+        neon_byte_sum(s, a, widen, src_sign != 0);
+        return true;
+    }
+#endif
     tcg_res = tcg_temp_new_i64();
     tcg_elt = tcg_temp_new_i64();
 
@@ -10105,7 +10411,28 @@ static void gen_rev32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
     tcg_gen_rotri_i64(tcg_rd, tcg_rd, 32);
 }
 
-TRANS(RBIT, gen_rr, a->rd, a->rn, a->sf ? gen_helper_rbit64 : gen_rbit32)
+static bool trans_RBIT(DisasContext *s, arg_RBIT *a)
+{
+    TCGv_i64 input = cpu_reg(s, a->rn);
+
+#if defined(__x86_64__) && !defined(CONFIG_PLUGIN) && \
+    !defined(CONFIG_TCG_INTERPRETER)
+    /* Keep the architectural write. A following CLZ can make it dead,
+     * but a TB boundary or a different consumer must still see RBIT. */
+    if (a->rd != 31) {
+        if (a->rd == a->rn) {
+            input = read_cpu_reg(s, a->rn, true);
+        }
+        s->rbit.input = input;
+        s->rbit.next_insn = s->base.num_insns + 1;
+        s->rbit.rd = a->rd;
+        s->rbit.sf = a->sf;
+    }
+#endif
+    (a->sf ? gen_helper_rbit64 : gen_rbit32)(cpu_reg(s, a->rd), input);
+    return true;
+}
+
 TRANS(REV16, gen_rr, a->rd, a->rn, a->sf ? gen_rev16_64 : gen_rev16_32)
 TRANS(REV32, gen_rr, a->rd, a->rn, a->sf ? gen_rev32 : gen_rev_32)
 TRANS(REV64, gen_rr, a->rd, a->rn, tcg_gen_bswap64_i64)
@@ -10133,7 +10460,6 @@ static void gen_cls32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
     tcg_gen_extu_i32_i64(tcg_rd, t32);
 }
 
-TRANS(CLZ, gen_rr, a->rd, a->rn, a->sf ? gen_clz64 : gen_clz32)
 TRANS(CLS, gen_rr, a->rd, a->rn, a->sf ? tcg_gen_clrsb_i64 : gen_cls32)
 
 /*
@@ -10157,6 +10483,18 @@ static void gen_ctz64(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
 {
     /* A zero source yields the register width. */
     tcg_gen_ctzi_i64(tcg_rd, tcg_rn, 64);
+}
+
+static bool trans_CLZ(DisasContext *s, arg_CLZ *a)
+{
+    /* CLZ(RBIT(x)) counts trailing zeros, including width for x == 0.
+     * Require an in-place CLZ so the pure RBIT helper can be eliminated. */
+    if (s->rbit.next_insn == s->base.num_insns &&
+        s->rbit.rd == a->rn && a->rn == a->rd && s->rbit.sf == a->sf) {
+        (a->sf ? gen_ctz64 : gen_ctz32)(cpu_reg(s, a->rd), s->rbit.input);
+        return true;
+    }
+    return gen_rr(s, a->rd, a->rn, a->sf ? gen_clz64 : gen_clz32);
 }
 
 static void gen_cnt32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
@@ -10536,8 +10874,10 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
     }
 
     tcg_rd = cpu_reg(s, a->rd);
-    tcg_rn = read_cpu_reg(s, a->rn, a->sf);
-    tcg_rm = read_cpu_reg(s, a->rm, a->sf);
+    /* Flag-setting ops already truncate both operands. A nonzero right
+     * shift still needs the narrow source before shifting. */
+    tcg_rn = read_cpu_reg(s, a->rn, a->sf || setflags);
+    tcg_rm = read_cpu_reg(s, a->rm, a->sf || (setflags && !a->sa));
 
     shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
 
@@ -10635,11 +10975,15 @@ static bool do_adc_sbc(DisasContext *s, arg_rrr_sf *a,
     tcg_rd = cpu_reg(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
 
+    tcg_y = cpu_reg(s, a->rm);
+    if (gen_addsub_cv(tcg_rd, tcg_rn, tcg_y, a->sf, is_sub,
+                      setflags ? A64_CARRY_SET_FLAGS : A64_CARRY_KEEP_FLAGS)) {
+        return true;
+    }
     if (is_sub) {
-        tcg_y = tcg_temp_new_i64();
-        tcg_gen_not_i64(tcg_y, cpu_reg(s, a->rm));
-    } else {
-        tcg_y = cpu_reg(s, a->rm);
+        TCGv_i64 inv = tcg_temp_new_i64();
+        tcg_gen_not_i64(inv, tcg_y);
+        tcg_y = inv;
     }
 
     if (setflags) {
@@ -12877,6 +13221,20 @@ static bool disas_apple_insn(DisasContext *s, uint32_t insn)
                     qemu_log_mask(LOG_UNIMP, "%s: used GENTER while still guarded.\n", __func__);
                     return false;
                 }
+#ifndef CONFIG_USER_ONLY
+                if (s->current_el == 1 && !s->ss_active &&
+                    !(tb_cflags(s->base.tb) & (CF_SINGLE_STEP | CF_NOIRQ |
+                      CF_BP_PAGE | CF_USE_ICOUNT | CF_NO_GOTO_PTR))) {
+                    TCGv_i64 next_pc = tcg_temp_new_i64();
+
+                    gen_pc_plus_diff(s, next_pc, 4);
+                    gen_helper_genter(tcg_env, next_pc, tcg_constant_i32(rd));
+                    /* The new GL changes the TB key. Re-read the CPU state. */
+                    tcg_gen_lookup_and_goto_ptr();
+                    s->base.is_jmp = DISAS_NORETURN;
+                    return true;
+                }
+#endif
                 gen_a64_update_pc(s, 0);
                 gen_ss_advance(s);
                 gen_exception_insn(s, 4, EXCP_GENTER, syn_aa64_genter(rd));
@@ -12925,6 +13283,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
 
     dc->isar = &arm_cpu->isar;
     dc->condjmp = 0;
+    dc->rbit.next_insn = 0;
     dc->pc_save = dc->base.pc_first;
     dc->gxf_active = arm_feature(env, ARM_FEATURE_GXF);
     dc->aarch64 = true;

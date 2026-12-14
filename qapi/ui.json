@@ -1720,3 +1720,85 @@
 { 'command': 'client_migrate_info',
   'data': { 'protocol': 'str', 'hostname': 'str', '*port': 'int',
             '*tls-port': 'int', '*cert-subject': 'str' } }
+
+
+##
+# @SinapisDisplayInfo:
+#
+# Current native display dimensions; zero until the guest chooses a mode.
+#
+# @width: Width in physical pixels.
+# @height: Height in physical pixels.
+#
+# Since: 10.2
+##
+{ 'struct': 'SinapisDisplayInfo',
+  'data': { 'width': 'uint32', 'height': 'uint32' } }
+
+##
+# @x-sinapis-display-info:
+#
+# Query a registered native frame source.
+#
+# @display: Source index, starting at zero.
+#
+# Since: 10.2
+##
+{ 'command': 'x-sinapis-display-info', 'data': { 'display': 'uint32' },
+  'returns': 'SinapisDisplayInfo' }
+
+##
+# @x-sinapis-display-bind:
+#
+# Bind a daemon-owned, initialized sinapis_frames v1 file. A mode change
+# detaches it; the daemon then creates a new mapping. No pixels cross QMP.
+#
+# @display: Source index.
+# @path: Absolute host path of the frame mapping.
+# @fps: Maximum frames per second, from 1 to 240.
+# @scale: Integer downsample factor: 1, 2 or 4.
+#
+# Since: 10.2
+##
+{ 'command': 'x-sinapis-display-bind',
+  'data': { 'display': 'uint32', 'path': 'str', 'fps': 'uint32',
+            'scale': 'uint32' } }
+
+##
+# @x-sinapis-display-unbind:
+#
+# Stop publishing and detach the native frame mapping.
+#
+# @display: Source index.
+#
+# Since: 10.2
+##
+{ 'command': 'x-sinapis-display-unbind', 'data': { 'display': 'uint32' } }
+
+##
+# @SINAPIS_DISPLAY_MODE:
+#
+# The display mode changed; any old mapping has been detached.
+#
+# @display: Source index.
+# @width: New physical pixel width.
+# @height: New physical pixel height.
+#
+# Since: 10.2
+##
+{ 'event': 'SINAPIS_DISPLAY_MODE',
+  'data': { 'display': 'uint32', 'width': 'uint32', 'height': 'uint32' } }
+
+##
+# @SINAPIS_FRAME:
+#
+# A frame has been published to the bound mapping.
+#
+# @display: Source index.
+# @seq: Sequence in this mapping.
+# @timestamp-ns: Monotonic completion timestamp in nanoseconds.
+#
+# Since: 10.2
+##
+{ 'event': 'SINAPIS_FRAME',
+  'data': { 'display': 'uint32', 'seq': 'uint64', 'timestamp-ns': 'uint64' } }

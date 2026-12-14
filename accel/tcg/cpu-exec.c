@@ -30,6 +30,7 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "qemu/atomic.h"
+#include "qemu/memalign.h"
 #include "qemu/rcu.h"
 #include "exec/log.h"
 #include "qemu/main-loop.h"
@@ -284,7 +285,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
  * vphone-linux: bring the jump cache entry for @pc towards the cache, for a
  * call's return address: by the time the callee returns, its lookup finds the
  * entry without a miss (returns were ~58% of an iOS guest's TB lookups, and
- * the entry load half of their cost). An entry is 48 bytes: both lines.
+ * the entry load half of their cost). Each slot is one aligned cache line.
  */
 void vphone_tb_jmp_cache_prefetch(CPUState *cpu, vaddr pc)
 {
@@ -292,7 +293,6 @@ void vphone_tb_jmp_cache_prefetch(CPUState *cpu, vaddr pc)
     const char *e = (const char *)&jc->array[tb_jmp_cache_hash_func(pc)];
 
     __builtin_prefetch(e, 0, 3);
-    __builtin_prefetch(e + sizeof(jc->array[0]) - 1, 0, 3);
 }
 
 static void log_cpu_exec(vaddr pc, CPUState *cpu,
@@ -440,16 +440,15 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
  * cs_base, flags and cflags as arguments (such a branch changes none of
  * them): the jump cache entry for the current pc is checked against them
  * and the cache's generation, without recomputing the CPU state; anything
- * else takes helper_lookup_tb_ptr. A call of three constants, a third of
- * the inline check's code (translate-a64.c vphone_gen_lookup_and_goto).
+ * else takes helper_lookup_tb_ptr. For position-independent TBs, pc must
+ * be the runtime branch destination, not the translator's guest address.
  */
-const void *HELPER(vphone_lookup_fast)(CPUArchState *env, uint64_t cs_base,
-                                       uint32_t flags, uint32_t cflags)
+static inline QEMU_ALWAYS_INLINE
+const void *vphone_lookup_slot(CPUArchState *env, uint64_t pc, uint32_t h,
+                               uint64_t cs_base, uint32_t flags, uint32_t cflags)
 {
     CPUState *cpu = env_cpu(env);
-    vaddr pc = cpu->cc->get_pc(cpu);
     CPUJumpCache *jc = cpu->tb_jmp_cache;
-    uint32_t h = tb_jmp_cache_hash_func(pc);
 
     tb_jmp_cache_check_inval(cpu, jc);
     if (likely(qatomic_read(&jc->array[h].tb) &&
@@ -464,26 +463,53 @@ const void *HELPER(vphone_lookup_fast)(CPUArchState *env, uint64_t cs_base,
     return HELPER(lookup_tb_ptr)(env);
 }
 
+const void *HELPER(vphone_lookup_fast)(CPUArchState *env, uint64_t pc,
+                                       uint64_t cs_base, uint32_t flags,
+                                       uint32_t cflags)
+{
+    return vphone_lookup_slot(env, pc, tb_jmp_cache_hash_func(pc),
+                              cs_base, flags, cflags);
+}
+
 void vphone_tlb_fill_code(CPUState *cpu, vaddr addr);
 
 /*
  * vphone-linux: the slow way of a checked cross-page link (VPHONE_XPAGE_LINKS,
  * translate-a64.c gen_goto_tb_checked) with VPHONE_XPAGE_REFILL: the jump
- * cache lookup with the branching TB's own keys (a direct branch changes
- * none of them), then, when it found a TB, the destination page's code entry
- * in the softmmu TLB, which the link checks, is filled if it is not there:
- * a jump cache hit never fills it, so after a TLB flush the link would
- * otherwise miss at every execution.
+ * cache is a second prediction if a shared caller branches into a private
+ * mapping. Validate the exact code translation, including all tag bits,
+ * and the live TB keys. A stale generation can only hit for the same code.
+ * Keep this path shared instead of expanding every direct branch.
  */
-const void *HELPER(vphone_xpage_slow)(CPUArchState *env, uint64_t cs_base,
-                                      uint32_t flags, uint32_t cflags)
+const void *HELPER(vphone_xpage_slow)(CPUArchState *env, uint64_t pc,
+                                      void *opaque, uint32_t fi)
 {
-    const void *tc_ptr = HELPER(vphone_lookup_fast)(env, cs_base, flags, cflags);
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *src = opaque;
+    uint32_t cflags = tb_cflags(src) & ~CF_INVALID;
+    CPUTLBDescFast *f = &cpu->neg.tlb.f[fi];
+    uintptr_t off = (pc >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & f->mask;
+    CPUTLBEntry *entry = (CPUTLBEntry *)((char *)f->table + off);
+    const void *tc_ptr;
 
+    if (qatomic_read(&entry->addr_code) == (pc & TARGET_PAGE_MASK)) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
+        uint32_t h = tb_jmp_cache_hash_func(pc);
+        TranslationBlock *dst = qatomic_read(&jc->array[h].tb);
+
+        if (dst && dst->vphone_host && dst->vphone_host == entry->addend + pc &&
+            tb_cflags(dst) == cflags && dst->flags == src->flags &&
+            dst->cs_base == src->cs_base) {
+            cpu->neg.can_do_io = true;
+            return dst->tc.ptr;
+        }
+        return HELPER(lookup_tb_ptr)(env);
+    }
+
+    /* A jump cache hit alone does not refill the fetch TLB after TLBI. */
+    tc_ptr = HELPER(vphone_lookup_fast)(env, pc, src->cs_base, src->flags, cflags);
     if (likely(tc_ptr != tcg_code_gen_epilogue)) {
-        CPUState *cpu = env_cpu(env);
-
-        vphone_tlb_fill_code(cpu, cpu->cc->get_pc(cpu));
+        vphone_tlb_fill_code(cpu, pc);
     }
     return tc_ptr;
 }
@@ -550,6 +576,11 @@ static uint32_t vphone_ibc_replace(void)
     return vphone_ibc_replace_n;
 }
 
+static bool vphone_ibc_skip_replace(void)
+{
+    return ++vphone_ibc_other & (vphone_ibc_replace() - 1);
+}
+
 void HELPER(vphone_ibc_hit)(void)
 {
     vphone_ibc_count(IBC_HIT);
@@ -565,48 +596,57 @@ void HELPER(vphone_ibc_hit)(void)
  * by itself at every use (the target's code translates to the TB's own host
  * address, keys equal, not invalid), so a stale or racing slot only misses.
  */
-const void *HELPER(vphone_ibc_miss)(CPUArchState *env, void *slotp,
-                                    uint64_t cs_base, uint32_t flags,
-                                    uint32_t cflags)
+const void *HELPER(vphone_ibc_miss)(CPUArchState *env, uint64_t pc, void *opaque)
 {
     CPUState *cpu = env_cpu(env);
-    TranslationBlock **slot = slotp;
+    /* Keep the call in registers on Win64. Only CF_INVALID can change
+     * while this TB is executing. It is never a destination key. */
+    TranslationBlock *src = opaque;
+    TranslationBlock **slot = &src->vphone_ibr_tb;
+    uint64_t cs_base = src->cs_base;
+    uint32_t flags = src->flags;
+    uint32_t cflags = tb_cflags(src) & ~CF_INVALID;
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     TranslationBlock *cur = qatomic_read(slot);
-    vaddr pc = cpu->cc->get_pc(cpu);
     const void *tc_ptr;
-    uint32_t h;
+    uint32_t h = tb_jmp_cache_hash_func(pc);
     TranslationBlock *t;
+    bool stats, other;
 
-    tc_ptr = HELPER(vphone_lookup_fast)(env, cs_base, flags, cflags);
+    tcg_debug_assert(src->jmp_reset_offset[0] == TB_JMP_OFFSET_INVALID);
+    tc_ptr = vphone_lookup_slot(env, pc, h, cs_base, flags, cflags);
     if (unlikely(tc_ptr == tcg_code_gen_epilogue)) {
         return tc_ptr;
     }
-    h = tb_jmp_cache_hash_func(pc);
+    /* Only the index is stable across a slow lookup. Reload the entry. */
     t = qatomic_read(&jc->array[h].tb);
-    if (!t || jc->array[h].pc != pc || t->tc.ptr != tc_ptr ||
-        t->cs_base != cs_base || t->flags != flags || t->cflags != cflags ||
-        !t->vphone_host) {
+    if (!t || jc->array[h].pc != pc) {
         return tc_ptr;
     }
     /*
-     * Another valid target than the cached one: a polymorphic site (such as
-     * objc_msgSend's final BRAA) would rewrite its slot, a line every vCPU
-     * running that code reads, at nearly every execution. Replace it only on
-     * every VPHONE_IBC_REPLACE-th such miss of this vCPU (default 8; 1 =
-     * always), which still lets a dominant target take the slot.
+     * The lookup already validated tc_ptr. For polymorphic calls, sample
+     * before touching either TB. Always refill an empty site or the same
+     * target's code TLB; a stale prediction can wait for a sample.
      */
-    if (cur && cur != t && !(qatomic_read(&cur->cflags) & CF_INVALID) &&
-        (++vphone_ibc_other & (vphone_ibc_replace() - 1))) {
-        if (vphone_ibc_stats()) {
-            vphone_ibc_count(IBC_HOST);
-        }
+    stats = vphone_ibc_stats();
+    other = cur && cur != t;
+    if (!stats && other && vphone_ibc_skip_replace()) {
+        return tc_ptr;
+    }
+    if (t->tc.ptr != tc_ptr || t->cs_base != cs_base || t->flags != flags ||
+        tb_cflags(t) != cflags || !t->vphone_host) {
+        return tc_ptr;
+    }
+    /* Diagnostic counts distinguish invalid sites from other targets. */
+    if (stats && other && !(qatomic_read(&cur->cflags) & CF_INVALID) &&
+        vphone_ibc_skip_replace()) {
+        vphone_ibc_count(IBC_HOST);
         return tc_ptr;
     }
     vphone_tlb_fill_code(cpu, pc);
-    if (vphone_ibc_stats()) {
+    if (stats) {
         vphone_ibc_count(!cur ? IBC_EMPTY : cur == t ? IBC_TLB :
-                         (cur->cflags != cflags || cur->flags != flags ||
+                         (tb_cflags(cur) != cflags || cur->flags != flags ||
                           cur->cs_base != cs_base) ? IBC_KEYS : IBC_HOST);
         if (cur != t) {
             vphone_ibc_count(IBC_FILL);
@@ -622,13 +662,13 @@ const void *HELPER(vphone_ibc_miss)(CPUArchState *env, void *slotp,
  * vphone-linux diagnostic (VPHONE_RAS_STATS=1): per vCPU thread, how returns
  * fared on the return-address stack (tb-jmp-cache.h), logged (LOG_GUEST_ERROR)
  * every 2^24 returns of a thread. hit: straight to the TB; the misses: target
- * not the pushed address, stamp changed (a mapping may have changed), no TB
+ * not the pushed address, exhausted stack (including mapping changes), no TB
  * known for the call site (first return, or a call at a page's end), TB keys
  * differ or TB invalidated. fill: a call site's TB recorded.
  */
-enum { RAS_HIT, RAS_PC, RAS_STAMP, RAS_EMPTY, RAS_NOSLOT, RAS_KEYS, RAS_FILL, RAS_N };
+enum { RAS_HIT, RAS_PC, RAS_EXHAUSTED, RAS_EMPTY, RAS_NOSLOT, RAS_KEYS, RAS_FILL, RAS_N };
 static const char *const vphone_ras_names[RAS_N] = {
-    "hit", "pc", "stamp", "empty", "noslot", "keys", "fill",
+    "hit", "pc", "exhausted", "empty", "noslot", "keys", "fill",
 };
 static __thread uint64_t vphone_ras_counts[RAS_N];
 static __thread uint64_t vphone_ras_rets;
@@ -672,7 +712,7 @@ void HELPER(vphone_ras_hit)(void)
 
 /*
  * vphone-linux: a return whose return-stack entry did not pass the inline
- * check (translate-a64.c vphone_gen_ras_ret; the entry is popped already):
+ * check (translate-a64.c vphone_gen_ras_ret; the entry is still on top):
  * the ordinary lookup (helper_vphone_lookup_fast), then, when the entry was
  * pushed for this very return address and no mapping can have changed since
  * the push, the TB found is recorded as its call site's return TB, which the
@@ -681,36 +721,42 @@ void HELPER(vphone_ras_hit)(void)
  * TB runs, as long as it is valid and its keys match (both checked at each
  * use).
  */
-const void *HELPER(vphone_ras_miss)(CPUArchState *env, uint64_t cs_base,
-                                    uint32_t flags, uint32_t cflags)
+const void *HELPER(vphone_ras_miss)(CPUArchState *env, uint64_t pc, void *opaque)
 {
     CPUState *cpu = env_cpu(env);
+    TranslationBlock *src = opaque;
+    uint32_t cflags = tb_cflags(src) & ~CF_INVALID;
     CPUJumpCache *jc = cpu->tb_jmp_cache;
-    VphoneRasEntry *e = &jc->ras[(jc->ras_top + 1) & (VPHONE_RAS_SIZE - 1)];
-    vaddr pc = cpu->cc->get_pc(cpu);
-    bool same = e->pc == pc && e->stamp == jc->ras_stamp;
+    uint64_t top = qatomic_read(&jc->ras_top);
+    VphoneRasEntry *e = &jc->ras[top / sizeof(*e)];
+    uint32_t h = tb_jmp_cache_hash_func(pc);
     const void *tc_ptr;
 
     if (vphone_ras_stats()) {
         TranslationBlock *t = e->tb;
-        int why = e->pc != pc ? RAS_PC :
-                  e->stamp != jc->ras_stamp ? RAS_STAMP :
+        int why = !top ? RAS_EXHAUSTED : e->pc != pc ? RAS_PC :
                   !e->slot ? RAS_NOSLOT : !t ? RAS_EMPTY : RAS_KEYS;
 
         vphone_ras_count(why);
     }
 
-    tc_ptr = HELPER(vphone_lookup_fast)(env, cs_base, flags, cflags);
+    tc_ptr = vphone_lookup_slot(env, pc, h, src->cs_base, src->flags, cflags);
 
-    /* the lookup may itself start a new generation (and so a new stamp) */
-    if (same && e->slot && tc_ptr != tcg_code_gen_epilogue &&
-        e->stamp == jc->ras_stamp) {
-        uint32_t h = tb_jmp_cache_hash_func(pc);
+    /* A lookup can invalidate the stack. Never resurrect an older prefix. */
+    if (!top || top != qatomic_read(&jc->ras_top)) {
+        return tc_ptr;
+    }
+    qatomic_set(&jc->ras_top, top - sizeof(*e));
+    if (e->pc == pc && e->slot && tc_ptr != tcg_code_gen_epilogue) {
         TranslationBlock *t = qatomic_read(&jc->array[h].tb);
+        TranslationBlock *caller = container_of(e->slot, TranslationBlock,
+                                                 vphone_ret_tb);
 
+        tcg_debug_assert(caller->jmp_reset_offset[1] == TB_JMP_OFFSET_INVALID);
         if (t && jc->array[h].pc == pc && t->tc.ptr == tc_ptr &&
-            t->cs_base == cs_base && t->flags == flags &&
-            t->cflags == cflags) {
+            t->cs_base == src->cs_base && t->flags == src->flags &&
+            tb_cflags(t) == cflags && caller->vphone_host && t->vphone_host &&
+            caller->vphone_host + caller->size == t->vphone_host) {
             qatomic_set(e->slot, t);
             if (vphone_ras_stats()) {
                 vphone_ras_count(RAS_FILL);
@@ -922,52 +968,61 @@ void cpu_exec_step_atomic(CPUState *cpu)
 
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 {
-    /*
-     * Get the rx view of the structure, from which we find the
-     * executable code address, and tb_target_set_jmp_target can
-     * produce a pc-relative displacement to jmp_target_addr[n].
-     */
-    const TranslationBlock *c_tb = tcg_splitwx_to_rx(tb);
     uintptr_t offset = tb->jmp_insn_offset[n];
     uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + offset;
     uintptr_t jmp_rw = jmp_rx - tcg_splitwx_diff;
 
+#ifdef SINAPIS_X64_COMPACT_TB
+    /* x64 always patches an aligned rel32 within the 2 GiB code buffer.
+     * There is no indirect jump reading a saved destination afterwards. */
+    qatomic_set((int32_t *)jmp_rw, addr - (jmp_rx + 4));
+#else
     tb->jmp_target_addr[n] = addr;
-    tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
+    tb_target_set_jmp_target(tcg_splitwx_to_rx(tb), n, jmp_rx, jmp_rw);
+#endif
 }
 
 static inline void tb_add_jump(TranslationBlock *tb, int n,
-                               TranslationBlock *tb_next, uintptr_t host)
+                               TranslationBlock *tb_next)
 {
-    uintptr_t old;
+    uintptr_t old, host = tb_next->vphone_host;
 
+#ifdef SINAPIS_SHADOW_INLINE
+    /* A one-shot cflags override may still select a pre-switch block. */
+    if ((tb_cflags(tb) ^ tb_cflags(tb_next)) & CF_SINAPIS_WINDOW) {
+        return;
+    }
+#endif
     qemu_thread_jit_write();
     assert(n < ARRAY_SIZE(tb->jmp_list_next));
     qemu_spin_lock(&tb_next->jmp_lock);
 
     /* make sure the destination TB is valid */
-    if (tb_next->cflags & CF_INVALID) {
+    if (!host || (tb_next->cflags & CF_INVALID)) {
+        goto out_unlock_next;
+    }
+    /*
+     * A vCPU that passed the host check can still be approaching the
+     * patched jump while a different vCPU unlinks it. Keep the physical
+     * destination fixed across relinks. A different mapping uses the
+     * per-CPU lookup, even if it raced the very first link.
+     */
+    old = qatomic_cmpxchg(&tb->vphone_jmp_host[n], 0, host);
+    if (old && old != host) {
         goto out_unlock_next;
     }
     /* Atomically claim the jump destination slot only if it was NULL */
-    old = qatomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL,
-                          (uintptr_t)tb_next);
+    old = qatomic_cmpxchg(&tb->jmp_dest[n], 0, tb_link_ref(tb_next));
     if (old) {
         goto out_unlock_next;
     }
-
-    /*
-     * The link's host address, for a checked cross-page exit, before the
-     * jump is patched: a CPU that sees the patched jump sees it.
-     */
-    qatomic_store_release(&tb->vphone_jmp_host[n], host);
 
     /* patch the native jump address */
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
 
     /* add in TB jmp list */
     tb->jmp_list_next[n] = tb_next->jmp_list_head;
-    tb_next->jmp_list_head = (uintptr_t)tb | n;
+    tb_next->jmp_list_head = tb_link_ref(tb) | n;
 
     qemu_spin_unlock(&tb_next->jmp_lock);
 
@@ -1296,12 +1351,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 last_tb = NULL;
             }
 
-            /* See if we can patch the calling TB. */
+            /* Single-page TBs already carry the exact code host address.
+             * No extra TLB probe or RAMBlock scan is needed for linking. */
             if (last_tb) {
-                void *host = NULL;
-
-                get_page_addr_code_hostp(cpu_env(cpu), s.pc, &host);
-                tb_add_jump(last_tb, tb_exit, tb, (uintptr_t)host);
+                tb_add_jump(last_tb, tb_exit, tb);
             }
 
             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
@@ -1371,7 +1424,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         tcg_target_initialized = true;
     }
 
-    cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+    cpu->tb_jmp_cache = qemu_memalign(_Alignof(CPUJumpCache),
+                                      sizeof(CPUJumpCache));
+    memset(cpu->tb_jmp_cache, 0, sizeof(CPUJumpCache));
     /* generation 0 is never current (tb-jmp-cache.h) */
     cpu->tb_jmp_cache->gen = cpu->tb_jmp_cache->last_gen = 1;
     tlb_init(cpu);
@@ -1380,11 +1435,16 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     return true;
 }
 
+static void free_jmp_cache(CPUJumpCache *jc)
+{
+    qemu_vfree(jc);
+}
+
 /* undo the initializations in reverse order */
 void tcg_exec_unrealizefn(CPUState *cpu)
 {
     tcg_iommu_free_notifier_list(cpu);
 
     tlb_destroy(cpu);
-    g_free_rcu(cpu->tb_jmp_cache, rcu);
+    call_rcu(cpu->tb_jmp_cache, free_jmp_cache, rcu);
 }

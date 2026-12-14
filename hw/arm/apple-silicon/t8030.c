@@ -2509,7 +2509,8 @@ static void t8030_sgx_capture(T8030GfxRegFile *rf, const char *kind,
                                MEMTXATTRS_UNSPECIFIED, buf,
                                chunk) == MEMTX_OK &&
             !buffer_is_zero(buf, chunk) &&
-            pwrite(fd, buf, chunk, off) != (ssize_t)chunk) {
+            (lseek(fd, off, SEEK_SET) != off ||
+             qemu_write_full(fd, buf, chunk) != (ssize_t)chunk)) {
             break;
         }
     }

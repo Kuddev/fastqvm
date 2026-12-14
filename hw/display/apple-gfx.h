@@ -13,6 +13,7 @@
 #include "ui/surface.h"
 #include "block/thread-pool.h"
 #include "qemu/queue.h"
+#include "qemu/notify.h"
 #include "qemu/thread.h"
 #include <reims_vgpu.h>
 
@@ -33,12 +34,16 @@ typedef struct AppleGFXDisplay {
     AppleGFXState *state;
     RvgDisplay *pgdisp;
     QemuConsole *con;
+    int sinapis_display; /* native frame sink, -1 when unregistered */
 
     /* Mutable state (BQL protected) */
     QEMUCursor *cursor;
     DisplaySurface *surface;
     RvgFrameTarget *target; /* The surface's size, BGRA8; NULL if refused */
+    uint8_t *readback; /* reusable worker buffer, idle under BQL */
+    size_t readback_bytes;
     bool rendering; /* A render into the surface is under way */
+    uint32_t saved_width, saved_height;
     /*
      * The guest presented a frame, or the surface changed, since the last
      * render began
@@ -47,6 +52,7 @@ typedef struct AppleGFXDisplay {
     /* Until then, on QEMU_CLOCK_REALTIME, a listener shows the surface */
     int64_t watched_until_ms;
     bool cursor_show;
+    bool cursor_pending;
 } AppleGFXDisplay;
 
 /* Callbacks' work for the BQL, in the order the callbacks came. */
@@ -64,6 +70,21 @@ struct AppleGFXState {
      * off the main loop.
      */
     ThreadPool *pool;
+    VMChangeStateEntry *state_change;
+    bool quiescing;
+    bool paused;
+    bool resume_pending;
+    NotifierWithReturn precopy;
+    RvgBytes suspended;
+    uint32_t blob_size;
+    uint8_t blob[65536];
+    RvgIOSurfaceDevice *mapper;
+    unsigned irq_pending; /* atomic, includes both MMIO interrupt sources */
+    uint32_t mapper_size;
+    uint8_t *mapper_blob;
+#ifndef RVG_IOSURFACE_SNAPSHOT_VERSION
+    bool mapper_used;
+#endif
     AppleGFXDisplayMode *display_modes;
     uint32_t num_display_modes;
     uint32_t num_displays; /* 1 to RVG_MAX_DISPLAY_PORTS, on ports 0 up */
@@ -97,6 +118,8 @@ struct AppleGFXState {
 };
 
 void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char *obj_name);
+extern const VMStateDescription vmstate_apple_gfx;
+void apple_gfx_drain(AppleGFXState *s);
 /*
  * Makes the device from @config, which the bus variant fills in with its
  * callbacks and flags, then its displays and their consoles.

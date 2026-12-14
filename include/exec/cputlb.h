@@ -131,11 +131,12 @@ void tlb_flush(CPUState *cpu);
  * tlb_flush_asid_switch:
  * @cpu: CPU whose TLB should be flushed (the current one)
  * @asid: the address space it switches to
+ * @keep: MMU indexes known to hold only ASID-independent translations
  *
- * tlb_flush() for a change of address space alone (vphone-linux): the
- * jump cache keeps the entries it filled under @asid in this epoch.
+ * Flush all other indexes and select the jump cache entries filled
+ * under @asid in this epoch.
  */
-void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid);
+void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid, MMUIdxMap keep);
 
 /**
  * tlb_flush_all_cpus_synced:
@@ -247,7 +248,8 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 static inline void tlb_flush(CPUState *cpu)
 {
 }
-static inline void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid)
+static inline void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
+                                         MMUIdxMap keep)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

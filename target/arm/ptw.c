@@ -1897,9 +1897,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
      * Note that QEMU ignores shareability and cacheability attributes,
      * so we don't need to do anything with the SH, ORGN, IRGN fields
      * in the TTBCR.  Similarly, TTBCR:A1 selects whether we get the
-     * ASID from TTBR0 or TTBR1, but QEMU's TLB doesn't currently
-     * implement any ASID-like capability so we can ignore it (instead
-     * we will always flush the TLB any time the ASID is changed).
+     * ASID from TTBR0 or TTBR1. The TLB has no ASID tag; an ASID
+     * switch flushes any index that may hold non-global translations.
      */
     ttbr = regime_ttbr(env, mmu_idx, param.select);
 
@@ -2380,7 +2379,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         result->cacheattrs.shareability = extract32(attrs, 8, 2);
     }
 
-    if (address >= 0xfffffe7000000000ULL &&
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        address >= 0xfffffe7000000000ULL &&
         address < 0xfffffe8000000000ULL) {
         static unsigned high_va_log_count;
         if (__atomic_fetch_add(&high_va_log_count, 1,
@@ -2395,6 +2395,16 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
                           level, access_type, result->f.prot, env->pc, mmu_idx);
         }
     }
+    /*
+     * Use the final leaf after AF/DBM retries and the actual TTBR selection
+     * (including TBI). Stage 2 clears the stage 1 result before its walk.
+     */
+    result->ttbr1_global = aarch64 && param.select &&
+        !extract64(descriptor, 11, 1) && /* nG */
+        (mmu_idx == ARMMMUIdx_Stage1_E1 ||
+         mmu_idx == ARMMMUIdx_Stage1_E1_PAN ||
+         mmu_idx == ARMMMUIdx_Stage1_GE1 ||
+         mmu_idx == ARMMMUIdx_Stage1_GE1_PAN);
     result->f.phys_addr = descaddr;
     result->f.lg_page_size = ctz64(page_size);
     return false;

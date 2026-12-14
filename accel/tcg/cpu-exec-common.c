@@ -26,7 +26,7 @@ bool tcg_allowed;
 
 bool tcg_cflags_has(CPUState *cpu, uint32_t flags)
 {
-    return cpu->tcg_cflags & flags;
+    return qatomic_read(&cpu->tcg_cflags) & flags;
 }
 
 void tcg_cflags_set(CPUState *cpu, uint32_t flags)
@@ -36,7 +36,7 @@ void tcg_cflags_set(CPUState *cpu, uint32_t flags)
 
 uint32_t curr_cflags(CPUState *cpu)
 {
-    uint32_t cflags = cpu->tcg_cflags;
+    uint32_t cflags = qatomic_read(&cpu->tcg_cflags);
 
     /*
      * Record gdb single-step.  We should be exiting the TB by raising

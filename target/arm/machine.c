@@ -396,6 +396,41 @@ static const VMStateDescription vmstate_wfxt_timer = {
     }
 };
 
+/*
+ * On M1-style CPUs, C1_6 writes both EL1 table slots but C1_7 can
+ * subsequently change [1][0] alone. The ordinary cpreg list covers
+ * [0][0] and [1][0]. Keep the other slots, the EL0 write mask and
+ * GL0 state, which are not exposed as raw coprocessor registers.
+ */
+static bool unified_sprr_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->env.sprr_cfg.unified_perms;
+}
+
+static bool unified_sprr_valid(void *opaque, int version_id)
+{
+    ARMCPU *cpu = opaque;
+
+    return unified_sprr_needed(opaque) && cpu->env.gxf.gxf_status_el[0] <= 1;
+}
+
+static const VMStateDescription vmstate_unified_sprr = {
+    .name = "cpu/unified-sprr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = unified_sprr_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(env.sprr.sprr_el_br_el1[0][1], ARMCPU),
+        VMSTATE_UINT64(env.sprr.sprr_el_br_el1[1][1], ARMCPU),
+        VMSTATE_UINT64(env.sprr.c3_0, ARMCPU),
+        VMSTATE_UINT64(env.gxf.gxf_status_el[0], ARMCPU),
+        VMSTATE_VALIDATE("valid unified SPRR and GL0 state", unified_sprr_valid),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool m_needed(void *opaque)
 {
     ARMCPU *cpu = opaque;
@@ -919,6 +954,10 @@ static int cpu_pre_load(void *opaque)
     ARMCPU *cpu = opaque;
     CPUARMState *env = &cpu->env;
 
+    /* The incoming count is checked against this local capacity before
+     * either register array is loaded, including on repeated restores. */
+    cpu->cpreg_vmstate_array_len = cpu->cpreg_array_len;
+
     /*
      * In an inbound migration where on the source FPSCR/FPSR/FPCR are 0,
      * there will be no fpcr_fpsr subsection so we won't call vfp_set_fpcr()
@@ -1119,6 +1158,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_serror,
         &vmstate_irq_line_state,
         &vmstate_wfxt_timer,
+        &vmstate_unified_sprr,
         NULL
     }
 };

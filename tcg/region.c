@@ -33,6 +33,7 @@
 #include "tcg/tcg.h"
 #include "exec/translation-block.h"
 #include "tcg-internal.h"
+#include "qemu/sinapis-shadow-tcg.h"
 #include "host/cpuinfo.h"
 
 
@@ -75,6 +76,10 @@ struct tcg_region_state {
 };
 
 static struct tcg_region_state region;
+
+#ifdef SINAPIS_X64_COMPACT_TB
+uintptr_t tcg_tb_base;
+#endif
 
 /*
  * This is an array of struct tcg_region_tree's, with padding.
@@ -410,6 +415,9 @@ void tcg_region_reset_all(void)
     unsigned int i;
 
     qemu_mutex_lock(&region.lock);
+#if defined(SINAPIS_SHADOW_PROBE) && !defined(CONFIG_PLUGIN)
+    sinapis_fault_sites_reset();
+#endif
     region.current = 0;
     region.agg_size_full = 0;
 
@@ -718,6 +726,10 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
 
     have_prot = alloc_code_gen_buffer(tb_size, splitwx, &error_fatal);
     assert(have_prot >= 0);
+#ifdef SINAPIS_X64_COMPACT_TB
+    QEMU_BUILD_BUG_ON(MAX_CODE_GEN_BUFFER_SIZE > UINT32_MAX);
+    tcg_tb_base = (uintptr_t)region.start_aligned;
+#endif
 
     /* Request large pages for the buffer and the splitwx.  */
     qemu_madvise(region.start_aligned, region.total_size, QEMU_MADV_HUGEPAGE);
@@ -838,6 +850,11 @@ size_t tcg_code_size(void)
         size_t size;
 
         size = qatomic_read(&s->code_gen_ptr) - s->code_gen_buffer;
+#ifdef SINAPIS_X64_COMPACT_TB
+        /* Include descriptors even though the code cursor no longer does. */
+        size += s->code_gen_buffer_size - TCG_HIGHWATER -
+                (qatomic_read(&s->code_gen_highwater) - s->code_gen_buffer);
+#endif
         assert(size <= s->code_gen_buffer_size);
         total += size;
     }

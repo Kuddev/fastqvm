@@ -1616,6 +1616,7 @@ typedef struct ARMCacheAttrs {
 typedef struct GetPhysAddrResult {
     CPUTLBEntryFull f;
     ARMCacheAttrs cacheattrs;
+    bool ttbr1_global;
 } GetPhysAddrResult;
 
 /**
@@ -1825,6 +1826,37 @@ static inline uint32_t pmu_num_counters(CPUARMState *env)
     ARMCPU *cpu = env_archcpu(env);
 
     return (cpu->isar.reset_pmcr_el0 & PMCRN_MASK) >> PMCRN_SHIFT;
+}
+
+/*
+ * EL2 can count events via MDCR_EL2.HPME even with PMCR.E clear.
+ * Otherwise a disabled PMU has no EL-dependent state to update:
+ * pmcr_write() samples fresh counter deltas before enabling counting.
+ */
+static inline bool pmu_el_change_needed(ARMCPU *cpu)
+{
+    return (cpu->env.cp15.c9_pmcr & PMCRE) ||
+           arm_feature(&cpu->env, ARM_FEATURE_EL2);
+}
+
+/*
+ * The hook lists are fixed during vCPU execution. Only skip the BQL
+ * for an empty list or a disabled PMU without any other callbacks.
+ */
+static inline bool arm_pre_el_change_hooks_needed(ARMCPU *cpu)
+{
+    ARMELChangeHook *first = QLIST_FIRST(&cpu->pre_el_change_hooks);
+
+    return first && (first->hook != pmu_pre_el_change ||
+                     QLIST_NEXT(first, node) || pmu_el_change_needed(cpu));
+}
+
+static inline bool arm_el_change_hooks_needed(ARMCPU *cpu)
+{
+    ARMELChangeHook *first = QLIST_FIRST(&cpu->el_change_hooks);
+
+    return first && (first->hook != pmu_post_el_change ||
+                     QLIST_NEXT(first, node) || pmu_el_change_needed(cpu));
 }
 
 /* Bits allowed to be set/cleared for PMCNTEN* and PMINTEN* */

@@ -43,6 +43,8 @@ struct HIDState {
     int32_t protocol;
     uint8_t idle;
     bool idle_pending;
+    bool preserve_touch_start; /* Device configuration, unchanged on reset. */
+    bool touch_start_dropped;  /* Transient drop state for a rejected touch. */
     QEMUTimer *idle_timer;
     HIDEventFunc event;
     QemuInputHandlerState *s;

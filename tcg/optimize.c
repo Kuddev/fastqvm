@@ -2189,6 +2189,46 @@ static bool fold_mul_highpart(OptContext *ctx, TCGOp *op)
     return finish_folding(ctx, op);
 }
 
+#ifdef TCG_TARGET_HAS_addsub_cv
+static bool fold_addsub_cv(OptContext *ctx, TCGOp *op)
+{
+    bool sub = op->args[6], wide = ctx->type == TCG_TYPE_I64;
+    TCGArg *a = op->args;
+
+    if (!sub) {
+        swap_commutative(a[0], &a[3], &a[4]);
+    }
+    bool cancel = sub && a[3] == a[4];
+    if (arg_is_const(a[5]) &&
+        (cancel || (arg_is_const(a[3]) && arg_is_const(a[4])))) {
+        uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+        uint64_t x = cancel ? 0 : arg_const_val(a[3]) & mask;
+        uint64_t y = cancel ? 0 : arg_const_val(a[4]) & mask;
+        bool extra = arg_const_val(a[5]) != sub;
+        uint64_t r = (sub ? x - y - extra : x + y + extra) & mask;
+        bool c = sub ? (extra ? x > y : x >= y) : (extra ? r <= x : r < x);
+        uint64_t v = (x ^ r) & (sub ? x ^ y : ~(x ^ y));
+
+        /* Both flags are i32, even when the arithmetic is 64-bit. */
+        ctx->type = TCG_TYPE_I32;
+        tcg_opt_gen_movi(ctx, opt_insert_before(ctx, op, 0, 2),
+                         a[1], c);
+        tcg_opt_gen_movi(ctx, opt_insert_before(ctx, op, 0, 2),
+                         a[2], (v >> (wide ? 32 : 0)) & 0x80000000u);
+        TCGOP_TYPE(op) = ctx->type = TCG_TYPE_I64;
+        return tcg_opt_gen_movi(ctx, op, a[0], r);
+    }
+
+    finish_folding(ctx, op);
+    /* A 32-bit operation writes a zero-extended 64-bit destination. */
+    if (!wide) {
+        arg_info(a[0])->z_mask = UINT32_MAX;
+    }
+    arg_info(a[1])->z_mask = 1;
+    return true;
+}
+#endif
+
 static bool fold_multiply2(OptContext *ctx, TCGOp *op)
 {
     swap_commutative(op->args[0], &op->args[2], &op->args[3]);
@@ -3145,6 +3185,11 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_add:
             done = fold_add(&ctx, op);
             break;
+#ifdef TCG_TARGET_HAS_addsub_cv
+        case INDEX_op_addsub_cv:
+            done = fold_addsub_cv(&ctx, op);
+            break;
+#endif
         case INDEX_op_add_vec:
             done = fold_add_vec(&ctx, op);
             break;

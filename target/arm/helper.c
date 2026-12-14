@@ -23,6 +23,7 @@
 #include "hw/irq.h"
 #include "system/cpu-timers.h"
 #include "exec/icount.h"
+#include "exec/replay-core.h"
 #include "system/kvm.h"
 #include "system/tcg.h"
 #include "qapi/error.h"
@@ -2700,11 +2701,10 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
         }
     }
     if (on) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = get_clock();
         qemu_mutex_lock(&lock);
         fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n",
-                (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec,
+                now,
                 env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
                 value & MAKE_64BIT_MASK(0, 48));
         qemu_mutex_unlock(&lock);
@@ -2725,6 +2725,7 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
  * global totals. Work of every thread of the process, on any vCPU, kernel
  * work on its behalf included, is counted; other processes are not.
  */
+#ifdef CONFIG_LINUX
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
 
@@ -2900,18 +2901,40 @@ void vphone_mark_op(CPUARMState *env, uint64_t op, uint64_t arg)
     qemu_mutex_unlock(&vphone_mark_lock);
 }
 
+#else
+/* Linux perf markers are diagnostic only; guest HINT remains a NOP elsewhere. */
+bool vphone_mark_on(void)
+{
+    return false;
+}
+
+void vphone_mark_op(CPUARMState *env, uint64_t op, uint64_t arg)
+{
+}
+
+static void vphone_mark_switch(unsigned asid)
+{
+}
+#endif
+
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    if (ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 && ri->crn == 2 &&
-        ri->crm == 0 && ri->opc2 == 0 &&
-        extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+    bool el1 = ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 &&
+               ri->crn == 2 && ri->crm == 0 && ri->opc2 <= 1;
+    uint64_t changed = cpreg_field_is_64bit(ri) ? raw_read(env, ri) ^ value : 0;
+    bool asid_changed = extract64(changed, 48, 16) != 0;
+
+    if (el1 && ri->opc2 == 1 && changed) {
+        /* A new TTBR1 base need not change the ASID. */
+        env->tlb_ng_dirty = UINT32_MAX;
+    }
+    if (el1 && ri->opc2 == 0 && asid_changed) {
         vphone_asid_trace(env, value);
         vphone_mark_switch(extract64(value, 48, 16));
     }
     /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
-    if (cpreg_field_is_64bit(ri) &&
-        extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+    if (asid_changed) {
         ARMCPU *cpu = env_archcpu(env);
 
         raw_write(env, ri, value);
@@ -2921,11 +2944,23 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
          * alone changes no mapping, so the jump cache keeps what it filled
          * under that ASID (tlb_flush_asid_switch(), tb-jmp-cache.h).
          */
-        if (ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 && ri->crn == 2 &&
-            ri->crm == 0 && ri->opc2 <= 1) {
-            uint64_t ttbr = (env->cp15.tcr_el[1] & TTBCR_A1)
-                            ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1];
-            tlb_flush_asid_switch(CPU(cpu), extract64(ttbr, 48, 16));
+        if (el1) {
+            bool a1 = env->cp15.tcr_el[1] & TTBCR_A1;
+            uint64_t ttbr = a1 ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1];
+            MMUIdxMap keep = 0;
+
+            /* Only vresearch101, a single-stage TTBR0 ASID switch. */
+            if (ri->opc2 == 0 && !a1 && env->sprr_cfg.unified_perms &&
+                !arm_feature(env, ARM_FEATURE_EL2) &&
+                !arm_feature(env, ARM_FEATURE_EL3) &&
+                (env->cp15.sctlr_el[1] & SCTLR_M)) {
+                keep = (ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                        ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN) &
+                       ~env->tlb_ng_dirty;
+            }
+            tlb_flush_asid_switch(CPU(cpu), extract64(ttbr, 48, 16), keep);
+            /* All marked indexes were flushed, including victim entries. */
+            env->tlb_ng_dirty = 0;
         } else {
             tlb_flush(CPU(cpu));
         }
@@ -8918,7 +8953,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         addr += 0x200;
     }
 
-    if (cs->cpu_index > 0 && cs->cpu_index < current_machine->smp.cpus) {
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        cs->cpu_index > 0 && cs->cpu_index < current_machine->smp.cpus) {
         /* Diagnostic: secondary AP cores' first exceptions (SMP bring-up) */
         static unsigned ap2_exc_log;
         if (__atomic_fetch_add(&ap2_exc_log, 1, __ATOMIC_RELAXED) < 60) {
@@ -8932,7 +8968,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                           env->cp15.sctlr_el[1], env->xregs[30]);
         }
     }
-    if (cs->cpu_index == current_machine->smp.cpus) {
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        cs->cpu_index == current_machine->smp.cpus) {
         /* Diagnostic: every exception the vresearch101 SEP core takes */
         static unsigned sep_exc_log;
         if (__atomic_fetch_add(&sep_exc_log, 1, __ATOMIC_RELAXED) < 200000) {
@@ -8949,7 +8986,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                           env->xregs[20]);
         }
     }
-    if (cs->exception_index == EXCP_UDEF &&
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        cs->exception_index == EXCP_UDEF &&
         env->pc >= 0xffffffff00000000ULL && cs->cpu_index != 0) {
         /* Diagnostic: sepOS undefined instruction; dump its x20 struct */
         static unsigned sepos_udef_log;
@@ -8982,7 +9020,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     case EXCP_GXF_ABORT:
         addr = env->gxf.gxf_abort_el[new_el];
         genter = true;
-        if (cs->cpu_index == 0 &&
+        if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+            cs->cpu_index == 0 &&
             __atomic_fetch_add(&gxf_abort_event_log, 1,
                                __ATOMIC_RELAXED) < 32) {
             qemu_log_mask(LOG_GUEST_ERROR,
@@ -8996,7 +9035,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     EXC_ABORT:
     case EXCP_PREFETCH_ABORT:
     case EXCP_DATA_ABORT:
-        if (env->pc >= 0x02000000 && env->pc < 0x02080000) {
+        if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+            env->pc >= 0x02000000 && env->pc < 0x02080000) {
             /* Diagnostic: aborts in the vresearch101 SEP ROM */
             MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
             hwaddr pa = cpu_get_phys_page_attrs_debug(
@@ -9008,7 +9048,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                           env->pc, env->exception.vaddress, pa,
                           env->exception.syndrome);
         }
-        if (cs->exception_index == EXCP_DATA_ABORT &&
+        if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+            cs->exception_index == EXCP_DATA_ABORT &&
             cs->cpu_index == 0 && env->exception.vaddress >= 0xfffffe0000000000ULL) {
             static unsigned high_va_abort_log;
             if (__atomic_fetch_add(&high_va_abort_log, 1,
@@ -9112,7 +9153,8 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         addr = env->gxf.gxf_enter_el[new_el];
         genter = true;
         env->gxf.esr_gl[new_el] = env->exception.syndrome;
-        if (cs->cpu_index == 0 && (env->xregs[16] >> 48) != 0 &&
+        if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+            cs->cpu_index == 0 && (env->xregs[16] >> 48) != 0 &&
             __atomic_fetch_add(&gxf_enter_event_log, 1,
                                __ATOMIC_RELAXED) < 32) {
             uint32_t insn = 0;
@@ -9265,6 +9307,35 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     qemu_log_mask(CPU_LOG_INT, "...to EL%d PC 0x%" PRIx64 " PSTATE 0x%x\n",
                   new_el, env->pc, pstate_read(env));
 }
+
+#ifdef CONFIG_TCG
+void HELPER(genter)(CPUARMState *env, uint64_t next_pc, uint32_t rd)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+    uint32_t syndrome = syn_aa64_genter(rd);
+
+    env->pc = next_pc;
+    /* Only an unobserved EL1 -> GL1 entry is local to the vCPU. */
+    if (unlikely(arm_feature(env, ARM_FEATURE_EL2) ||
+                 arm_feature(env, ARM_FEATURE_EL3) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu) ||
+                 icount_enabled() || replay_mode != REPLAY_MODE_NONE ||
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR) ||
+                 cs->singlestep_enabled || cpu_test_interrupt(cs, ~0) ||
+                 qatomic_load_acquire(&cs->exit_request))) {
+        raise_exception(env, EXCP_GENTER, syndrome, exception_target_el(env));
+    }
+
+    /* Share all PSTATE, banked register and hflags handling with exceptions. */
+    cs->exception_index = EXCP_GENTER;
+    env->exception.syndrome = syndrome;
+    env->exception.target_el = 1;
+    arm_cpu_do_interrupt_aarch64(cs);
+    cs->exception_index = -1;
+}
+#endif
 
 /*
  * Do semihosting call and set the appropriate return value. All the

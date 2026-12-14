@@ -61,3 +61,6 @@ C_O2_I1(r, r, L)
 C_O2_I2(a, d, a, r)
 C_O2_I2(r, r, L, L)
 C_O2_I3(a, d, 0, 1, r)
+#ifdef TCG_TARGET_HAS_addsub_cv
+C_O3_I3(r, r, r, 0, re, ri)
+#endif

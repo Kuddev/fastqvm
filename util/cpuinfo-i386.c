@@ -44,6 +44,11 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
         /* Our AES support requires PSHUFB as well. */
         info |= ((c & bit_AES) && (c & bit_SSSE3) ? CPUINFO_AES : 0);
 
+        /* The ARM SHA256SU1 implementation also needs PALIGNR. */
+        if ((b7 & (1u << 29)) && (c & bit_SSSE3)) {
+            info |= CPUINFO_SHA256;
+        }
+
         /* For AVX features, we must check available and usable. */
         if ((c & bit_AVX) && (c & bit_OSXSAVE)) {
             unsigned bv = xgetbv_low(0);

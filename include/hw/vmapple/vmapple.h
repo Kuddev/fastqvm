@@ -15,6 +15,8 @@
 #define TYPE_VMAPPLE_AES "vmapple-aes"
 
 #define TYPE_VMAPPLE_BDIF "vmapple-bdif"
+void vmapple_bdif_share_pci(DeviceState *dev, BlockBackend *aux,
+                            BlockBackend *root);
 
 #define TYPE_VMAPPLE_CFG "vmapple-cfg"
 

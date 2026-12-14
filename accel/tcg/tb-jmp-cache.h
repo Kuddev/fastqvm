@@ -16,6 +16,10 @@
 #define TB_JMP_CACHE_BITS 17
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
+#if defined(__x86_64__) && !defined(__ILP32__)
+#define VPHONE_IBC_HAS_VICTIM
+#endif
+
 /*
  * Invalidated in parallel; all accesses to 'tb' must be atomic.
  * A valid entry is read/written by a single CPU, therefore there is
@@ -37,7 +41,7 @@
  * an iOS guest makes tens of millions of indirect-branch lookups a second,
  * and the TB's own line was a second cache miss on each (perf: 16% of
  * tb_lookup on the compare, 37% on the entry load). The copies are written
- * with the entry by its own CPU; other CPUs only clear 'tb'.
+ * with the entry by its own CPU. Other CPUs may clear both TB pointers.
  */
 /*
  * vphone-linux: generations per address space. An ASID switch flushes the
@@ -70,26 +74,25 @@
  * (BL, BLR, BLRAA, ...) pushes its return address, the TB its call site last
  * returned to (tb->vphone_ret_tb: the return address is the call's next
  * instruction, in the same page, so that TB is fixed by the calling TB's
- * physical code) and 'ras_stamp'. A return (RET, RETAA, RETAB) pops the top
- * entry and jumps straight to its TB when the target is the pushed address,
- * the stamp is unchanged and the TB is valid (not CF_INVALID) with the
+ * physical code). A return (RET, RETAA, RETAB) pops the top entry and jumps
+ * straight to its TB when the target is the pushed address and the TB is
+ * valid (not CF_INVALID) with the
  * returning TB's flags, cs_base and cflags; anything else takes
- * helper_vphone_ras_miss, which also fills the call site's TB. 'ras_stamp'
- * changes at every event that changes or might change a mapping of this CPU
- * (whatever starts a jump cache generation or clears a page, an address
- * space switch, an emptied cache), so an unchanged stamp means the return
- * address still maps to the page the call ran from. A stale or mismatched
- * entry (longjmp, a context switch, an exception) only misses: the stack is
- * a prediction, checked before use.
+ * helper_vphone_ras_miss, which also fills the call site's TB.
+ *
+ * ras_top is a byte offset into ras. Entry 0 is permanently empty. Any
+ * possible mapping change on the owning CPU, or a global code flush while
+ * stopped, drops the stack with one store. Each push writes a fresh entry
+ * above the live prefix. A full stack restarts at entry 1. No pop wraps
+ * around to older mappings, even on an unmatched or redirected return.
  */
-#define VPHONE_RAS_BITS 5
+#define VPHONE_RAS_BITS 7
 #define VPHONE_RAS_SIZE (1 << VPHONE_RAS_BITS)
 
-typedef struct VphoneRasEntry {
+typedef struct QEMU_ALIGNED(32) VphoneRasEntry {
     vaddr pc;
     TranslationBlock *tb;
     TranslationBlock **slot;
-    uint64_t stamp;
 } VphoneRasEntry;
 
 typedef struct CPUJumpCache {
@@ -111,9 +114,8 @@ typedef struct CPUJumpCache {
     uint32_t inval;
     uint32_t inval_seen;
     /* vphone-linux: the return-address stack (above); top = last pushed */
-    uint32_t ras_top;
-    uint64_t ras_stamp;
-    VphoneRasEntry ras[VPHONE_RAS_SIZE];
+    uint64_t ras_top;
+    VphoneRasEntry ras[VPHONE_RAS_SIZE + 1];
     /* address space (its key + 1, 0 when empty) -> generation, this epoch */
     struct {
         uint32_t key;
@@ -121,7 +123,8 @@ typedef struct CPUJumpCache {
         uint32_t gen;
     } asid_gen[TB_JMP_ASID_SLOTS];
     uint32_t bgen[TB_JMP_BUCKETS];
-    struct {
+    /* Align each entry, not just the array, for a single cache-line hit. */
+    struct QEMU_ALIGNED(64) {
         TranslationBlock *tb;
         vaddr pc;
         uint64_t cs_base;
@@ -130,19 +133,34 @@ typedef struct CPUJumpCache {
         uint32_t cflags;
         uint32_t gen;
         uint32_t bgen;
+#ifdef VPHONE_IBC_HAS_VICTIM
+        /* Prediction only. Its keys, code address and validity are read
+         * from the live TB. It never inherits the primary's generation. */
+        TranslationBlock *victim;
+#endif
     } array[TB_JMP_CACHE_SIZE];
 } CPUJumpCache;
+
+QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 64);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array) % 64);
 
 /* A mapping of @jc's CPU may have changed: no return-stack entry is good. */
 static inline void tb_jmp_cache_ras_stale(CPUJumpCache *jc)
 {
-    qatomic_set(&jc->ras_stamp, jc->ras_stamp + 1);
+    qatomic_set(&jc->ras_top, 0);
 }
 
 /* Fill entry @h of @jc with @tb for @pc, in generation @gen. */
 static inline void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t h, vaddr pc,
                                      TranslationBlock *tb)
 {
+#ifdef VPHONE_IBC_HAS_VICTIM
+    TranslationBlock *old = qatomic_read(&jc->array[h].tb);
+
+    if (old && old != tb) {
+        qatomic_set(&jc->array[h].victim, old);
+    }
+#endif
     jc->array[h].pc = pc;
     jc->array[h].cs_base = tb->cs_base;
     jc->array[h].tc_ptr = tb->tc.ptr;

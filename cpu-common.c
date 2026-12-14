@@ -380,6 +380,7 @@ void free_queued_cpu_work(CPUState *cpu)
 void process_queued_cpu_work(CPUState *cpu)
 {
     struct qemu_work_item *wi;
+    bool notify = false;
 
     qemu_mutex_lock(&cpu->work_mutex);
     if (QSIMPLEQ_EMPTY(&cpu->work_list)) {
@@ -410,16 +411,20 @@ void process_queued_cpu_work(CPUState *cpu)
             g_free(wi);
         } else {
             qatomic_store_release(&wi->done, true);
+            notify = true;
         }
     }
     qemu_mutex_unlock(&cpu->work_mutex);
-    qemu_cond_broadcast(&qemu_work_cond);
+    if (notify) {
+        qemu_cond_broadcast(&qemu_work_cond);
+    }
 }
 
 /*
- * vphone-linux: run @cpu's queued work while the item at the head of its queue is not
- * exclusive, from inside its execution loop (a TLB flush barrier's wait, cputlb.c). Answers
- * false where an exclusive item waits at the head, which only the loop's exit runs.
+ * A TLB barrier waits outside the BQL. Drain only asynchronous, nonexclusive
+ * work here. Synchronous callers wait on qemu_work_cond with the BQL held;
+ * leave their items in order for the regular event loop to complete under
+ * that same lock. Returning false selects the barrier's exclusive fallback.
  */
 bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
 {
@@ -428,22 +433,17 @@ bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
     qemu_mutex_lock(&cpu->work_mutex);
     while (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
         wi = QSIMPLEQ_FIRST(&cpu->work_list);
-        if (wi->exclusive) {
+        if (wi->exclusive || !wi->free) {
             qemu_mutex_unlock(&cpu->work_mutex);
             return false;
         }
         QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
         qemu_mutex_unlock(&cpu->work_mutex);
         wi->func(cpu, wi->data);
+        g_free(wi);
         qemu_mutex_lock(&cpu->work_mutex);
-        if (wi->free) {
-            g_free(wi);
-        } else {
-            qatomic_store_release(&wi->done, true);
-        }
     }
     qemu_mutex_unlock(&cpu->work_mutex);
-    qemu_cond_broadcast(&qemu_work_cond);
     return true;
 }
 

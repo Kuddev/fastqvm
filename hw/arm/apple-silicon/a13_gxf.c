@@ -154,7 +154,8 @@ static void sprr_perm_el0_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                                 : env->sprr.mprr_el_br_el1[0][0];
     static unsigned logged;
 
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sprr: C1_5 write cpu%d el=%d pc=%016" PRIx64
                       " value=%016" PRIx64 " old=%016" PRIx64
@@ -221,7 +222,8 @@ static void sprr_c1_6_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     static unsigned logged;
 
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sprr: C1_6 write cpu%d pc=%016" PRIx64
                       " value=%016" PRIx64 " unified=%d guarded=%d\n",
@@ -236,6 +238,15 @@ static void sprr_c1_6_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         env->sprr.sprr_el_br_el1[1][0] = value;
         env->sprr.sprr_el_br_el1[1][1] = value;
+        /* PTW selects the SPRR bank by current EL, not by access index. */
+        MMUIdxMap mask = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                         ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
+        if (env->sprr_cfg.el1_filled_user) {
+            mask |= ARMMMUIdxBit_E10_0;
+            env->sprr_cfg.el1_filled_user = false;
+        }
+        tlb_flush_by_mmuidx(env_cpu(env), mask);
+        return;
     } else {
         if (env->sprr.sprr_el_br_el1[0][1] == value) {
             return;
@@ -265,7 +276,8 @@ static void sprr_c3_0_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     static unsigned logged;
 
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
+    if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
+        __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sprr: C3_0 write cpu%d pc=%016" PRIx64
                       " value=%016" PRIx64 " unified=%d guarded=%d\n",
@@ -625,6 +637,7 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
     },
     {
         .name = "SPRR_EL0BR0_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -651,13 +664,14 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
         .crm = 1,
         .opc2 = 6,
         .access = PL1_RW | PL0_R,
-        .type = ARM_CP_NO_RAW,
+        .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END,
         .readfn = sprr_c1_6_read,
         .writefn = sprr_c1_6_write,
         .resetfn = sprr_c1_6_reset,
     },
     {
         .name = "SPRR_EL1BR0_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -679,13 +693,14 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
         .crm = 3,
         .opc2 = 0,
         .access = PL1_RW,
-        .type = ARM_CP_NO_RAW,
+        .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END,
         .readfn = sprr_c3_0_read,
         .writefn = sprr_c3_0_write,
         .resetfn = sprr_c3_0_reset,
     },
     {
         .name = "MPRR_EL0BR0_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -699,6 +714,7 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
     },
     {
         .name = "MPRR_EL0BR1_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -712,6 +728,7 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
     },
     {
         .name = "MPRR_EL1BR0_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -725,6 +742,7 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
     },
     {
         .name = "MPRR_EL1BR1_EL1",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,
@@ -744,6 +762,7 @@ static const ARMCPRegInfo apple_a13_gxf_cp_reginfo[] = {
         // created by the OS in the GPU's shared address space); see
         // get_phys_addr_lpae(). The name is made up and the meaning inferred.
         .name = "MPRR_S3_6_C15_C3_5",
+        .type = ARM_CP_SUPPRESS_TB_END,
         .cp = CP_REG_ARM64_SYSREG_CP,
         .state = ARM_CP_STATE_AA64,
         .opc0 = 3,

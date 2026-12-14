@@ -40,6 +40,10 @@
    missed on a slot of another pc and went to the hash table).  */
 #define TB_JMP_PAGE_BITS 8
 #define TB_JMP_INSN_SHIFT 2
+/* For a 16 KiB code page, mix instruction bits 4..11 with bits 0..7.
+ * This is one-to-one within each KiB and distributes equal offsets in
+ * different KiB across the bucket. Leave the page hash intact for TLBI. */
+#define TB_JMP_FOLD_SHIFT (TB_JMP_INSN_SHIFT + TB_JMP_PAGE_BITS / 2)
 #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
 QEMU_BUILD_BUG_ON(TB_JMP_PAGE_BITS != TB_JMP_BUCKET_SHIFT);
 #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
@@ -54,8 +58,8 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
 
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
-    return tb_jmp_cache_hash_page(pc) |
-           ((pc >> TB_JMP_INSN_SHIFT) & TB_JMP_ADDR_MASK);
+    unsigned int slot = (pc >> TB_JMP_INSN_SHIFT) ^ (pc >> TB_JMP_FOLD_SHIFT);
+    return tb_jmp_cache_hash_page(pc) | (slot & TB_JMP_ADDR_MASK);
 }
 
 #else

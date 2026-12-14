@@ -51,10 +51,12 @@
 #include "cpu.h"
 #include "cpregs.h"
 #include "qemu/bitmap.h"
+#include "migration/vmstate.h"
 #include "qobject/qlist.h"
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "system/system.h"
+#include "qemu/sinapis-shadow-tcg.h"
 #include "system/block-backend-global-state.h"
 
 struct VResearchMachineState {
@@ -178,17 +180,21 @@ static void create_bdif(VResearchMachineState *vms)
     DriveInfo *di_aux = drive_get(IF_PFLASH, 0, 0);
     DriveInfo *di_root = drive_get(IF_PFLASH, 0, 1);
 
-    if (!di_aux) {
-        error_report("No AUX device. Please specify one as pflash drive.");
+    BlockBackend *aux = blk_by_name("aux-pci");
+    BlockBackend *root = blk_by_name("root-pci");
+    bool shared = !di_aux && !di_root && aux && root;
+
+    if (!shared && !di_aux) {
+        error_report("Provide both aux-pci and root-pci, or an AUX pflash drive.");
         exit(1);
     }
 
-    if (!di_root) {
+    if (!shared && !di_root) {
         /* Fall back to the first IF_VIRTIO device as root device */
         di_root = drive_get(IF_VIRTIO, 0, 0);
     }
 
-    if (!di_root) {
+    if (!shared && !di_root) {
         error_report("No root device. Please specify one as virtio drive.");
         exit(1);
     }
@@ -197,8 +203,12 @@ static void create_bdif(VResearchMachineState *vms)
     bdif_sb = SYS_BUS_DEVICE(bdif);
     sysbus_mmio_map(bdif_sb, 0, vms->memmap[VR_BDOOR].base);
 
-    qdev_prop_set_drive(DEVICE(bdif), "aux", blk_by_legacy_dinfo(di_aux));
-    qdev_prop_set_drive(DEVICE(bdif), "root", blk_by_legacy_dinfo(di_root));
+    if (shared) {
+        vmapple_bdif_share_pci(bdif, aux, root);
+    } else {
+        qdev_prop_set_drive(bdif, "aux", blk_by_legacy_dinfo(di_aux));
+        qdev_prop_set_drive(bdif, "root", blk_by_legacy_dinfo(di_root));
+    }
 
     sysbus_realize_and_unref(bdif_sb, &error_fatal);
 
@@ -383,20 +393,50 @@ static void create_vpiop(VResearchMachineState *vms)
  */
 #define IMPDEF_MAX_CPUS 64
 
-static uint64_t impdef_val[IMPDEF_MAX_CPUS][8][16][8];
-static DECLARE_BITMAP(impdef_seen, 8 * 16 * 8);
+#define IMPDEF_SLOTS (8 * 16 * 8)
+
+typedef struct ImpdefBank {
+    uint64_t implemented[IMPDEF_SLOTS / 64];
+    uint16_t count;
+    uint64_t values[IMPDEF_SLOTS];
+} ImpdefBank;
+
+static ImpdefBank impdef_banks[IMPDEF_MAX_CPUS];
+static DECLARE_BITMAP(impdef_seen, IMPDEF_SLOTS);
+
+/*
+ * The board adds these registers after ARM CPU realization, when the CPU
+ * migration list is already final. Save only the sink entries in encoding
+ * order. Verify the encoding set and the local count before loading values.
+ */
+static const VMStateDescription vmstate_impdef = {
+    .name = "vresearch101/impdef",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_ARRAY(implemented, ImpdefBank, IMPDEF_SLOTS / 64, 1,
+                      vmstate_info_uint64_equal, uint64_t),
+        VMSTATE_UINT16_EQUAL(count, ImpdefBank, NULL),
+        VMSTATE_VARRAY_UINT16_UNSAFE(values, ImpdefBank, count, 1,
+                                     vmstate_info_uint64, uint64_t),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static uint64_t *impdef_slot(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     int idx = MIN(env_cpu(env)->cpu_index, IMPDEF_MAX_CPUS - 1);
     int bit = (ri->opc1 * 16 + ri->crm) * 8 + ri->opc2;
 
-    if (!test_and_set_bit(bit, impdef_seen)) {
-        qemu_log_mask(LOG_UNIMP, "vresearch101: impdef sysreg S3_%d_C15_C%d_%d"
-                      " first used by cpu%d at pc 0x%" PRIx64 "\n",
-                      ri->opc1, ri->crm, ri->opc2, idx, env->pc);
+    /* The register bank is CPU-local, but the first-use log is shared. */
+    if (unlikely(qemu_loglevel_mask(LOG_UNIMP)) &&
+        !(qatomic_fetch_or(&impdef_seen[BIT_WORD(bit)], BIT_MASK(bit)) &
+          BIT_MASK(bit))) {
+        qemu_log("vresearch101: impdef sysreg S3_%d_C15_C%d_%d"
+                 " first used by cpu%d at pc 0x%" PRIx64 "\n",
+                 ri->opc1, ri->crm, ri->opc2, idx, env->pc);
     }
-    return &impdef_val[idx][ri->opc1][ri->crm][ri->opc2];
+    return ri->opaque;
 }
 
 static uint64_t impdef_read(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -410,36 +450,38 @@ static void impdef_write(CPUARMState *env, const ARMCPRegInfo *ri,
     *impdef_slot(env, ri) = value;
 }
 
-/* Reset values of the ones that matter (names as in Asahi Linux / m1n1) */
-static const struct {
-    int op1, crm, op2;
-    uint64_t value;
-} impdef_reset[] = {
-    /* APSTS_EL1.MKEYVld: the pointer-auth master key is valid (pauth no-op) */
-    { 6, 12, 4, 1 },
-};
+static void impdef_reset(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    *(uint64_t *)ri->opaque = ri->resetvalue;
+}
 
 static void define_impdef_sink(ARMCPU *cpu)
 {
-    int idx = MIN(CPU(cpu)->cpu_index, IMPDEF_MAX_CPUS - 1);
+    unsigned idx = CPU(cpu)->cpu_index;
+    ImpdefBank *bank;
 
-    for (int i = 0; i < ARRAY_SIZE(impdef_reset); i++) {
-        impdef_val[idx][impdef_reset[i].op1][impdef_reset[i].crm]
-                  [impdef_reset[i].op2] = impdef_reset[i].value;
+    if (idx >= IMPDEF_MAX_CPUS) {
+        error_report("vresearch101: invalid AP index %u", idx);
+        exit(1);
     }
+    bank = &impdef_banks[idx];
     for (int op1 = 0; op1 < 8; op1++) {
         for (int crm = 0; crm < 16; crm++) {
             for (int op2 = 0; op2 < 8; op2++) {
                 uint32_t key = ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP, 15,
                                                   crm, 3, op1, op2);
+                unsigned slot = (op1 * 16 + crm) * 8 + op2;
                 ARMCPRegInfo ri = {
                     .state = ARM_CP_STATE_AA64,
                     .opc0 = 3, .opc1 = op1, .crn = 15, .crm = crm,
                     .opc2 = op2,
                     .access = PL1_RW,
-                    .type = ARM_CP_IO | ARM_CP_NO_RAW,
+                    .type = ARM_CP_NO_RAW | ARM_CP_SUPPRESS_TB_END,
                     .readfn = impdef_read,
                     .writefn = impdef_write,
+                    .resetfn = impdef_reset,
+                    /* APSTS_EL1.MKEYVld starts with a valid master key. */
+                    .resetvalue = op1 == 6 && crm == 12 && op2 == 4,
                 };
 
                 if (ARMCPRegTable_cget(cpu->cp_regs, key)) {
@@ -447,10 +489,15 @@ static void define_impdef_sink(ARMCPU *cpu)
                 }
                 ri.name = g_strdup_printf("IMPDEF_S3_%d_C15_C%d_%d",
                                           op1, crm, op2);
+                bank->implemented[slot / 64] |= UINT64_C(1) << (slot % 64);
+                ri.opaque = &bank->values[bank->count];
+                bank->values[bank->count++] = ri.resetvalue;
                 define_one_arm_cp_reg(cpu, &ri);
             }
         }
     }
+    vmstate_register_with_alias_id(NULL, idx, &vmstate_impdef, bank, -1, 0,
+                                   &error_fatal);
 }
 
 /* timebase-frequency in the ADT's cpu nodes */
@@ -994,6 +1041,9 @@ static void mach_vresearch_init(MachineState *machine)
 
     memory_region_add_subregion(sysmem, vms->memmap[VR_MEM].base,
                                 machine->ram);
+#ifdef SINAPIS_SHADOW_PROBE
+    sinapis_tcg_shadow_register(machine->ram, smp_cpus);
+#endif
 
     create_gic(vms);
     create_gic_msi(vms);
@@ -1151,14 +1201,16 @@ static void vresearch_machine_class_init(ObjectClass *oc, const void *data)
      * are applied, hence an environment variable. A guest mapping smaller
      * than the target page still works: cputlb re-walks it on every access.
      */
-    mc->minimum_page_bits = 12;
+    mc->minimum_page_bits = 14;
     {
         const char *pb = getenv("VPHONE_TARGET_PAGE_BITS");
 
         if (pb && *pb) {
             int bits = atoi(pb);
 
-            if (bits >= 12 && bits <= 16) {
+            if (!strcmp(pb, "0")) {
+                mc->minimum_page_bits = 12;
+            } else if (bits >= 12 && bits <= 16) {
                 mc->minimum_page_bits = bits;
             } else {
                 error_report("VPHONE_TARGET_PAGE_BITS=%s ignored (12..16)", pb);

@@ -17,19 +17,26 @@
 #include "qemu/error-report.h"
 #include "qemu/lockable.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qapi/visitor.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-ui.h"
 #include "system/address-spaces.h"
-#include "migration/blocker.h"
+#include "migration/vmstate.h"
+#include "migration/misc.h"
+#include "block/aio-wait.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "ui/sinapis-display.h"
+#ifdef _WIN32
+#include "qemu/sinapis-shared-memory.h"
+#endif
 #include "apple-gfx.h"
 #include "apple-gfx-density.h"
 #include "trace.h"
@@ -40,15 +47,14 @@ static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
     { 1280, 1024, 60 },
 };
 
-static Error *apple_gfx_mig_blocker;
 static uint32_t next_pgdisplay_serial_num = 1;
 
 /* ------ Rendering and frame management ------ */
 
 /*
  * One frame: the display's current frame drawn into the frame target the
- * surface had when the render started, read into pixels of the job's own,
- * then copied into the surface.
+ * surface had when the render started. Read directly into the leased native
+ * slot at full resolution; only a console listener needs a surface copy.
  */
 typedef struct AppleGFXRenderJob {
     AppleGFXDisplay *d;
@@ -56,10 +62,13 @@ typedef struct AppleGFXRenderJob {
     /* The surface's size when the render started, which the target has. */
     uint32_t width;
     uint32_t height;
-    /* height rows of width * 4 bytes, in pixman's x8r8g8b8 layout */
+    /* Borrowed from write, or backed by owned for scaling/console only. */
     uint8_t *pixels;
+    uint8_t *owned;
+    size_t stride;
     /* The frame was encoded and its pixels read */
     bool encoded;
+    SinapisFrameWrite *write;
 } AppleGFXRenderJob;
 
 static void apple_gfx_render_frame_completed_bh(void *opaque);
@@ -77,27 +86,52 @@ static int apple_gfx_do_render(void *opaque)
      * of the target's pixels runs here too, so that a slow one never holds
      * the main loop, and with it the guest's other devices.
      */
-    status = rvg_display_encode_frame(job->d->pgdisp, job->target, NULL,
-                                      &frame);
-    if (status == RVG_OK) {
-        size_t stride = (size_t)job->width * 4;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        const char *step = "rvg_display_encode_frame";
 
-        rvg_frame_commit(frame);
-        rvg_frame_wait(frame);
-        rvg_frame_release(frame);
-        job->pixels = g_malloc(stride * job->height);
-        status = rvg_frame_target_read_pixels(job->target, job->pixels, stride,
-                                              stride * job->height);
+        status = rvg_display_encode_frame(job->d->pgdisp, job->target, NULL,
+                                          &frame);
+        if (status == RVG_OK) {
+            step = "rvg_frame_commit";
+            status = rvg_frame_commit(frame);
+            if (status == RVG_OK) {
+                step = "rvg_frame_wait";
+                status = rvg_frame_wait(frame);
+            }
+            rvg_frame_release(frame);
+        }
+        if (status == RVG_OK) {
+            break;
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: %s: %s\n", __func__, step,
+                      rvg_status_message(status));
+        /*
+         * A failed GPU completion leaves the target undefined. An idle
+         * guest may never present again. Try one fresh command buffer,
+         * never resubmit the failed one or read back stale pixels.
+         */
+        if (status != RVG_ERR_GPU) {
+            break;
+        }
+    }
+    if (status == RVG_OK) {
+        if (!job->pixels) {
+            job->owned = g_malloc(job->stride * job->height);
+            job->pixels = job->owned;
+        }
+        status = rvg_frame_target_read_pixels(job->target, job->pixels,
+                                              job->stride,
+                                              job->stride * job->height);
         if (status != RVG_OK) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "%s: rvg_frame_target_read_pixels: %s\n", __func__,
                           rvg_status_message(status));
         }
-    } else {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: rvg_display_encode_frame: %s\n",
-                      __func__, rvg_status_message(status));
     }
     job->encoded = status == RVG_OK;
+    if (job->encoded) {
+        sinapis_display_convert(job->write, job->pixels, job->stride);
+    }
 
     aio_bh_schedule_oneshot(qemu_get_aio_context(),
                             apple_gfx_render_frame_completed_bh, job);
@@ -115,7 +149,7 @@ static int apple_gfx_do_render(void *opaque)
  * change listener asked for it lately, and the display has no window of its
  * own. Otherwise it is drawn only when gfx_update asks for it.
  */
-static bool apple_gfx_watched(AppleGFXDisplay *d)
+static bool apple_gfx_console_watched(AppleGFXDisplay *d)
 {
     return !d->state->window &&
            qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < d->watched_until_ms;
@@ -126,7 +160,7 @@ static bool apple_gfx_watched(AppleGFXDisplay *d)
  * is under way, the guest has presented no frame since the last one began,
  * or the display has no mode or no target. Whether a render is under way.
  */
-static bool apple_gfx_render_new_frame(AppleGFXDisplay *d)
+static bool apple_gfx_render_new_frame(AppleGFXDisplay *d, bool force)
 {
     AppleGFXRenderJob *job;
 
@@ -134,17 +168,37 @@ static bool apple_gfx_render_new_frame(AppleGFXDisplay *d)
     if (d->rendering) {
         return true;
     }
-    if (!d->frame_dirty || d->surface == NULL || d->target == NULL) {
+    if (d->state->quiescing || !d->frame_dirty || !d->surface || !d->target) {
+        return false;
+    }
+    if (!force && !apple_gfx_console_watched(d) &&
+        !sinapis_display_due(d->sinapis_display)) {
+        return false;
+    }
+    uint32_t width = surface_width(d->surface), height = surface_height(d->surface);
+    SinapisFrameWrite *write = sinapis_display_begin(d->sinapis_display, width, height);
+    if (!write && !force && !apple_gfx_console_watched(d)) {
+        /* All slots leased: retry the dirty frame at the next deadline. */
+        sinapis_display_due(d->sinapis_display);
         return false;
     }
     d->frame_dirty = false;
     d->rendering = true;
-
     job = g_new0(AppleGFXRenderJob, 1);
     job->d = d;
     job->target = rvg_frame_target_retain(d->target);
-    job->width = surface_width(d->surface);
-    job->height = surface_height(d->surface);
+    job->width = width;
+    job->height = height;
+    job->write = write;
+    job->stride = (size_t)width * 4;
+    job->pixels = sinapis_display_readback(write, &job->stride);
+    if (!job->pixels && d->readback_bytes == job->stride * height) {
+        job->owned = g_steal_pointer(&d->readback);
+        job->pixels = job->owned;
+    } else {
+        g_clear_pointer(&d->readback, g_free);
+    }
+    d->readback_bytes = 0;
 
     thread_pool_submit_immediate(d->state->pool, apple_gfx_do_render, job,
                                  NULL);
@@ -158,12 +212,13 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
     DisplaySurface *surface = d->surface;
 
     assert(d->rendering);
-    d->rendering = false;
 
     /* Only update display if mode hasn't changed since we started rendering. */
-    if (job->encoded &&
-        job->width == surface_width(surface) &&
-        job->height == surface_height(surface)) {
+    bool present = job->encoded && surface &&
+                   job->width == surface_width(surface) &&
+                   job->height == surface_height(surface);
+    bool console = present && apple_gfx_console_watched(d);
+    if (console) {
         size_t stride = (size_t)job->width * 4;
         uint8_t *dst = surface_data(surface);
         uint32_t y;
@@ -171,22 +226,31 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
         /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
         for (y = 0; y < job->height; y++) {
             memcpy(dst + (size_t)y * surface_stride(surface),
-                   job->pixels + y * stride, stride);
+                   job->pixels + y * job->stride, stride);
         }
+    }
+    sinapis_display_finish(d->sinapis_display, job->write, present);
+    if (present && job->owned) {
+        d->readback = g_steal_pointer(&job->owned);
+        d->readback_bytes = job->stride * job->height;
+    }
+    d->rendering = false;
+    rvg_frame_target_release(job->target);
+    g_free(job->owned);
+    g_free(job);
+    if (console) {
         dpy_gfx_update_full(d->con);
     }
-    rvg_frame_target_release(job->target);
-    g_free(job->pixels);
-    g_free(job);
 
     /*
      * The render gfx_update asked for, if one did, drawn or not: an update
      * that waits for it, a screendump's, never waits for another.
      */
     graphic_hw_update_done(d->con);
-    if (apple_gfx_watched(d)) {
+    if (apple_gfx_console_watched(d) ||
+        sinapis_display_watched(d->sinapis_display)) {
         /* A frame the guest presented while this one rendered. */
-        apple_gfx_render_new_frame(d);
+        apple_gfx_render_new_frame(d, false);
     }
 }
 
@@ -203,9 +267,29 @@ static void new_frame_handler_bh(void *opaque)
     AppleGFXDisplay *d = opaque;
 
     d->frame_dirty = true;
-    if (apple_gfx_watched(d)) {
-        apple_gfx_render_new_frame(d);
+    if (apple_gfx_console_watched(d) ||
+        sinapis_display_watched(d->sinapis_display)) {
+        apple_gfx_render_new_frame(d, false);
     }
+}
+
+static void update_cursor(AppleGFXDisplay *d)
+{
+    RvgDisplayCoord position;
+
+    assert(bql_locked());
+    /*
+     * The position query takes the guest display lock, which a present
+     * can hold while waiting for the GPU. F7 has no console cursor.
+     * The library also forbids querying a linked page during pause.
+     */
+    if (d->state->quiescing || !qemu_console_is_visible(d->con)) {
+        d->cursor_pending = true;
+        return;
+    }
+    d->cursor_pending = false;
+    position = rvg_display_cursor_position(d->pgdisp);
+    dpy_mouse_set(d->con, position.x, position.y, d->cursor_show);
 }
 
 /*
@@ -219,6 +303,13 @@ static void apple_gfx_fb_update_display(void *opaque)
     AppleGFXDisplay *d = opaque;
 
     assert(bql_locked());
+    if (d->cursor_pending) {
+        update_cursor(d);
+    }
+    if (!apple_gfx_console_watched(d)) {
+        /* Native-only readback does not copy into QEMU's console surface. */
+        d->frame_dirty = true;
+    }
     d->watched_until_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
                           APPLE_GFX_WATCH_MS;
     /*
@@ -226,9 +317,17 @@ static void apple_gfx_fb_update_display(void *opaque)
      * signals completion with graphic_hw_update_done(). Without a render
      * under way the surface already has the newest frame.
      */
-    if (!apple_gfx_render_new_frame(d)) {
+    if (!apple_gfx_render_new_frame(d, true)) {
         graphic_hw_update_done(d->con);
     }
+}
+
+static void apple_gfx_sink_request(void *opaque)
+{
+    AppleGFXDisplay *d = opaque;
+    /* A new subscription also needs the last frame of an idle guest. */
+    d->frame_dirty = true;
+    apple_gfx_render_new_frame(d, false);
 }
 
 static const GraphicHwOps apple_gfx_fb_ops = {
@@ -273,16 +372,283 @@ static void set_mode(AppleGFXDisplay *d, uint32_t width, uint32_t height)
     }
 
     dpy_gfx_replace_surface(d->con, d->surface);
+    sinapis_display_mode(d->sinapis_display, width, height);
 }
 
-static void update_cursor(AppleGFXDisplay *d)
+static void apple_gfx_unpause(AppleGFXState *s)
 {
-    RvgDisplayCoord position;
-
-    assert(bql_locked());
-    position = rvg_display_cursor_position(d->pgdisp);
-    dpy_mouse_set(d->con, position.x, position.y, d->cursor_show);
+    if (s->paused) {
+        rvg_device_unpause(s->pgdev);
+        s->paused = false;
+    }
 }
+
+void apple_gfx_drain(AppleGFXState *s)
+{
+    s->quiescing = true;
+    /* Pair each pause once before suspend, reset or destruction. */
+    apple_gfx_unpause(s);
+    for (unsigned port = 0; port < s->num_displays; port++) {
+        AIO_WAIT_WHILE(qemu_get_aio_context(), s->displays[port].rendering);
+    }
+}
+
+#define APPLE_GFX_MAPPER_MAX (64 * MiB)
+
+static int apple_gfx_save_mapper(AppleGFXState *s)
+{
+#ifdef RVG_IOSURFACE_SNAPSHOT_VERSION
+    RvgBytes state = { 0 };
+
+    if (!s->mapper_blob) {
+        if (rvg_iosurface_device_save(s->mapper, &state) != RVG_OK ||
+            !state.length || state.length > APPLE_GFX_MAPPER_MAX) {
+            rvg_bytes_free(state);
+            error_report("apple-gfx: cannot snapshot the IOSurface mapper");
+            return -EIO;
+        }
+        s->mapper_size = state.length;
+        s->mapper_blob = g_memdup2(state.data, state.length);
+        rvg_bytes_free(state);
+    }
+#else
+    if (s->mapper_used) {
+        error_report("apple-gfx: active IOSurfaces need a snapshot-capable renderer");
+        return -ENOTSUP;
+    }
+#endif
+    /*
+     * The GPU has stopped and the mapper has joined its hardware queue.
+     * Deliver their last IRQs before the interrupt controller is saved.
+     * Only main-loop BHs decrement the count, under the BQL.
+     */
+    AIO_WAIT_WHILE(qemu_get_aio_context(), qatomic_read(&s->irq_pending));
+    return 0;
+}
+
+static int apple_gfx_suspend(AppleGFXState *s)
+{
+    if (s->resume_pending) {
+        return 0; /* Still paused with accepted GPU and mapper blobs. */
+    }
+    if (!s->suspended.data) {
+        apple_gfx_drain(s);
+        rvg_device_will_suspend(s->pgdev);
+        if (rvg_device_finish_suspend(s->pgdev, &s->suspended) != RVG_OK) {
+            return -EIO;
+        }
+        /*
+         * finish_suspend drops the FIFOs but retains the root node.
+         * If did_resume replaces a live root, its teardown clears the
+         * newly restored FIFO enable and interrupt state. Drop the old
+         * root before restoring any registers, including on save + cont.
+         */
+        rvg_device_stop(s->pgdev);
+    }
+    return apple_gfx_save_mapper(s);
+}
+
+static void apple_gfx_restart_frames(AppleGFXState *s)
+{
+    g_clear_pointer(&s->mapper_blob, g_free);
+    s->quiescing = false;
+    for (unsigned port = 0; port < s->num_displays; port++) {
+        AppleGFXDisplay *d = &s->displays[port];
+
+        if (d->cursor_pending) {
+            update_cursor(d);
+        }
+        new_frame_handler_bh(d);
+    }
+}
+
+static int apple_gfx_prepare_resume(AppleGFXState *s, const uint8_t *data,
+                                    size_t len)
+{
+    /* Drop any live root before will_resume restores FIFO enable and IRQs,
+     * covering both save+cont and cross-process -loadvm. */
+    rvg_device_stop(s->pgdev);
+    if (rvg_device_will_resume(s->pgdev, data, len, NULL) != RVG_OK) {
+        return -EINVAL;
+    }
+    s->resume_pending = true;
+    return 0;
+}
+
+static int apple_gfx_vm_changed(void *opaque, bool running, RunState state)
+{
+    AppleGFXState *s = opaque;
+
+    /* A normal pause keeps the FIFOs and guest task mappings alive. */
+    if (!running && state == RUN_STATE_PAUSED && !migration_is_running()) {
+        if (!s->paused && !s->suspended.data && !s->resume_pending) {
+            apple_gfx_drain(s);
+            rvg_device_pause(s->pgdev);
+            s->paused = true;
+        }
+        return 0;
+    }
+    if (running && s->paused) {
+        apple_gfx_unpause(s);
+        apple_gfx_restart_frames(s);
+        return 0;
+    }
+    if (!running && (state == RUN_STATE_SAVE_VM || state == RUN_STATE_PAUSED ||
+                     state == RUN_STATE_FINISH_MIGRATE)) {
+        return apple_gfx_suspend(s);
+    }
+    if (running && s->suspended.data) {
+        int ret = apple_gfx_prepare_resume(s, s->suspended.data,
+                                           s->suspended.length);
+        rvg_bytes_free(s->suspended);
+        s->suspended = (RvgBytes) { 0 };
+        if (ret < 0) {
+            return ret;
+        }
+    }
+    /* did_resume starts FIFOs and raises an IRQ. Wait for all VMState
+     * sections to load and for cont when the VM was paused. */
+    if (running && s->resume_pending) {
+        s->resume_pending = false;
+        rvg_device_did_resume(s->pgdev);
+        apple_gfx_restart_frames(s);
+    }
+    return 0;
+}
+
+/*
+ * A savevm of a stopped VM gets no further VM stop notification. Quiesce
+ * before RAM iteration so task flushes and completion stamps are included.
+ * Live migration of a running VM still suspends at FINISH_MIGRATE.
+ */
+static int apple_gfx_precopy(NotifierWithReturn *n, void *data, Error **errp)
+{
+    AppleGFXState *s = container_of(n, AppleGFXState, precopy);
+    PrecopyNotifyData *event = data;
+
+    if (event->reason == PRECOPY_NOTIFY_SETUP && !runstate_is_running() &&
+        apple_gfx_suspend(s) < 0) {
+        error_setg(errp, "apple-gfx: failed to suspend before RAM save");
+        return -EIO;
+    }
+    return 0;
+}
+
+static int apple_gfx_pre_save(void *opaque)
+{
+    AppleGFXState *s = opaque;
+
+    if (s->resume_pending) {
+        return 0; /* Still paused with the original blobs and display modes. */
+    }
+    if (apple_gfx_suspend(s) < 0 || !s->suspended.length ||
+        s->suspended.length > sizeof(s->blob)) {
+        return -EIO;
+    }
+    s->blob_size = s->suspended.length;
+    memcpy(s->blob, s->suspended.data, s->blob_size);
+    memset(s->blob + s->blob_size, 0, sizeof(s->blob) - s->blob_size);
+    for (unsigned port = 0; port < s->num_displays; port++) {
+        AppleGFXDisplay *display = &s->displays[port];
+        DisplaySurface *surface = display->surface;
+        display->saved_width = surface ? surface_width(surface) : 0;
+        display->saved_height = surface ? surface_height(surface) : 0;
+    }
+    return 0;
+}
+
+static int apple_gfx_pre_load(void *opaque)
+{
+    AppleGFXState *s = opaque;
+
+    g_clear_pointer(&s->mapper_blob, g_free);
+
+    apple_gfx_drain(s);
+    /* The incoming blob supersedes any local pause, even without a reset. */
+    s->resume_pending = false;
+    rvg_bytes_free(s->suspended);
+    s->suspended = (RvgBytes) { 0 };
+    return 0;
+}
+
+static int apple_gfx_post_load(void *opaque, int version_id)
+{
+    AppleGFXState *s = opaque;
+
+    if (!s->blob_size || s->blob_size > sizeof(s->blob)) {
+        return -EINVAL;
+    }
+#ifdef RVG_IOSURFACE_SNAPSHOT_VERSION
+    /* Rebind guest physical pages before the root FIFO and displays resume. */
+    if (rvg_iosurface_device_load(s->mapper, s->mapper_blob,
+                                  s->mapper_size) != RVG_OK) {
+        error_report("apple-gfx: invalid IOSurface mapper state");
+        return -EINVAL;
+    }
+#endif
+    for (unsigned port = 0; port < s->num_displays; port++) {
+        AppleGFXDisplay *display = &s->displays[port];
+        uint32_t width = display->saved_width, height = display->saved_height;
+
+        if (!!width != !!height || width > 8192 || height > 8192) {
+            return -EINVAL;
+        }
+        if (width) {
+            set_mode(display, width, height);
+        } else if (display->surface) {
+            rvg_frame_target_release(display->target);
+            display->target = NULL;
+            display->surface = NULL;
+            dpy_gfx_replace_surface(display->con, NULL);
+        }
+        sinapis_display_mode(display->sinapis_display, width, height);
+        sinapis_display_invalidate(display->sinapis_display);
+    }
+    return apple_gfx_prepare_resume(s, s->blob, s->blob_size);
+}
+
+static const VMStateDescription vmstate_apple_display = {
+    .name = "apple-gfx/display",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(saved_width, AppleGFXDisplay),
+        VMSTATE_UINT32(saved_height, AppleGFXDisplay),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+#ifdef RVG_IOSURFACE_SNAPSHOT_VERSION
+static bool mapper_size_valid(void *opaque, int version_id)
+{
+    AppleGFXState *s = opaque;
+
+    return s->mapper_size && s->mapper_size <= APPLE_GFX_MAPPER_MAX;
+}
+#endif
+
+const VMStateDescription vmstate_apple_gfx = {
+    .name = "apple-gfx",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = apple_gfx_pre_save,
+    .pre_load = apple_gfx_pre_load,
+    .post_load = apple_gfx_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(num_displays, AppleGFXState, NULL),
+        VMSTATE_STRUCT_ARRAY(displays, AppleGFXState, RVG_MAX_DISPLAY_PORTS,
+                             1, vmstate_apple_display, AppleGFXDisplay),
+        VMSTATE_UINT32(blob_size, AppleGFXState),
+        VMSTATE_BUFFER(blob, AppleGFXState),
+#ifdef RVG_IOSURFACE_SNAPSHOT_VERSION
+        VMSTATE_UINT32(mapper_size, AppleGFXState),
+        VMSTATE_VALIDATE("mapper-size", mapper_size_valid),
+        VMSTATE_VBUFFER_ALLOC_UINT32(mapper_blob, AppleGFXState, 1, NULL,
+                                     mapper_size),
+#endif
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 /* A copy of the RvgCursorGlyph, which is borrowed for its callback. */
 typedef struct AppleGFXCursorGlyph {
@@ -578,23 +944,19 @@ static const MemoryRegionOps apple_gfx_ops = {
 
 void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char *obj_name)
 {
+    for (uint32_t i = 0; i < RVG_MAX_DISPLAY_PORTS; i++) {
+        s->displays[i].sinapis_display = -1;
+    }
     trace_apple_gfx_common_init(obj_name, RVG_DEVICE_MMIO_SIZE);
     memory_region_init_io(&s->iomem_gfx, obj, &apple_gfx_ops, s, obj_name,
                           RVG_DEVICE_MMIO_SIZE);
     /*
-     * An access needs no BQL (the accessors' comment), and the library takes
-     * accesses from several threads at once. Under KVM a vCPU makes the
-     * access without taking the BQL, and the reentrancy guard, which would
-     * refuse a second vCPU's access while one is in the library, is off.
-     * HVF takes the BQL at every exit, and TCG for every access to I/O
-     * (cputlb.c), so under them the accesses stay one at a time.
+     * The library accepts concurrent accesses. KVM and vresearch101 TCG
+     * can dispatch individual registers without the BQL. IRQs always go
+     * through the main loop, including callbacks made on a vCPU thread.
      */
     memory_region_enable_lockless_io(&s->iomem_gfx);
 
-    /*
-     * TODO: reims-vgpu can suspend and resume the device
-     * (rvg_device_will_suspend and the rest): integrate it!
-     */
 }
 
 typedef struct AppleGFXMemoryWalk {
@@ -975,7 +1337,10 @@ static bool apple_gfx_parse_resolution(const char *str, uint16_t *width,
 bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                               RvgDeviceConfig *config, Error **errp)
 {
-    static const char display_name[] = "Reims vGPU";
+    static const char display_name[] = "Sinapis Display";
+#ifdef _WIN32
+    g_autofree SinapisMemorySection *sections = NULL;
+#endif
     g_autoptr(GArray) memory_ranges = NULL;
     g_autoptr(GArray) memory_files = NULL;
     g_autofree RvgDisplayMode *modes = NULL;
@@ -1041,14 +1406,6 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         return false;
     }
 
-    if (apple_gfx_mig_blocker == NULL) {
-        error_setg(&apple_gfx_mig_blocker,
-                  "Migration state blocked by apple-gfx display device");
-        if (migrate_add_blocker(&apple_gfx_mig_blocker, errp) < 0) {
-            return false;
-        }
-    }
-
     /* The library copies the ranges, and duplicates the files' descriptors. */
     memory_ranges = apple_gfx_new_memory_ranges(&memory_files);
     if (!apple_gfx_memory_files(memory_ranges, memory_files,
@@ -1073,7 +1430,24 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         s->displays[i].cursor_show = true;
     }
 
+#ifdef _WIN32
+    sections = g_new0(SinapisMemorySection, memory_ranges->len);
+    for (guint index = 0; index < memory_ranges->len; index++) {
+        RvgMemoryRange *range = &g_array_index(memory_ranges, RvgMemoryRange, index);
+        ram_addr_t offset;
+        RAMBlock *block = qemu_ram_block_from_host(range->host_address, false, &offset);
+        if (!block || !(sections[index].handle = sinapis_memory_section(block->mr))) {
+            error_setg(errp, "Sinapis GPU requires section-backed guest RAM");
+            goto fail;
+        }
+        sections[index].offset = offset;
+    }
+    config->memory_files = NULL;
+    status = sinapis_rvg_device_create_with_sections(config, sections,
+                                                     memory_ranges->len, &s->pgdev);
+#else
     status = rvg_device_create(config, &s->pgdev);
+#endif
     if (status != RVG_OK) {
         error_setg(errp, "apple-gfx: rvg_device_create: %s",
                    rvg_status_message(status));
@@ -1119,10 +1493,16 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         s->displays[i].con = graphic_console_init(dev, i,
                                                          &apple_gfx_fb_ops,
                                                          &s->displays[i]);
+        s->displays[i].sinapis_display =
+            sinapis_display_register(&s->displays[i], apple_gfx_sink_request);
     }
 
     /* App Nap would slow the VM while no window of QEMU's is seen. */
     apple_gfx_activity_begin();
+    s->state_change = qdev_add_vm_change_state_handler(dev, NULL,
+                                                       apple_gfx_vm_changed, s);
+    s->precopy.notify = apple_gfx_precopy;
+    precopy_add_notifier(&s->precopy);
     s->holds_activity = true;
     return true;
 
@@ -1144,6 +1524,18 @@ fail:
 
 void apple_gfx_common_finalize(AppleGFXState *s)
 {
+    if (s->state_change) {
+        precopy_remove_notifier(&s->precopy);
+        qemu_del_vm_change_state_handler(s->state_change);
+        apple_gfx_drain(s);
+        rvg_bytes_free(s->suspended);
+    }
+    for (uint32_t i = 0; i < RVG_MAX_DISPLAY_PORTS; i++) {
+        sinapis_display_unregister(s->displays[i].sinapis_display);
+        s->displays[i].sinapis_display = -1;
+        g_clear_pointer(&s->displays[i].readback, g_free);
+    }
+    g_clear_pointer(&s->mapper_blob, g_free);
     if (s->holds_activity) {
         s->holds_activity = false;
         apple_gfx_activity_end();

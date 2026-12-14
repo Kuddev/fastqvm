@@ -1039,3 +1039,5 @@ void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
     }
     tcg_swap_vecop_list(hold_list);
 }
+
+#include "sinapis-neon.c.inc"

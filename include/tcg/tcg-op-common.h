@@ -75,12 +75,27 @@ void tcg_gen_goto_tb(unsigned idx);
  */
 void tcg_gen_lookup_and_goto_ptr(void);
 void tcg_gen_goto_ptr(TCGv_ptr ptr);
-void tcg_gen_vphone_lookup_fast(uint64_t cs_base, uint32_t flags, uint32_t cflags);
-void tcg_gen_vphone_ras_miss(uint64_t cs_base, uint32_t flags, uint32_t cflags);
-void tcg_gen_vphone_xpage_slow(uint64_t cs_base, uint32_t flags, uint32_t cflags);
-void tcg_gen_vphone_ibc_miss(void *slot, uint64_t cs_base, uint32_t flags, uint32_t cflags);
+void tcg_gen_vphone_lookup_fast(TCGv_i64 pc, uint64_t cs_base,
+                                uint32_t flags, uint32_t cflags);
+#if defined(CONFIG_SOFTMMU) && defined(HOST_X86_64) && \
+    UINTPTR_MAX == UINT64_MAX && \
+    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_PLUGIN)
+#define SINAPIS_RAS_X64 1
+extern bool sinapis_ras_x64;
+#endif
+void tcg_gen_vphone_ras_miss(TCGv_i64 pc, TranslationBlock *src);
+void tcg_gen_vphone_xpage_slow(TCGv_i64 pc, TranslationBlock *src, unsigned fi);
+void tcg_gen_vphone_ibc_miss(TCGv_i64 pc, TranslationBlock *src);
 void tcg_gen_vphone_ras_hit(void);
 void tcg_gen_vphone_ibc_hit(void);
+
+#ifdef TCG_TARGET_HAS_addsub_cv
+/* Compute a + b + cin or a - b - (1 - cin) at 32 or 64 bits. Both carry
+ * arguments use 0/1 (one means no borrow). Return overflow in bit 31. */
+void tcg_gen_addsub_cv(TCGv_i64 dst, TCGv_i32 cf, TCGv_i32 vf,
+                       TCGv_i64 a, TCGv_i64 b, TCGv_i32 cin,
+                       bool wide, bool sub);
+#endif
 
 /* 32 bit ops */
 

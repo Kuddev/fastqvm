@@ -13,7 +13,7 @@
  * flushes' memsets and the larger tables made boot 13% slower.
  */
 #define CPU_TLB_DYN_MIN_BITS 10
-#define CPU_TLB_DYN_MAX_BITS (32 - TARGET_PAGE_BITS)
-#define CPU_TLB_DYN_DEFAULT_BITS 8
+#define CPU_TLB_DYN_MAX_BITS (CPU_TLB_INDEX_ADDR_BITS - TARGET_PAGE_BITS)
+#define CPU_TLB_DYN_DEFAULT_BITS 10
 
 #endif /* ACCEL_TCG_TLB_BOUNDS_H */

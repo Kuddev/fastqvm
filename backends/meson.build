@@ -10,6 +10,10 @@ system_ss.add([files(
   'confidential-guest-support.c',
 ), numa])
 
+if host_os == 'windows'
+  system_ss.add(files('hostmem-sinapis-windows.c'))
+endif
+
 if host_os != 'windows'
   system_ss.add(files('rng-random.c'))
   if host_os != 'emscripten'

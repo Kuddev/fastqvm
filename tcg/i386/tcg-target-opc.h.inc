@@ -25,6 +25,8 @@
  */
 
 DEF(x86_shufps_vec, 1, 2, 1, TCG_OPF_VECTOR)
+DEF(x86_pshufb_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(x86_palignr_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(x86_blend_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(x86_packss_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(x86_packus_vec, 1, 2, 0, TCG_OPF_VECTOR)

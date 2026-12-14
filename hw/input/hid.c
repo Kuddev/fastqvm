@@ -176,12 +176,46 @@ static void hid_pointer_sync(DeviceState *dev)
          * Queue full.  We are losing information, but we at least
          * keep track of most recent button state.
          */
+        if (hs->preserve_touch_start) {
+            prev = &hs->ptr.queue[(hs->head + hs->n - 1) & QUEUE_MASK];
+            curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
+            if (hs->touch_start_dropped) {
+                if (!(curr->buttons_state & 1)) {
+                    hs->touch_start_dropped = false;
+                    curr->buttons_state = prev->buttons_state;
+                    curr->xdx = prev->xdx;
+                    curr->ydy = prev->ydy;
+                    curr->dz = 0;
+                }
+            } else if ((prev->buttons_state & 1) && !(curr->buttons_state & 1)) {
+                prev->buttons_state = curr->buttons_state;
+                prev->xdx = curr->xdx;
+                prev->ydy = curr->ydy;
+                prev->dz = curr->dz;
+                hs->event(hs);
+            } else if (!(prev->buttons_state & 1) && (curr->buttons_state & 1)) {
+                hs->touch_start_dropped = true;
+            }
+        }
         return;
     }
 
     prev = &hs->ptr.queue[(hs->head + hs->n - 1) & QUEUE_MASK];
     curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
     next = &hs->ptr.queue[(hs->head + hs->n + 1) & QUEUE_MASK];
+
+    if (hs->preserve_touch_start && hs->touch_start_dropped) {
+        if (!(curr->buttons_state & 1)) {
+            hs->touch_start_dropped = false;
+            if (hs->n > 0) {
+                curr->buttons_state = prev->buttons_state;
+                curr->xdx = prev->xdx;
+                curr->ydy = prev->ydy;
+            }
+        }
+        curr->dz = 0;
+        return;
+    }
 
     if (hs->n > 0) {
         /*
@@ -191,7 +225,47 @@ static void hid_pointer_sync(DeviceState *dev)
          * into one.
          */
         if (curr->buttons_state == prev->buttons_state) {
-            event_compression = true;
+            HIDPointerEvent *prior = &hs->ptr.queue[(hs->head + hs->n - 2)
+                                                   & QUEUE_MASK];
+
+            /* A slow guest may not have polled the first contact yet.
+             * Preserve that position and merge only subsequent moves.
+             * Keep a slot for release even at the end of a burst. */
+            if (hs->preserve_touch_start && (prev->buttons_state & 1) &&
+                !(prior->buttons_state & 1)) {
+                if (hs->n == QUEUE_LENGTH - 2) {
+                    return;
+                }
+            } else {
+                event_compression = true;
+            }
+        } else if (hs->preserve_touch_start && (curr->buttons_state & 1) &&
+                   hs->n == QUEUE_LENGTH - 2) {
+            /* Never let a new press claim the last free slot without room for
+             * its release. Reclaim an older queued move slot first; if none
+             * exists, reject the entire touch so earlier reports stay intact. */
+            int victim = -1;
+            for (int i = 1; i < hs->n; i++) {
+                HIDPointerEvent *a = &hs->ptr.queue[(hs->head + i - 1) & QUEUE_MASK];
+                HIDPointerEvent *b = &hs->ptr.queue[(hs->head + i) & QUEUE_MASK];
+                if ((a->buttons_state & 1) && (b->buttons_state & 1)) {
+                    victim = i;
+                    break;
+                }
+            }
+            if (victim < 0) {
+                hs->touch_start_dropped = true;
+                curr->dz = 0;
+                return;
+            }
+            for (int i = victim; i < hs->n; i++) {
+                hs->ptr.queue[(hs->head + i) & QUEUE_MASK] =
+                    hs->ptr.queue[(hs->head + i + 1) & QUEUE_MASK];
+            }
+            hs->n--;
+            prev = &hs->ptr.queue[(hs->head + hs->n - 1) & QUEUE_MASK];
+            curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
+            next = &hs->ptr.queue[(hs->head + hs->n + 1) & QUEUE_MASK];
         }
     }
 
@@ -499,6 +573,7 @@ void hid_reset(HIDState *hs)
     }
     hs->head = 0;
     hs->n = 0;
+    hs->touch_start_dropped = false;
     hs->protocol = 1;
     hs->idle = 0;
     hs->idle_pending = false;

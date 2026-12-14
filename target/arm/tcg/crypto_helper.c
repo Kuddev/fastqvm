@@ -16,6 +16,10 @@
 #include "crypto/aes-round.h"
 #include "crypto/sm4.h"
 #include "vec_internal.h"
+#ifdef __x86_64__
+#include "host/cpuinfo.h"
+#include <immintrin.h>
+#endif
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
@@ -296,8 +300,62 @@ static uint32_t s1(uint32_t x)
     return ror32(x, 17) ^ ror32(x, 19) ^ (x >> 10);
 }
 
+#ifdef __x86_64__
+/* SHA256RNDS2 updates ABEF and leaves the previous ABEF as CDGH.
+ * Pack the two ARM halves in high-to-low x86 word order. Read every
+ * input before writing the result, including when vd aliases vm. */
+__attribute__((target("sha,ssse3")))
+static void sha256_rounds_x86(void *vd, const void *vn, const void *vm, bool h2)
+{
+    __m128i abcd = _mm_loadu_si128(h2 ? vn : vd);
+    __m128i efgh = _mm_loadu_si128(h2 ? vd : vn);
+    __m128i wk = _mm_loadu_si128(vm);
+    __m128i abef = _mm_shuffle_epi32(_mm_unpacklo_epi64(abcd, efgh), 0x1b);
+    __m128i cdgh = _mm_shuffle_epi32(_mm_unpackhi_epi64(abcd, efgh), 0x1b);
+    __m128 result;
+
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk, 8));
+    if (h2) {
+        result = _mm_shuffle_ps(_mm_castsi128_ps(abef), _mm_castsi128_ps(cdgh),
+                                _MM_SHUFFLE(0, 1, 0, 1));
+    } else {
+        result = _mm_shuffle_ps(_mm_castsi128_ps(abef), _mm_castsi128_ps(cdgh),
+                                _MM_SHUFFLE(2, 3, 2, 3));
+    }
+    _mm_storeu_si128(vd, _mm_castps_si128(result));
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha256_su0_x86(void *vd, const void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd);
+    __m128i m = _mm_loadu_si128(vm);
+
+    _mm_storeu_si128(vd, _mm_sha256msg1_epu32(d, m));
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha256_su1_x86(void *vd, const void *vn, const void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd);
+    __m128i n = _mm_loadu_si128(vn);
+    __m128i m = _mm_loadu_si128(vm);
+
+    d = _mm_add_epi32(d, _mm_alignr_epi8(m, n, 4));
+    _mm_storeu_si128(vd, _mm_sha256msg2_epu32(d, m));
+}
+#endif
+
 void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (cpuinfo & CPUINFO_SHA256) {
+        sha256_rounds_x86(vd, vn, vm, false);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
@@ -333,6 +391,13 @@ void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (cpuinfo & CPUINFO_SHA256) {
+        sha256_rounds_x86(vd, vn, vm, true);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
@@ -360,6 +425,13 @@ void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (cpuinfo & CPUINFO_SHA256) {
+        sha256_su0_x86(vd, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rm = vm;
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
@@ -378,6 +450,13 @@ void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (cpuinfo & CPUINFO_SHA256) {
+        sha256_su1_x86(vd, vn, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;

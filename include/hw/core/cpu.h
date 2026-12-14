@@ -290,6 +290,12 @@ typedef struct CPUTLBDesc {
     CPUTLBEntry vtable[CPU_VTLB_SIZE];
     CPUTLBEntryFull vfulltlb[CPU_VTLB_SIZE];
     CPUTLBEntryFull *fulltlb;
+    /* Direct slots populated since the last flush. UINT_MAX selects a
+     * full scan after overflow or when the table has been reallocated. */
+    unsigned int filled_count;
+    unsigned int filled[16];
+    /* Victim swaps that would stop colliding with 2K, 4K or 8K slots. */
+    uint16_t split_hits[3];
 } CPUTLBDesc;
 
 /*

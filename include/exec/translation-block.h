@@ -27,6 +27,17 @@ struct tb_tc {
     size_t size;
 };
 
+#if defined(HOST_X86_64) && !defined(CONFIG_TCG_INTERPRETER) && \
+    UINTPTR_MAX == UINT64_MAX && !defined(SINAPIS_LEGACY_TB)
+#define SINAPIS_X64_COMPACT_TB 1
+/* All TB links refer to the RW view of one <= 2 GiB buffer. The low bit
+ * retains the list index or invalidation tag. Offsets 0 and 1 are sentinels. */
+typedef uint32_t TBLink;
+extern uintptr_t tcg_tb_base;
+#else
+typedef uintptr_t TBLink;
+#endif
+
 struct TranslationBlock {
     /*
      * Guest PC corresponding to this block.  This must be the true
@@ -67,6 +78,7 @@ struct TranslationBlock {
 #define CF_NOIRQ         0x00010000 /* Generate an uninterruptible TB */
 #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
 #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
+#define CF_SINAPIS_WINDOW 0x00080000 /* Emit checked automatic Fastmem accesses */
 #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 
@@ -96,7 +108,7 @@ struct TranslationBlock {
      * list is protected by the PageDesc lock(s).
      */
 
-    uintptr_t page_next[2];
+    TBLink page_next[2];
     tb_page_addr_t page_addr[2];
 
     /* jmp_lock placed here to fill a 4-byte hole. Its documentation is below */
@@ -112,7 +124,9 @@ struct TranslationBlock {
 #define TB_JMP_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
     uint16_t jmp_insn_offset[2];  /* offset of direct jump insn */
+#ifndef SINAPIS_X64_COMPACT_TB
     uintptr_t jmp_target_addr[2]; /* target address */
+#endif
 
     /*
      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
@@ -131,9 +145,24 @@ struct TranslationBlock {
      * jmp_lock also protects the CF_INVALID cflag; a jump must not be chained
      * to a destination TB that has CF_INVALID set.
      */
-    uintptr_t jmp_list_head;
-    uintptr_t jmp_list_next[2];
-    uintptr_t jmp_dest[2];
+    TBLink jmp_list_head;
+    TBLink jmp_list_next[2];
+    TBLink jmp_dest[2];
+#ifdef SINAPIS_X64_COMPACT_TB
+    /*
+     * The terminating A64 instruction determines the two slots. Conditional
+     * branches use both direct exits. BL uses exit 0 and a return slot.
+     * BR/BLR and their authenticated forms have no direct exit and may use
+     * both predictions. Slot 1 remains the return slot for both call forms.
+     */
+    union {
+        uintptr_t vphone_jmp_host[2];
+        struct {
+            TranslationBlock *vphone_ibr_tb;
+            TranslationBlock *vphone_ret_tb;
+        };
+    };
+#else
     /*
      * vphone-linux cross-page links: for a checked exit n, the host address
      * of the destination's code when the exit was linked (0: not linked).
@@ -154,10 +183,16 @@ struct TranslationBlock {
      * Written by any CPU's helper_vphone_ibc_miss; checked at each use.
      */
     TranslationBlock *vphone_ibr_tb;
+#endif
 };
 
 /* The alignment given to TranslationBlock during allocation. */
 #define CODE_GEN_ALIGN  16
+
+#ifdef SINAPIS_X64_COMPACT_TB
+#define TCG_TB_STRIDE ROUND_UP(sizeof(TranslationBlock), CODE_GEN_ALIGN)
+QEMU_BUILD_BUG_ON(TCG_TB_STRIDE != 128);
+#endif
 
 /* Hide the qatomic_read to make code a little easier on the eyes */
 static inline uint32_t tb_cflags(const TranslationBlock *tb)

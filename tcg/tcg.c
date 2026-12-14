@@ -96,12 +96,19 @@ typedef struct QEMU_PACKED {
 
 struct TCGLabelQemuLdst {
     bool is_ld;             /* qemu_ld: true, qemu_st: false */
+#if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
+    uint8_t shadow_align;
+    struct SinapisFaultSite *fault_site;
+#endif
     MemOpIdx oi;
     TCGType type;           /* result type of a load */
     TCGReg addr_reg;        /* reg index for guest virtual addr */
     TCGReg datalo_reg;      /* reg index for low word to be loaded or stored */
     TCGReg datahi_reg;      /* reg index for high word to be loaded or stored */
     const tcg_insn_unit *raddr;   /* addr of the next IR of qemu_ld/st IR */
+#if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
+    const tcg_insn_unit *shadow_resume; /* RX address of the memory operation */
+#endif
     tcg_insn_unit *label_ptr[2]; /* label pointers to be updated */
     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
 };
@@ -415,6 +422,7 @@ static void G_GNUC_UNUSED set_jmp_insn_offset(TCGContext *s, int which)
     s->gen_tb->jmp_insn_offset[which] = tcg_current_code_size(s);
 }
 
+#ifndef SINAPIS_X64_COMPACT_TB
 static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
 {
     /*
@@ -423,6 +431,7 @@ static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
      */
     return (uintptr_t)tcg_splitwx_to_rx(&s->gen_tb->jmp_target_addr[which]);
 }
+#endif
 
 static int __attribute__((unused))
 tlb_mask_table_ofs(TCGContext *s, int which)
@@ -864,6 +873,7 @@ static int tcg_out_pool_finalize(TCGContext *s)
 #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2),
 #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3),
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4),
+#define C_O3_I3(A, B, C, D, E, F)       C_PFX6(c_o3_i3_, A, B, C, D, E, F),
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4),
 
 typedef enum {
@@ -889,6 +899,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode, TCGType, unsigned);
 #undef C_O2_I2
 #undef C_O2_I3
 #undef C_O2_I4
+#undef C_O3_I3
 #undef C_N1_O1_I4
 
 /* Put all of the constraint sets into an array, indexed by the enum. */
@@ -916,6 +927,7 @@ typedef struct TCGConstraintSet {
 #define C_O2_I2(O1, O2, I1, I2)         { 2, 2, { #O1, #O2, #I1, #I2 } },
 #define C_O2_I3(O1, O2, I1, I2, I3)     { 2, 3, { #O1, #O2, #I1, #I2, #I3 } },
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { #O1, #O2, #I1, #I2, #I3, #I4 } },
+#define C_O3_I3(A, B, C, D, E, F)       { 3, 3, { #A, #B, #C, #D, #E, #F } },
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { "&" #O1, #O2, #I1, #I2, #I3, #I4 } },
 
 static const TCGConstraintSet constraint_sets[] = {
@@ -937,6 +949,7 @@ static const TCGConstraintSet constraint_sets[] = {
 #undef C_O2_I2
 #undef C_O2_I3
 #undef C_O2_I4
+#undef C_O3_I3
 #undef C_N1_O1_I4
 
 /* Expand the enumerator to be returned from tcg_target_op_def(). */
@@ -959,6 +972,7 @@ static const TCGConstraintSet constraint_sets[] = {
 #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2)
 #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3)
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4)
+#define C_O3_I3(A, B, C, D, E, F)       C_PFX6(c_o3_i3_, A, B, C, D, E, F)
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4)
 
 /*
@@ -1201,6 +1215,9 @@ static const TCGOutOpLoad outop_ld = {
 
 /* Register allocation descriptions for every TCGOpcode. */
 static const TCGOutOp * const all_outop[NB_OPS] = {
+#ifdef TCG_TARGET_HAS_addsub_cv
+    [INDEX_op_addsub_cv] = &outop_addsub_cv,
+#endif
     OUTOP(INDEX_op_add, TCGOutOpBinary, outop_add),
     OUTOP(INDEX_op_addci, TCGOutOpAddSubCarry, outop_addci),
     OUTOP(INDEX_op_addcio, TCGOutOpBinary, outop_addcio),
@@ -1857,11 +1874,31 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
 }
 
 /*
- * Allocate TBs right before their corresponding translated code, making
- * sure that TBs and code are on different cache lines.
+ * Keep writes to TB descriptors off the translated code cache lines.
  */
 TranslationBlock *tcg_tb_alloc(TCGContext *s)
 {
+#ifdef SINAPIS_X64_COMPACT_TB
+    /*
+     * Each context owns its region. Grow code up at CODE_GEN_ALIGN and
+     * descriptors down from the page-aligned end. Leave the same overrun
+     * allowance between them that separates code from a guard page.
+     */
+    for (;;) {
+        void *next = QEMU_ALIGN_PTR_UP(s->code_gen_ptr, CODE_GEN_ALIGN);
+        void *limit = s->code_gen_highwater;
+
+        if (likely(limit - next >= (ptrdiff_t)TCG_TB_STRIDE)) {
+            limit -= TCG_TB_STRIDE;
+            qatomic_set(&s->code_gen_highwater, limit);
+            qatomic_set(&s->code_gen_ptr, next);
+            return limit + TCG_HIGHWATER;
+        }
+        if (tcg_region_alloc(s)) {
+            return NULL;
+        }
+    }
+#else
     uintptr_t align = qemu_icache_linesize;
     TranslationBlock *tb;
     void *next;
@@ -1878,6 +1915,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     }
     qatomic_set(&s->code_gen_ptr, next);
     return tb;
+#endif
 }
 
 void tcg_prologue_init(void)
@@ -3218,9 +3256,9 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
         if (op->life) {
             unsigned life = op->life;
 
-            if (life & (SYNC_ARG * 3)) {
+            if (life & (DEAD_ARG - 1)) {
                 ne_fprintf(f, "  sync:");
-                for (i = 0; i < 2; ++i) {
+                for (i = 0; (SYNC_ARG << i) < DEAD_ARG; ++i) {
                     if (life & (SYNC_ARG << i)) {
                         ne_fprintf(f, " %d", i);
                     }
@@ -3828,121 +3866,63 @@ static inline void la_reset_pref(TCGTemp *ts)
     }
 }
 
-/* liveness analysis: end of function: all temps are dead, and globals
-   should be in memory. */
-static void la_func_end(TCGContext *s, int ng, int nt)
+/* All temps die at an exit. Globals must be in memory, as must
+ * TEMP_TB operands at an internal basic block boundary. */
+static void la_end(TCGTemp **temps, int nmem, int nt)
 {
     int i;
     TCGTemp *ts;
 
-    for (i = 0; i < ng; ++i) {
-        ts = &s->temps[i];
+    for (i = 0; i < nmem; ++i) {
+        ts = temps[i];
         ts->state = TS_DEAD | TS_MEM;
         la_live_pref(ts);
     }
-    for (i = ng; i < nt; ++i) {
-        ts = &s->temps[i];
+    for (i = nmem; i < nt; ++i) {
+        ts = temps[i];
         ts->state = TS_DEAD;
         la_dead_pref(ts);
     }
 }
 
-/* liveness analysis: end of basic block: all temps are dead, globals
-   and local temps should be in memory. */
-static void la_bb_end(TCGContext *s, int ng, int nt)
-{
-    int i;
-
-    for (i = 0; i < nt; ++i) {
-        TCGTemp *ts = &s->temps[i];
-
-        switch (ts->kind) {
-        case TEMP_FIXED:
-        case TEMP_GLOBAL:
-        case TEMP_TB:
-            ts->state = TS_DEAD | TS_MEM;
-            la_live_pref(ts);
-            break;
-        case TEMP_EBB:
-        case TEMP_CONST:
-            ts->state = TS_DEAD;
-            la_dead_pref(ts);
-            break;
-        default:
-            assert_not_reached();
-        }
-    }
-}
-
-/* liveness analysis: sync globals back to memory.  */
-static void la_global_sync(TCGContext *s, int ng)
+/* Synchronize globals, plus TEMP_TB operands at conditional branches. */
+static void la_sync(TCGTemp **temps, int nmem)
 {
     int i;
     TCGTemp *ts;
 
-    for (i = 0; i < ng; ++i) {
-        ts = &s->temps[i];
+    for (i = 0; i < nmem; ++i) {
+        ts = temps[i];
         uintptr_t state = ts->state;
         ts->state = state | TS_MEM;
         if (state == TS_DEAD) {
-            /* If the global was previously dead, reset prefs.  */
+            /* If the temp was previously dead, reset prefs.  */
             la_reset_pref(ts);
         }
     }
 }
 
-/*
- * liveness analysis: conditional branch: all temps are dead unless
- * explicitly live-across-conditional-branch, globals and local temps
- * should be synced.
- */
-static void la_bb_sync(TCGContext *s, int ng, int nt)
-{
-    la_global_sync(s, ng);
-
-    for (int i = ng; i < nt; ++i) {
-        TCGTemp *ts = &s->temps[i];
-        int state;
-
-        switch (ts->kind) {
-        case TEMP_TB:
-            state = ts->state;
-            ts->state = state | TS_MEM;
-            if (state != TS_DEAD) {
-                continue;
-            }
-            break;
-        case TEMP_EBB:
-        case TEMP_CONST:
-            continue;
-        default:
-            assert_not_reached();
-        }
-        la_reset_pref(ts);
-    }
-}
-
 /* liveness analysis: sync globals back to memory and kill.  */
-static void la_global_kill(TCGContext *s, int ng)
+static void la_global_kill(TCGTemp **temps, int ng)
 {
     int i;
     TCGTemp *ts;
 
     for (i = 0; i < ng; i++) {
-        ts = &s->temps[i];
+        ts = temps[i];
         ts->state = TS_DEAD | TS_MEM;
         la_live_pref(ts);
     }
 }
 
 /* liveness analysis: note live globals crossing calls.  */
-static void la_cross_call(TCGContext *s, int nt)
+static void la_cross_call(TCGTemp **temps, int nt)
 {
     TCGRegSet mask = ~tcg_target_call_clobber_regs;
     int i;
 
     for (i = 0; i < nt; i++) {
-        TCGTemp *ts = &s->temps[i];
+        TCGTemp *ts = temps[i];
         if (!(ts->state & TS_DEAD)) {
             TCGRegSet *pset = la_temp_pref(ts);
             TCGRegSet set = *pset;
@@ -3968,7 +3948,7 @@ liveness_pass_0(TCGContext *s)
     int nb_temps = s->nb_temps;
     TCGOp *op, *ebb;
 
-    for (int i = s->nb_globals; i < nb_temps; ++i) {
+    for (int i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = NULL;
     }
 
@@ -3988,6 +3968,10 @@ liveness_pass_0(TCGContext *s)
             ebb = op;
             continue;
         case INDEX_op_discard:
+            /* A discard references a global but does not extend a local. */
+            if (arg_temp(op->args[0])->kind >= TEMP_GLOBAL) {
+                arg_temp(op->args[0])->state_ptr = op;
+            }
             continue;
         case INDEX_op_call:
             nb_oargs = TCGOP_CALLO(op);
@@ -4003,6 +3987,10 @@ liveness_pass_0(TCGContext *s)
         for (int i = 0; i < nb_oargs + nb_iargs; ++i) {
             TCGTemp *ts = arg_temp(op->args[i]);
 
+            /* Also mark referenced globals for the reverse walk. */
+            if (ts->kind >= TEMP_GLOBAL) {
+                ts->state_ptr = op;
+            }
             if (ts->kind != TEMP_TB) {
                 continue;
             }
@@ -4043,18 +4031,49 @@ static void assert_carry_dead(TCGContext *s)
 static void __attribute__((noinline))
 liveness_pass_1(TCGContext *s)
 {
-    int nb_globals = s->nb_globals;
-    int nb_temps = s->nb_temps;
+    int nb_globals = 0, nb_sync, nb_temps;
     TCGOp *op, *op_prev;
     TCGRegSet *prefs;
+    TCGTemp **temps;
 
-    prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
-    for (int i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = prefs + i;
+    /*
+     * Most short TBs touch only a few of the guest registers.  Keep globals
+     * first, but only visit those referenced by this TB at each sync, exit
+     * and helper call.  Indirect lowering can introduce new base operands
+     * before a second pass, so retain all globals on those targets.
+     * Reserve space for constants introduced while lowering dead carries.
+     */
+    temps = tcg_malloc(sizeof(*temps) * TCG_MAX_TEMPS);
+    prefs = tcg_malloc(sizeof(*prefs) * s->nb_temps);
+    for (int i = 0; i < s->nb_globals; i++) {
+        TCGTemp *ts = &s->temps[i];
+        if (ts->state_ptr || s->nb_indirects) {
+            ts->state_ptr = prefs + nb_globals;
+            temps[nb_globals++] = ts;
+        }
+    }
+    /*
+     * Partition the non-global operands in one pass. Only TEMP_TB values
+     * need synchronization across branches. Keep the preferences tied
+     * to each temp, independent of its position in the list.
+     */
+    nb_sync = nb_temps = nb_globals;
+    for (int i = s->nb_globals; i < s->nb_temps; i++) {
+        TCGTemp *ts = &s->temps[i];
+        ts->state_ptr = prefs + nb_temps;
+        temps[nb_temps] = ts;
+        if (ts->kind == TEMP_TB) {
+            temps[nb_temps] = temps[nb_sync];
+            temps[nb_sync++] = ts;
+        }
+        nb_temps++;
     }
 
-    /* ??? Should be redundant with the exit_tb that ends the TB.  */
-    la_func_end(s, nb_globals, nb_temps);
+    /* The terminal exit initializes liveness before examining its inputs. */
+    op = QTAILQ_LAST(&s->ops);
+    if (!op || !(tcg_op_defs[op->opc].flags & TCG_OPF_BB_EXIT)) {
+        la_end(temps, nb_globals, nb_temps);
+    }
 
     s->carry_live = false;
     QTAILQ_FOREACH_REVERSE_SAFE(op, &s->ops, link, op_prev) {
@@ -4106,9 +4125,9 @@ liveness_pass_1(TCGContext *s)
 
                 if (!(call_flags & (TCG_CALL_NO_WRITE_GLOBALS |
                                     TCG_CALL_NO_READ_GLOBALS))) {
-                    la_global_kill(s, nb_globals);
+                    la_global_kill(temps, nb_globals);
                 } else if (!(call_flags & TCG_CALL_NO_READ_GLOBALS)) {
-                    la_global_sync(s, nb_globals);
+                    la_sync(temps, nb_globals);
                 }
 
                 /* Record arguments that die in this helper.  */
@@ -4120,7 +4139,7 @@ liveness_pass_1(TCGContext *s)
                 }
 
                 /* For all live registers, remove call-clobbered prefs.  */
-                la_cross_call(s, nb_temps);
+                la_cross_call(temps, nb_temps);
 
                 /*
                  * Input arguments are live for preceding opcodes.
@@ -4244,8 +4263,8 @@ liveness_pass_1(TCGContext *s)
             if (ts->kind == TEMP_CONST) {
                 ts = tcg_constant_internal(ts->type, -ts->val);
                 if (ts->state_ptr == NULL) {
-                    tcg_debug_assert(temp_idx(ts) == nb_temps);
-                    nb_temps++;
+                    tcg_debug_assert(temp_idx(ts) == s->nb_temps - 1);
+                    temps[nb_temps++] = ts;
                     ts->state_ptr = tcg_malloc(sizeof(TCGRegSet));
                     ts->state = TS_DEAD;
                     la_dead_pref(ts);
@@ -4276,8 +4295,8 @@ liveness_pass_1(TCGContext *s)
             ts = arg_temp(op->args[0]);
             ts = tcg_constant_internal(ts->type, 1);
             if (ts->state_ptr == NULL) {
-                tcg_debug_assert(temp_idx(ts) == nb_temps);
-                nb_temps++;
+                tcg_debug_assert(temp_idx(ts) == s->nb_temps - 1);
+                temps[nb_temps++] = ts;
                 ts->state_ptr = tcg_malloc(sizeof(TCGRegSet));
                 ts->state = TS_DEAD;
                 la_dead_pref(ts);
@@ -4300,8 +4319,8 @@ liveness_pass_1(TCGContext *s)
             ts = arg_temp(op->args[0]);
             ts = tcg_constant_internal(ts->type, -1);
             if (ts->state_ptr == NULL) {
-                tcg_debug_assert(temp_idx(ts) == nb_temps);
-                nb_temps++;
+                tcg_debug_assert(temp_idx(ts) == s->nb_temps - 1);
+                temps[nb_temps++] = ts;
                 ts->state_ptr = tcg_malloc(sizeof(TCGRegSet));
                 ts->state = TS_DEAD;
                 la_dead_pref(ts);
@@ -4359,18 +4378,18 @@ liveness_pass_1(TCGContext *s)
             /* If end of basic block, update.  */
             if (def->flags & TCG_OPF_BB_EXIT) {
                 assert_carry_dead(s);
-                la_func_end(s, nb_globals, nb_temps);
+                la_end(temps, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_COND_BRANCH) {
                 assert_carry_dead(s);
-                la_bb_sync(s, nb_globals, nb_temps);
+                la_sync(temps, nb_sync);
             } else if (def->flags & TCG_OPF_BB_END) {
                 assert_carry_dead(s);
-                la_bb_end(s, nb_globals, nb_temps);
+                la_end(temps, nb_sync, nb_temps);
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
-                la_global_sync(s, nb_globals);
+                la_sync(temps, nb_globals);
                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
-                    la_cross_call(s, nb_temps);
+                    la_cross_call(temps, nb_temps);
                 }
             }
 
@@ -5310,6 +5329,33 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
     }
 }
 
+#ifdef TCG_TARGET_HAS_addi_global
+/*
+ * PC-relative branches often end with pc = pc + delta. When the old
+ * value is in CPU state and the new one only needs its memory home,
+ * update that slot directly. Neither operand owns a host register.
+ */
+static bool tcg_reg_alloc_addi_global(TCGContext *s, const TCGOp *op)
+{
+    const TCGLifeData arg_life = op->life;
+    TCGTemp *dst = arg_temp(op->args[0]);
+    TCGTemp *inc = arg_temp(op->args[2]);
+
+    if (op->args[0] != op->args[1] || TCGOP_TYPE(op) != TCG_TYPE_I64 ||
+        !NEED_SYNC_ARG(0) || !IS_DEAD_ARG(0) || !IS_DEAD_ARG(1) ||
+        dst->kind != TEMP_GLOBAL || dst->val_type != TEMP_VAL_MEM ||
+        dst->mem_base->kind != TEMP_FIXED || inc->kind != TEMP_CONST ||
+        inc->val_type != TEMP_VAL_CONST || s->carry_live) {
+        return false;
+    }
+    if (!tcg_out_addi_global(s, dst->mem_base->reg, dst->mem_offset, inc->val)) {
+        return false;
+    }
+    dst->mem_coherent = 1;
+    return true;
+}
+#endif
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
@@ -5374,6 +5420,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         int i1, i2;
 
         i = args_ct[nb_oargs + k].sort_index;
+#ifdef TCG_TARGET_HAS_addsub_cv
+        if (s->carry_live && op->opc == INDEX_op_addsub_cv && i == 5) {
+            /* The preceding instruction left the input in the host CF. */
+            const_args[i] = 1;
+            new_args[i] = 0;
+            continue;
+        }
+#endif
         arg = op->args[i];
         arg_ct = &args_ct[i];
         ts = arg_temp(arg);
@@ -5603,6 +5657,15 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         /* satisfy the output constraints */
         for (k = 0; k < nb_oargs; k++) {
             i = args_ct[k].sort_index;
+#ifdef TCG_TARGET_HAS_addsub_cv
+            /* The emitter omits dead C and V outputs, including C forwarded
+             * in host flags. Do not evict live registers for unused SETcc. */
+            if (op->opc == INDEX_op_addsub_cv && i != 0 &&
+                IS_DEAD_ARG(i) && !NEED_SYNC_ARG(i)) {
+                new_args[i] = 0;
+                continue;
+            }
+#endif
             arg = op->args[i];
             arg_ct = &args_ct[i];
             ts = arg_temp(arg);
@@ -5665,6 +5728,16 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     /* emit instruction */
     TCGType type = TCGOP_TYPE(op);
     switch (op->opc) {
+#ifdef TCG_TARGET_HAS_addsub_cv
+    case INDEX_op_addsub_cv:
+        tcg_debug_assert(new_args[0] == new_args[3]);
+        tcg_out_addsub_cv(s, type, new_args[0], new_args[1], new_args[2],
+                          new_args[4], const_args[4], new_args[5],
+                          const_args[5], new_args[6],
+                          !IS_DEAD_ARG(1) || NEED_SYNC_ARG(1),
+                          !IS_DEAD_ARG(2) || NEED_SYNC_ARG(2));
+        break;
+#endif
     case INDEX_op_addc1o:
         tcg_out_set_carry(s);
         /* fall through */
@@ -6199,6 +6272,7 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     const TCGLifeData arg_life = op->life;
     const TCGHelperInfo *info = tcg_call_info(op);
     TCGRegSet allocated_regs = s->reserved_regs;
+    TCGLabel *done = NULL;
     int i;
 
     /*
@@ -6268,7 +6342,13 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         load_arg_ref(s, 0, ts->mem_base->reg, ts->mem_offset, &allocated_regs);
     }
 
+#ifdef TCG_TARGET_HAS_inline_atomic
+    done = tcg_out_inline_atomic(s, op, IS_DEAD_ARG(0) && !NEED_SYNC_ARG(0));
+#endif
     tcg_out_call(s, tcg_call_func(op), info);
+    if (done) {
+        tcg_out_label(s, done);
+    }
 
     /* Assign output registers and emit moves if needed.  */
     switch (info->out_kind) {
@@ -6928,10 +7008,44 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
 }
 
+#ifdef TCG_TARGET_HAS_addsub_cv
+/* After liveness, a run of flag-setting arithmetic can have just one
+ * consumer of C and no observer of V. Only cross an instruction marker,
+ * never a label, helper, memory op, or any other emitted instruction. */
+static bool tcg_reg_alloc_addsub_cv(TCGContext *s, TCGOp *op, bool chained)
+{
+    const TCGLifeData arg_life = op->life;
+    const TCGOp *next = QTAILQ_NEXT(op, link);
+    if (next && next->opc == INDEX_op_insn_start) {
+        next = QTAILQ_NEXT(next, link);
+    }
+    bool forward = !IS_DEAD_ARG(1) && !NEED_SYNC_ARG(1) &&
+                   IS_DEAD_ARG(2) && !NEED_SYNC_ARG(2) &&
+                   next && next->opc == INDEX_op_addsub_cv &&
+                   next->args[5] == op->args[1] &&
+                   (next->life & (DEAD_ARG << 5));
+    if (forward) {
+        op->life |= DEAD_ARG << 1;
+    }
+    /* Register setup, including zero immediates, must preserve carry. */
+    assert_carry_dead(s);
+    s->carry_live = chained;
+    tcg_reg_alloc_op(s, op);
+    s->carry_live = false;
+    if (forward && op->args[6] != next->args[6]) {
+        tcg_out_invert_carry(s);
+    }
+    return forward;
+}
+#endif
+
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
     TCGOp *op;
+#ifdef TCG_TARGET_HAS_addsub_cv
+    bool chained = false;
+#endif
 
     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP)
                  && qemu_log_in_addr_range(pc_start))) {
@@ -7031,6 +7145,18 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         TCGOpcode opc = op->opc;
 
         switch (opc) {
+#ifdef TCG_TARGET_HAS_addsub_cv
+        case INDEX_op_addsub_cv:
+            chained = tcg_reg_alloc_addsub_cv(s, op, chained);
+            break;
+#endif
+#ifdef TCG_TARGET_HAS_addi_global
+        case INDEX_op_add:
+            if (!tcg_reg_alloc_addi_global(s, op)) {
+                goto do_default;
+            }
+            break;
+#endif
         case INDEX_op_extrl_i64_i32:
             assert(TCG_TARGET_REG_BITS == 64);
             /*

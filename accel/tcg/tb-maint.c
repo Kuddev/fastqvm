@@ -38,9 +38,8 @@
 
 /* List iterators for lists of tagged pointers in TranslationBlock. */
 #define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
-    for (n = (head) & 1, tb = (TranslationBlock *)((head) & ~1);        \
-         tb; tb = (TranslationBlock *)tb->field[n], n = (uintptr_t)tb & 1, \
-             tb = (TranslationBlock *)((uintptr_t)tb & ~1))
+    for (tb = tb_link_ptr((head), &(n)); tb;                             \
+         tb = tb_link_ptr(tb->field[n], &(n)))
 
 #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
     TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
@@ -96,7 +95,7 @@ static void *l1_map[V_L1_MAX_SIZE];
 struct PageDesc {
     QemuSpin lock;
     /* list of TBs intersecting this ram page */
-    uintptr_t first_tb;
+    TBLink first_tb;
 };
 
 void page_table_config_init(void)
@@ -577,7 +576,7 @@ static void tb_remove_all_1(int level, void **lp)
 
         for (i = 0; i < V_L2_SIZE; ++i) {
             page_lock(&pd[i]);
-            pd[i].first_tb = (uintptr_t)NULL;
+            pd[i].first_tb = 0;
             page_unlock(&pd[i]);
         }
     } else {
@@ -610,7 +609,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
 
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
-    p->first_tb = (uintptr_t)tb | n;
+    p->first_tb = tb_link_ref(tb) | n;
 
     /*
      * If some code is already present, then the pages are already
@@ -639,7 +638,7 @@ static void tb_record(TranslationBlock *tb)
 static void tb_page_remove(PageDesc *pd, TranslationBlock *tb)
 {
     TranslationBlock *tb1;
-    uintptr_t *pprev;
+    TBLink *pprev;
     PageForEachNext n1;
 
     assert_page_locked(pd);
@@ -714,15 +713,15 @@ void queue_tb_flush(CPUState *cs)
 /* remove @orig from its @n_orig-th jump list */
 static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
 {
-    uintptr_t ptr, ptr_locked;
+    TBLink ptr, ptr_locked;
     TranslationBlock *dest;
     TranslationBlock *tb;
-    uintptr_t *pprev;
+    TBLink *pprev;
     int n;
 
     /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
     ptr = qatomic_or_fetch(&orig->jmp_dest[n_orig], 1);
-    dest = (TranslationBlock *)(ptr & ~1);
+    dest = tb_link_ptr(ptr, NULL);
     if (dest == NULL) {
         return;
     }
@@ -787,10 +786,10 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 
     TB_FOR_EACH_JMP(dest, tb, n) {
         tb_reset_jump(tb, n);
-        qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+        qatomic_and(&tb->jmp_dest[n], 1);
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
-    dest->jmp_list_head = (uintptr_t)NULL;
+    dest->jmp_list_head = 0;
 
     qemu_spin_unlock(&dest->jmp_lock);
 }

@@ -88,6 +88,13 @@ typedef struct DisasContext {
     int current_el;
     ARMCPRegTable_ptr cp_regs;
     uint64_t features; /* CPU features bits */
+    /* Input to the immediately preceding A64 RBIT in this TB. */
+    struct {
+        TCGv_i64 input;
+        int next_insn;
+        uint8_t rd;
+        bool sf;
+    } rbit;
     bool aarch64;
     bool thumb;
     bool lse2;

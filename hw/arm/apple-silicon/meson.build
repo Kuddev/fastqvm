@@ -1,4 +1,4 @@
-arm_common_ss.add(when: 'CONFIG_APPLE_SOC', if_true: tasn1)
+arm_common_ss.add(when: 'CONFIG_APPLE_SOC', if_true: [tasn1, liblzfse, nettle])
 
 # Optional: the agxemu library executes the jobs the GPU firmware kicks.
 agxemu_dir = get_option('agxemu')

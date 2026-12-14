@@ -957,16 +957,18 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
 /*
  * usb-touchscreen Home shortcuts (vphone-linux). iOS's home swipe does not start from this
  * touchscreen (Control Center's top-edge swipe does), so the device sends the guest keyboard's
- * Cmd+H, iOS's Home shortcut, for a drag that starts on the bottom edge and ends at least 12% of
+ * Cmd+H, iOS's Home shortcut, for a drag that starts on the bottom edge and ends at least 10% of
  * the screen higher, and for a middle click. VPHONE_TOUCH_HOME=0 turns both off.
  */
-#define TOUCH_EDGE_Y (0x7fff - 0x7fff / 100)   /* the bottom 1% */
-#define TOUCH_HOME_RISE (0x7fff * 12 / 100)
+#define TOUCH_EDGE_Y (0x7fff - 0x7fff * 6 / 100)  /* the bottom 6% (Home indicator zone) */
+#define TOUCH_HOME_RISE (0x7fff * 10 / 100)
 
 static void touch_send_home_bh(void *opaque)
 {
     qemu_input_event_send_key_qcode(NULL, Q_KEY_CODE_META_L, true);
     qemu_input_event_send_key_qcode(NULL, Q_KEY_CODE_H, true);
+    /* Hold Cmd+H across USB polls without delaying the initial press. */
+    qemu_input_event_send_key_delay(80);
     qemu_input_event_send_key_qcode(NULL, Q_KEY_CODE_H, false);
     qemu_input_event_send_key_qcode(NULL, Q_KEY_CODE_META_L, false);
 }
@@ -1040,10 +1042,9 @@ static int usb_hid_pointer_poll(USBHIDState *us, uint8_t *buf, int len)
             on = e && *e && *e != '0';
         }
         if (on) {
-            struct timespec ts;
-            clock_gettime(CLOCK_BOOTTIME, &ts);
+            uint64_t now = get_clock();
             fprintf(stderr, "touchrep %" PRIu64 " btn %d x %d y %d\n",
-                    (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec, tablet[0],
+                    now, tablet[0],
                     tablet[1] | (tablet[2] << 8), tablet[3] | (tablet[4] << 8));
         }
     }
@@ -1161,6 +1162,7 @@ static void usb_tablet_realize(USBDevice *dev, Error **errp)
 static void usb_touch_realize(USBDevice *dev, Error **errp)
 {
     USB_HID(dev)->touch = true;
+    USB_HID(dev)->hid.preserve_touch_start = true;
     usb_hid_initfn(dev, HID_TABLET, &desc_touch, &desc_touch, errp);
 }
 

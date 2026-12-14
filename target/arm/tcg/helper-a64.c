@@ -41,6 +41,10 @@
 #include "vec_internal.h"
 #include "WKdm.h"
 
+#if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+#include "sinapis-pixels.c.inc"
+#endif
+
 /* C2.4.7 Multiply and divide */
 /* special cases for 0 and LLONG_MIN are mandated by the standard */
 uint64_t HELPER(udiv64)(uint64_t num, uint64_t den)
@@ -701,9 +705,11 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
         goto illegal_return;
     }
 
-    bql_lock();
-    arm_call_pre_el_change_hook(cpu);
-    bql_unlock();
+    if (arm_pre_el_change_hooks_needed(cpu)) {
+        bql_lock();
+        arm_call_pre_el_change_hook(cpu);
+        bql_unlock();
+    }
 
     if (!return_to_aa64) {
         env->aarch64 = false;
@@ -779,9 +785,11 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
      */
     aarch64_sve_change_el(env, cur_el, new_el, return_to_aa64);
 
-    bql_lock();
-    arm_call_el_change_hook(cpu);
-    bql_unlock();
+    if (arm_el_change_hooks_needed(cpu)) {
+        bql_lock();
+        arm_call_el_change_hook(cpu);
+        bql_unlock();
+    }
 
     return;
 
@@ -815,7 +823,9 @@ void HELPER(gexit)(CPUARMState *env)
     static unsigned gxf_sptm_text_count;
     static unsigned gxf_exit_callback_count;
 
-    if (env_cpu(env)->cpu_index == 0) {
+    /* 关闭诊断时不读取客体文本，避免每次 GEXIT 都做额外的地址翻译。 */
+    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
+        env_cpu(env)->cpu_index == 0) {
         char text[256] = { 0 };
         unsigned n = __atomic_add_fetch(&gxf_exit_text_count, 1,
                                         __ATOMIC_RELAXED);

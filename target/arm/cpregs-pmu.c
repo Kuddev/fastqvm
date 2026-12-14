@@ -597,12 +597,16 @@ void pmu_op_finish(CPUARMState *env)
 
 void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_start(&cpu->env);
+    if (pmu_el_change_needed(cpu)) {
+        pmu_op_start(&cpu->env);
+    }
 }
 
 void pmu_post_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_finish(&cpu->env);
+    if (pmu_el_change_needed(cpu)) {
+        pmu_op_finish(&cpu->env);
+    }
 }
 
 void arm_pmu_timer_cb(void *opaque)

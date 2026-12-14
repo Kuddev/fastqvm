@@ -103,6 +103,23 @@ TCGOp * NI tcg_gen_op6(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
     return op;
 }
 
+#ifdef TCG_TARGET_HAS_addsub_cv
+void tcg_gen_addsub_cv(TCGv_i64 dst, TCGv_i32 cf, TCGv_i32 vf,
+                       TCGv_i64 a, TCGv_i64 b, TCGv_i32 cin,
+                       bool wide, bool sub)
+{
+    TCGOp *op = tcg_emit_op(INDEX_op_addsub_cv, 7);
+    TCGOP_TYPE(op) = wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    op->args[0] = tcgv_i64_arg(dst);
+    op->args[1] = tcgv_i32_arg(cf);
+    op->args[2] = tcgv_i32_arg(vf);
+    op->args[3] = tcgv_i64_arg(a);
+    op->args[4] = tcgv_i64_arg(b);
+    op->args[5] = tcgv_i32_arg(cin);
+    op->args[6] = sub;
+}
+#endif
+
 /*
  * With CONFIG_DEBUG_TCG, tcgv_*_tmp via tcgv_*_arg, is an out-of-line
  * assertion check.  Force tail calls to avoid too much code expansion.
@@ -3240,46 +3257,45 @@ void tcg_gen_goto_ptr(TCGv_ptr ptr)
 }
 
 /* vphone-linux: helper_vphone_lookup_fast with the TB's state, then goto_ptr. */
-void tcg_gen_vphone_lookup_fast(uint64_t cs_base, uint32_t flags, uint32_t cflags)
+void tcg_gen_vphone_lookup_fast(TCGv_i64 pc, uint64_t cs_base,
+                                uint32_t flags, uint32_t cflags)
 {
     TCGv_ptr ptr = tcg_temp_ebb_new_ptr();
 
-    gen_helper_vphone_lookup_fast(ptr, tcg_env, tcg_constant_i64(cs_base),
-                                  tcg_constant_i32(flags), tcg_constant_i32(cflags));
+    gen_helper_vphone_lookup_fast(ptr, tcg_env, pc, tcg_constant_i64(cs_base),
+                                  tcg_constant_i32(flags),
+                                  tcg_constant_i32(cflags));
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
     tcg_temp_free_ptr(ptr);
 }
 
 /* vphone-linux: a checked cross-page link's slow way (VPHONE_XPAGE_REFILL), then goto_ptr. */
-void tcg_gen_vphone_xpage_slow(uint64_t cs_base, uint32_t flags, uint32_t cflags)
+void tcg_gen_vphone_xpage_slow(TCGv_i64 pc, TranslationBlock *src, unsigned fi)
 {
     TCGv_ptr ptr = tcg_temp_ebb_new_ptr();
 
-    gen_helper_vphone_xpage_slow(ptr, tcg_env, tcg_constant_i64(cs_base),
-                                 tcg_constant_i32(flags), tcg_constant_i32(cflags));
+    gen_helper_vphone_xpage_slow(ptr, tcg_env, pc, tcg_constant_ptr(src),
+                                tcg_constant_i32(fi));
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
     tcg_temp_free_ptr(ptr);
 }
 
 /* vphone-linux: an indirect branch's missed site cache check (VPHONE_IBC), then goto_ptr. */
-void tcg_gen_vphone_ibc_miss(void *slot, uint64_t cs_base, uint32_t flags, uint32_t cflags)
+void tcg_gen_vphone_ibc_miss(TCGv_i64 pc, TranslationBlock *src)
 {
     TCGv_ptr ptr = tcg_temp_ebb_new_ptr();
 
-    gen_helper_vphone_ibc_miss(ptr, tcg_env, tcg_constant_ptr(slot),
-                               tcg_constant_i64(cs_base), tcg_constant_i32(flags),
-                               tcg_constant_i32(cflags));
+    gen_helper_vphone_ibc_miss(ptr, tcg_env, pc, tcg_constant_ptr(src));
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
     tcg_temp_free_ptr(ptr);
 }
 
 /* vphone-linux: a return's missed return-stack check (VPHONE_RAS), then goto_ptr. */
-void tcg_gen_vphone_ras_miss(uint64_t cs_base, uint32_t flags, uint32_t cflags)
+void tcg_gen_vphone_ras_miss(TCGv_i64 pc, TranslationBlock *src)
 {
     TCGv_ptr ptr = tcg_temp_ebb_new_ptr();
 
-    gen_helper_vphone_ras_miss(ptr, tcg_env, tcg_constant_i64(cs_base),
-                               tcg_constant_i32(flags), tcg_constant_i32(cflags));
+    gen_helper_vphone_ras_miss(ptr, tcg_env, pc, tcg_constant_ptr(src));
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
     tcg_temp_free_ptr(ptr);
 }

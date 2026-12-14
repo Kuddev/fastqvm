@@ -3154,12 +3154,11 @@ void gicv3_init_cpuif(GICv3State *s)
             }
         }
         if (tcg_enabled()) {
-            /*
-             * We can only trap EL changes with TCG. However the GIC interrupt
-             * state only changes on EL changes involving EL2 or EL3, so for
-             * the non-TCG case this is OK, as EL2 and EL3 can't exist.
-             */
-            arm_register_el_change_hook(cpu, gicv3_cpuif_el_change_hook, cs);
+            /* EL0 <-> EL1 alone cannot change interrupt routing. */
+            if (arm_feature(&cpu->env, ARM_FEATURE_EL2) ||
+                arm_feature(&cpu->env, ARM_FEATURE_EL3)) {
+                arm_register_el_change_hook(cpu, gicv3_cpuif_el_change_hook, cs);
+            }
         } else {
             assert(!arm_feature(&cpu->env, ARM_FEATURE_EL2));
             assert(!arm_feature(&cpu->env, ARM_FEATURE_EL3));

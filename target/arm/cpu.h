@@ -817,6 +817,9 @@ typedef struct CPUArchState {
     /* Optional fault info across tlb lookup. */
     ARMMMUFaultInfo *tlb_fi;
 
+    /* Local TLB indexes that may contain ASID-dependent translations. */
+    MMUIdxMap tlb_ng_dirty;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -832,6 +835,8 @@ typedef struct CPUArchState {
      */
     struct {
         bool unified_perms;
+        /* An EL1 LDTR/STTR may have cached EL1 permissions in E10_0. */
+        bool el1_filled_user;
         uint64_t el1_perm_reset;
     } sprr_cfg;
 
