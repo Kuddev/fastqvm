@@ -468,6 +468,18 @@ static const VMStateDescription vmstate = {
     },
 };
 
+/* 冷启动时无回包也可能只是驱动尚未就绪。确认客体能接收重置事件，
+ * 且没有等待发往宿主的回复，才允许 daemon 回收静默连接。 */
+static bool can_reset_transport(Object *obj, Error **errp)
+{
+    SinapisVSock *s = SINAPIS_VSOCK(obj);
+
+    return DEVICE(s)->realized && ready(s) && !s->transport_reset &&
+           virtio_queue_ready(s->rx) && virtio_queue_ready(s->tx) &&
+           virtio_queue_ready(s->event) && !virtio_queue_empty(s->event) &&
+           !s->pending && virtio_queue_empty(s->tx);
+}
+
 static const Property properties[] = {
     DEFINE_PROP_UINT64("guest-cid", SinapisVSock, guest_cid, 3),
     DEFINE_PROP_CHR("chardev", SinapisVSock, chr),
@@ -478,6 +490,8 @@ static void class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioDeviceClass *vc = VIRTIO_DEVICE_CLASS(klass);
     device_class_set_props(dc, properties);
+    object_class_property_add_bool(klass, "can-reset-transport",
+                                   can_reset_transport, NULL);
     dc->vmsd = &vmstate;
     vc->realize = realize;
     vc->unrealize = unrealize;
