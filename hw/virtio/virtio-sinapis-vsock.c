@@ -480,6 +480,16 @@ static bool can_reset_transport(Object *obj, Error **errp)
            !s->pending && virtio_queue_empty(s->tx);
 }
 
+/* DRIVER_OK 并不保证客体已投放接收缓冲。只检查队列，不取走描述符。 */
+static bool can_receive_packet(Object *obj, Error **errp)
+{
+    SinapisVSock *s = SINAPIS_VSOCK(obj);
+
+    return DEVICE(s)->realized && ready(s) && !s->transport_reset &&
+           !s->received && virtio_queue_ready(s->tx) &&
+           virtio_queue_ready(s->rx) && !virtio_queue_empty(s->rx);
+}
+
 static const Property properties[] = {
     DEFINE_PROP_UINT64("guest-cid", SinapisVSock, guest_cid, 3),
     DEFINE_PROP_CHR("chardev", SinapisVSock, chr),
@@ -490,6 +500,8 @@ static void class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioDeviceClass *vc = VIRTIO_DEVICE_CLASS(klass);
     device_class_set_props(dc, properties);
+    object_class_property_add_bool(klass, "can-receive-packet",
+                                   can_receive_packet, NULL);
     object_class_property_add_bool(klass, "can-reset-transport",
                                    can_reset_transport, NULL);
     dc->vmsd = &vmstate;
