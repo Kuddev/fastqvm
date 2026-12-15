@@ -288,8 +288,8 @@ static const qmp_virtio_feature_map_t virtio_i2c_feature_map[] = {
 };
 #endif
 
-/* virtio/vhost-vsock features mapping */
-#ifdef CONFIG_VHOST_VSOCK
+/* Sinapis 的 PCI vsock 在没有内核 vhost 的宿主上也会上报设备特性。 */
+#if defined(CONFIG_VHOST_VSOCK) || defined(CONFIG_VIRTIO_PCI)
 static const qmp_virtio_feature_map_t virtio_vsock_feature_map[] = {
     FEATURE_ENTRY(VIRTIO_VSOCK_F_SEQPACKET, \
             "VIRTIO_VSOCK_F_SEQPACKET: SOCK_SEQPACKET supported"),
@@ -482,7 +482,7 @@ VirtioDeviceFeatures *qmp_decode_features(uint16_t device_id, uint64_t bitmap)
             CONVERT_FEATURES(strList, virtio_input_feature_map, 0, bitmap);
         break;
 #endif
-#ifdef CONFIG_VHOST_VSOCK
+#if defined(CONFIG_VHOST_VSOCK) || defined(CONFIG_VIRTIO_PCI)
     case VIRTIO_ID_VSOCK:
         features->dev_features =
             CONVERT_FEATURES(strList, virtio_vsock_feature_map, 0, bitmap);
