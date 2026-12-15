@@ -122,6 +122,18 @@ qio_channel_socket_source_check(GSource *source)
         return 0;
     }
 
+    /* 独立的低优先级挂断监听没有可交给 select 的 fd 集合。
+     * 前端暂停接收时仍需识别断开，不能把未读数据当成 EOF。 */
+    if (ssource->condition == G_IO_HUP) {
+        WSAPOLLFD pfd = { .fd = ssource->socket, .events = POLLRDNORM };
+
+        ssource->revents = 0;
+        if (WSAPoll(&pfd, 1, 0) > 0 && (pfd.revents & POLLHUP)) {
+            ssource->revents = G_IO_HUP;
+        }
+        return ssource->revents;
+    }
+
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
     FD_ZERO(&xfds);
