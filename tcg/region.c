@@ -29,7 +29,6 @@
 #include "qemu/memalign.h"
 #include "qemu/cacheinfo.h"
 #include "qemu/error-report.h"
-#include "qemu/qtree.h"
 #include "qapi/error.h"
 #include "tcg/tcg.h"
 #include "exec/translation-block.h"
@@ -55,7 +54,8 @@
 
 struct tcg_region_tree {
     QemuMutex lock;
-    QTree *tree;
+    TranslationBlock **blocks;
+    size_t count, capacity;
     /* padding to avoid false sharing is computed at run-time */
 };
 
@@ -151,35 +151,22 @@ static int ptr_cmp_tb_tc(const void *ptr, const struct tb_tc *s)
     return 0;
 }
 
-static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp, gpointer userdata)
+/* Each region has one translator allocating forward. A sorted pointer vector
+ * makes insertion an append and keeps exact host-PC recovery logarithmic.
+ * Keep a lower bound for rollback, out-of-order insertion and address reuse. */
+static size_t tb_lower_bound(const struct tcg_region_tree *rt, const void *pc)
 {
-    const struct tb_tc *a = ap;
-    const struct tb_tc *b = bp;
+    size_t lo = 0, hi = rt->count;
 
-    /*
-     * When both sizes are set, we know this isn't a lookup.
-     * This is the most likely case: every TB must be inserted; lookups
-     * are a lot less frequent.
-     */
-    if (likely(a->size && b->size)) {
-        if (a->ptr > b->ptr) {
-            return 1;
-        } else if (a->ptr < b->ptr) {
-            return -1;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (rt->blocks[mid]->tc.ptr < pc) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        /* a->ptr == b->ptr should happen only on deletions */
-        assert(a->size == b->size);
-        return 0;
     }
-    /*
-     * All lookups have either .size field set to 0.
-     * From the glib sources we see that @ap is always the lookup key. However
-     * the docs provide no guarantee, so we just mark this case as likely.
-     */
-    if (likely(a->size == 0)) {
-        return ptr_cmp_tb_tc(a->ptr, b);
-    }
-    return ptr_cmp_tb_tc(b->ptr, a);
+    return lo;
 }
 
 static void tb_destroy(gpointer value)
@@ -198,7 +185,8 @@ static void tcg_region_trees_init(void)
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
         qemu_mutex_init(&rt->lock);
-        rt->tree = q_tree_new_full(tb_tc_cmp, NULL, NULL, tb_destroy);
+        rt->blocks = NULL;
+        rt->count = rt->capacity = 0;
     }
 }
 
@@ -237,7 +225,27 @@ void tcg_tb_insert(TranslationBlock *tb)
 
     assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
-    q_tree_insert(rt->tree, &tb->tc, tb);
+    size_t pos = rt->count;
+    if (unlikely(pos && rt->blocks[pos - 1]->tc.ptr >= tb->tc.ptr)) {
+        pos = tb_lower_bound(rt, tb->tc.ptr);
+        if (rt->blocks[pos]->tc.ptr == tb->tc.ptr) {
+            assert(rt->blocks[pos]->tc.size == tb->tc.size);
+            tb_destroy(rt->blocks[pos]);
+            rt->blocks[pos] = tb;
+            qemu_mutex_unlock(&rt->lock);
+            return;
+        }
+    }
+    if (unlikely(rt->count == rt->capacity)) {
+        rt->capacity = rt->capacity ? rt->capacity * 2 : 256;
+        rt->blocks = g_renew(TranslationBlock *, rt->blocks, rt->capacity);
+    }
+    if (unlikely(pos < rt->count)) {
+        memmove(rt->blocks + pos + 1, rt->blocks + pos,
+                (rt->count - pos) * sizeof(*rt->blocks));
+    }
+    rt->blocks[pos] = tb;
+    rt->count++;
     qemu_mutex_unlock(&rt->lock);
 }
 
@@ -247,7 +255,13 @@ void tcg_tb_remove(TranslationBlock *tb)
 
     assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
-    q_tree_remove(rt->tree, &tb->tc);
+    size_t pos = tb_lower_bound(rt, tb->tc.ptr);
+    if (pos < rt->count && rt->blocks[pos]->tc.ptr == tb->tc.ptr) {
+        tb_destroy(rt->blocks[pos]);
+        rt->count--;
+        memmove(rt->blocks + pos, rt->blocks + pos + 1,
+                (rt->count - pos) * sizeof(*rt->blocks));
+    }
     qemu_mutex_unlock(&rt->lock);
 }
 
@@ -259,15 +273,20 @@ void tcg_tb_remove(TranslationBlock *tb)
 TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr)
 {
     struct tcg_region_tree *rt = tc_ptr_to_region_tree((void *)tc_ptr);
-    TranslationBlock *tb;
-    struct tb_tc s = { .ptr = (void *)tc_ptr };
+    const void *pc = (void *)tc_ptr;
+    TranslationBlock *tb = NULL;
 
     if (rt == NULL) {
         return NULL;
     }
 
     qemu_mutex_lock(&rt->lock);
-    tb = q_tree_lookup(rt->tree, &s);
+    size_t pos = tb_lower_bound(rt, pc);
+    if (pos < rt->count && rt->blocks[pos]->tc.ptr == pc) {
+        tb = rt->blocks[pos];
+    } else if (pos && !ptr_cmp_tb_tc(pc, &rt->blocks[pos - 1]->tc)) {
+        tb = rt->blocks[pos - 1];
+    }
     qemu_mutex_unlock(&rt->lock);
     return tb;
 }
@@ -302,7 +321,12 @@ void tcg_tb_foreach(GTraverseFunc func, gpointer user_data)
     for (i = 0; i < region.n; i++) {
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
-        q_tree_foreach(rt->tree, func, user_data);
+        for (size_t j = 0; j < rt->count; j++) {
+            TranslationBlock *tb = rt->blocks[j];
+            if (func(&tb->tc, tb, user_data)) {
+                break;
+            }
+        }
     }
     tcg_region_tree_unlock_all();
 }
@@ -316,7 +340,7 @@ size_t tcg_nb_tbs(void)
     for (i = 0; i < region.n; i++) {
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
-        nb_tbs += q_tree_nnodes(rt->tree);
+        nb_tbs += rt->count;
     }
     tcg_region_tree_unlock_all();
     return nb_tbs;
@@ -330,9 +354,12 @@ static void tcg_region_tree_reset_all(void)
     for (i = 0; i < region.n; i++) {
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
-        /* Increment the refcount first so that destroy acts as a reset */
-        q_tree_ref(rt->tree);
-        q_tree_destroy(rt->tree);
+        /* Retain storage across flushes. Spin destruction is a no-op outside
+         * TSAN builds, so a normal flush only resets the live prefix. */
+        for (size_t j = 0; j < rt->count; j++) {
+            tb_destroy(rt->blocks[j]);
+        }
+        rt->count = 0;
     }
     tcg_region_tree_unlock_all();
 }
