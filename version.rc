@@ -14,7 +14,8 @@ FILESUBTYPE VFT2_UNKNOWN
     BLOCK "040904E4"
     {
       VALUE "CompanyName", "Sinapis"
-      VALUE "FileDescription", "FastQVM for iOS"
+      VALUE "FileDescription", "FastQVM for iOS (based on QEMU)"
+      VALUE "Comments", "Independent system emulator based on QEMU. See LICENSE and COPYING for license information."
       VALUE "FileVersion", FASTQVM_VERSION
       VALUE "ProductVersion", FASTQVM_VERSION
       VALUE "LegalCopyright", "Copyright ChefKiss and the Inferno team. Released under the GNU General Public License, version 3."
@@ -28,4 +29,4 @@ FILESUBTYPE VFT2_UNKNOWN
   }
 }
 
-IDI_ICON1 ICON "pc-bios/qemu-nsis.ico"
+IDI_ICON1 ICON "ui/icons/fastqvm.ico"

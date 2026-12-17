@@ -1,6 +1,8 @@
+<img src="ui/icons/fastqvm.svg" width="80" height="80" alt="FastQVM">
+
 # FastQVM
 
-Sinapis 的独立 iOS 虚拟机引擎，面向 Linux x64 和原生 Windows x64。
+FastQVM 基于 QEMU，作为 Sinapis 的独立 iOS 虚拟机引擎，面向 Linux x64 和原生 Windows x64。
 启动程序为 `fastqvm` 或 `fastqvm.exe`。通过 QMP 控制虚拟机，
 通过共享内存传输画面。磁盘工具保留 `qemu-img`。引擎版本取自 `VERSION`，
 QMP 兼容版本取自 `QEMU_VERSION`。
