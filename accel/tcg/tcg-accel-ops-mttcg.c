@@ -66,10 +66,13 @@ static void sample_vcpu(FastQVMProfile *p)
                   (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime)) / 10;
         fprintf(stderr, "fqcpu %" PRId64 " %lu %d %" PRIx64 " %" PRIu64
                 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u"
-                " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                " %" PRIu64 " %" PRIu64 " %" PRIu64 " %zu %zu %zu\n",
                 stamp, GetCurrentProcessId(), index, pc, cpu_us, p->translations,
                 p->translate_ns, p->code_bytes, flush, invalid,
-                p->duplicates, p->rebuilt, p->temporary);
+                p->duplicates, p->rebuilt, p->temporary,
+                qatomic_read(&cpu->neg.tlb.c.full_flush_count),
+                qatomic_read(&cpu->neg.tlb.c.part_flush_count),
+                qatomic_read(&cpu->neg.tlb.c.elide_flush_count));
     }
     bql_lock();
     schedule_probe(p);
