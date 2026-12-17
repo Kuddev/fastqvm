@@ -59,49 +59,165 @@ static uint32_t next_pgdisplay_serial_num = 1;
 typedef struct AppleGFXRenderJob {
     AppleGFXDisplay *d;
     RvgFrameTarget *target;
-    /* The surface's size when the render started, which the target has. */
+    int target_idx;
+    /* The surface's size and mode generation when the render started. */
     uint32_t width;
     uint32_t height;
+    uint64_t mode_gen;
     /* Borrowed from write, or backed by owned for scaling/console only. */
     uint8_t *pixels;
     uint8_t *owned;
     size_t stride;
     /* The frame was encoded and its pixels read */
     bool encoded;
+    bool stale_gen;
     SinapisFrameWrite *write;
+    AppleGFXReadyTiming timing;
+    int64_t read_ns;
+    int64_t t_worker_done_ns;
 } AppleGFXRenderJob;
 
-static void apple_gfx_render_frame_completed_bh(void *opaque);
+static const char apple_gfx_timing_header[] =
+    "tag,idx,pub_ms,pub_gap_us,cb_interval_us,cb_to_begin_us,"
+    "queue_to_worker_us,rvg_encode_us,rvg_commit_us,rvg_wait_us,"
+    "read_pixels_us,convert_bgra_us,bound_columns_us,d3d11_upload_us,"
+    "bh_delay_us,total_frame_us,dirty_w,dirty_h,d3d11_ok,attempts,packed\n";
 
-static int apple_gfx_do_render(void *opaque)
+static bool apple_gfx_pingpong_enabled(void)
 {
-    AppleGFXRenderJob *job = opaque;
+    static int enabled = -1;
+    if (G_UNLIKELY(enabled < 0)) {
+        const char *v = g_getenv("SINAPIS_DISPLAY_PINGPONG");
+        enabled = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static uint64_t apple_gfx_mode_gen_load(const AppleGFXDisplay *d)
+{
+    return atomic_load_explicit(&d->mode_gen, memory_order_acquire);
+}
+
+static uint64_t apple_gfx_mode_gen_bump(AppleGFXDisplay *d)
+{
+    assert(bql_locked());
+    return atomic_fetch_add_explicit(&d->mode_gen, 1, memory_order_acq_rel) + 1;
+}
+
+static bool apple_gfx_dims_valid(uint32_t width, uint32_t height)
+{
+    return width > 0 && height > 0 && width <= 8192 && height <= 8192;
+}
+
+static bool apple_gfx_buffer_bytes(size_t stride, uint32_t height, size_t *out)
+{
+    if (!stride || !height || (size_t)height > SIZE_MAX / stride) {
+        return false;
+    }
+    *out = stride * (size_t)height;
+    return true;
+}
+
+static void apple_gfx_target_set_state(AppleGFXDisplay *d, int idx,
+                                       RvgFrameTarget *target,
+                                       AppleGFXTargetState expected,
+                                       AppleGFXTargetState next)
+{
+    assert(bql_locked());
+    if (idx >= 0 && (uint32_t)idx < d->target_count &&
+        d->targets[idx] == target) {
+        assert(d->target_states[idx] == expected);
+        d->target_states[idx] = next;
+    }
+}
+
+static void apple_gfx_clear_ready(AppleGFXDisplay *d)
+{
+    assert(bql_locked());
+    if (d->ready_target) {
+        apple_gfx_target_set_state(d, d->ready_target_idx, d->ready_target,
+                                   RVG_TARGET_READY, RVG_TARGET_IDLE);
+        rvg_frame_target_release(d->ready_target);
+        d->ready_target = NULL;
+    }
+    d->ready_target_idx = -1;
+    d->ready_width = 0;
+    d->ready_height = 0;
+    d->ready_mode_gen = 0;
+    memset(&d->ready_timing, 0, sizeof(d->ready_timing));
+}
+
+static void apple_gfx_release_targets(AppleGFXDisplay *d)
+{
+    assert(bql_locked());
+    apple_gfx_clear_ready(d);
+    for (uint32_t i = 0; i < APPLE_GFX_MAX_TARGETS; i++) {
+        rvg_frame_target_release(d->targets[i]);
+        d->targets[i] = NULL;
+        d->target_states[i] = RVG_TARGET_IDLE;
+    }
+    d->target = NULL;
+    d->target_count = 0;
+    d->pingpong_degraded = false;
+}
+
+static int apple_gfx_pick_free_target_idx(AppleGFXDisplay *d)
+{
+    assert(bql_locked());
+    for (uint32_t i = 0; i < d->target_count; i++) {
+        if (d->targets[i] && d->target_states[i] == RVG_TARGET_IDLE) {
+            assert(d->targets[i] != d->encoding_target);
+            assert(d->targets[i] != d->publishing_target);
+            assert(d->targets[i] != d->ready_target);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Shared Stage 1 worker: encode + commit + wait with one GPU-error retry. */
+static bool apple_gfx_encode_target(AppleGFXDisplay *d, RvgFrameTarget *target,
+                                    uint64_t mode_gen, bool timed,
+                                    AppleGFXReadyTiming *timing,
+                                    bool *stale_out)
+{
     RvgFrame *frame;
-    RvgStatus status;
+    RvgStatus status = RVG_ERR_GPU;
 
-    /*
-     * This runs on a pool thread, not under the BQL: the encode takes the
-     * display's lock, which a guest present holds while it waits, up to 2 s,
-     * for the command buffers of the frames in flight to complete. The read
-     * of the target's pixels runs here too, so that a slow one never holds
-     * the main loop, and with it the guest's other devices.
-     */
     for (unsigned attempt = 0; attempt < 2; attempt++) {
+        if (apple_gfx_mode_gen_load(d) != mode_gen) {
+            if (stale_out) {
+                *stale_out = true;
+            }
+            return false;
+        }
         const char *step = "rvg_display_encode_frame";
+        int64_t t0 = G_UNLIKELY(timed) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        timing->attempts = attempt + 1;
 
-        status = rvg_display_encode_frame(job->d->pgdisp, job->target, NULL,
-                                          &frame);
+        status = rvg_display_encode_frame(d->pgdisp, target, NULL, &frame);
+        int64_t t1 = G_UNLIKELY(timed) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        if (G_UNLIKELY(timed)) {
+            timing->encode_ns += t1 - t0;
+        }
         if (status == RVG_OK) {
             step = "rvg_frame_commit";
             status = rvg_frame_commit(frame);
+            int64_t t2 = G_UNLIKELY(timed) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+            if (G_UNLIKELY(timed)) {
+                timing->commit_ns += t2 - t1;
+            }
             if (status == RVG_OK) {
                 step = "rvg_frame_wait";
                 status = rvg_frame_wait(frame);
+                if (G_UNLIKELY(timed)) {
+                    timing->wait_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t2;
+                }
             }
             rvg_frame_release(frame);
         }
         if (status == RVG_OK) {
-            break;
+            return true;
         }
         qemu_log_mask(LOG_GUEST_ERROR, "%s: %s: %s\n", __func__, step,
                       rvg_status_message(status));
@@ -114,23 +230,298 @@ static int apple_gfx_do_render(void *opaque)
             break;
         }
     }
-    if (status == RVG_OK) {
-        if (!job->pixels) {
-            job->owned = g_malloc(job->stride * job->height);
-            job->pixels = job->owned;
-        }
-        status = rvg_frame_target_read_pixels(job->target, job->pixels,
-                                              job->stride,
-                                              job->stride * job->height);
-        if (status != RVG_OK) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "%s: rvg_frame_target_read_pixels: %s\n", __func__,
-                          rvg_status_message(status));
-        }
+    return false;
+}
+
+/* Shared BQL helper: borrow direct F7 slot or reuse cached compact readback buffer. */
+static bool apple_gfx_acquire_readback(AppleGFXDisplay *d,
+                                       SinapisFrameWrite *write,
+                                       uint32_t width, uint32_t height,
+                                       uint8_t **pixels_out,
+                                       uint8_t **owned_out,
+                                       size_t *stride_out)
+{
+    assert(bql_locked());
+    if (!apple_gfx_dims_valid(width, height)) {
+        return false;
     }
-    job->encoded = status == RVG_OK;
-    if (job->encoded) {
-        sinapis_display_convert(job->write, job->pixels, job->stride);
+    size_t stride = (size_t)width * 4;
+    uint8_t *pixels = sinapis_display_readback(write, &stride);
+    size_t need = 0;
+    if (!apple_gfx_buffer_bytes(stride, height, &need)) {
+        return false;
+    }
+    uint8_t *owned = NULL;
+    if (!pixels) {
+        if (d->readback && d->readback_bytes == need) {
+            owned = g_steal_pointer(&d->readback);
+            d->readback_bytes = 0;
+            pixels = owned;
+        } else {
+            g_clear_pointer(&d->readback, g_free);
+            d->readback_bytes = 0;
+        }
+    } else if (d->readback && d->readback_bytes != (size_t)width * 4 * (size_t)height) {
+        g_clear_pointer(&d->readback, g_free);
+        d->readback_bytes = 0;
+    }
+    *pixels_out = pixels;
+    *owned_out = owned;
+    *stride_out = stride;
+    return true;
+}
+
+/* Shared BQL helper: recycle compact readback buffer only on valid readback. */
+static void apple_gfx_recycle_readback(AppleGFXDisplay *d, uint8_t **owned_io,
+                                       size_t stride, uint32_t height,
+                                       bool valid)
+{
+    assert(bql_locked());
+    size_t bytes = 0;
+    if (valid && *owned_io && apple_gfx_buffer_bytes(stride, height, &bytes)) {
+        g_free(d->readback);
+        d->readback = g_steal_pointer(owned_io);
+        d->readback_bytes = bytes;
+    } else {
+        g_clear_pointer(owned_io, g_free);
+    }
+}
+
+/* Shared Stage 2 worker: read back pixels and run CPU convert / D3D11 upload. */
+static bool apple_gfx_readback_and_convert(AppleGFXDisplay *d,
+                                           RvgFrameTarget *target,
+                                           uint64_t mode_gen,
+                                           uint32_t width, uint32_t height,
+                                           SinapisFrameWrite *write,
+                                           uint8_t **pixels_io,
+                                           uint8_t **owned_io,
+                                           size_t stride, bool timed,
+                                           int64_t *read_ns_out,
+                                           bool *stale_out)
+{
+    if (apple_gfx_mode_gen_load(d) != mode_gen) {
+        if (stale_out) {
+            *stale_out = true;
+        }
+        return false;
+    }
+    size_t total_bytes = 0;
+    if (!apple_gfx_dims_valid(width, height) ||
+        !apple_gfx_buffer_bytes(stride, height, &total_bytes)) {
+        return false;
+    }
+    if (!*pixels_io) {
+        *owned_io = g_try_malloc(total_bytes);
+        if (!*owned_io) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: failed to allocate %zu-byte readback buffer\n",
+                          __func__, total_bytes);
+            return false;
+        }
+        *pixels_io = *owned_io;
+    }
+    int64_t tr0 = G_UNLIKELY(timed) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    RvgStatus status = rvg_frame_target_read_pixels(target, *pixels_io,
+                                                    stride, total_bytes);
+    if (G_UNLIKELY(timed)) {
+        *read_ns_out = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - tr0;
+    }
+    if (status != RVG_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: rvg_frame_target_read_pixels: %s\n", __func__,
+                      rvg_status_message(status));
+        return false;
+    }
+    if (apple_gfx_mode_gen_load(d) != mode_gen) {
+        if (stale_out) {
+            *stale_out = true;
+        }
+        return false;
+    }
+    sinapis_display_convert(write, *pixels_io, stride);
+    return true;
+}
+
+static void apple_gfx_copy_to_console(DisplaySurface *surface,
+                                      const uint8_t *pixels,
+                                      uint32_t width, uint32_t height,
+                                      size_t src_stride)
+{
+    if (!surface || !pixels ||
+        width != surface_width(surface) || height != surface_height(surface)) {
+        return;
+    }
+    size_t row_bytes = (size_t)width * 4;
+    size_t dst_stride = surface_stride(surface);
+    uint8_t *dst = surface_data(surface);
+
+    /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
+    for (uint32_t y = 0; y < height; y++) {
+        memcpy(dst + (size_t)y * dst_stride,
+               pixels + (size_t)y * src_stride, row_bytes);
+    }
+}
+
+static void apple_gfx_emit_timing(AppleGFXDisplay *d, uint64_t mode_gen,
+                                  uint64_t seq, int target_idx,
+                                  const AppleGFXReadyTiming *enc,
+                                  const SinapisDisplayTiming *sub,
+                                  SinapisPublishReason pub_reason,
+                                  int64_t read_ns, int64_t t_worker_done_ns,
+                                  int64_t t_bh_ns, int64_t t_end_ns,
+                                  int64_t pub_gap_ns, int64_t overlap_ns,
+                                  int64_t queued_ns, uint64_t replaced_count,
+                                  bool packed)
+{
+    sinapis_display_timing_init_header(apple_gfx_timing_header,
+                                       sizeof(apple_gfx_timing_header) - 1);
+
+    uint64_t idx = ++d->timing_seq;
+    unsigned display_id = (unsigned)(d - d->state->displays);
+    int64_t total_ns = (enc->t_submit_ns > 0 && t_end_ns > enc->t_submit_ns)
+                       ? (t_end_ns - enc->t_submit_ns) : 0;
+    int64_t cb_to_begin_ns = (enc->t_dirty_ns > 0 && enc->t_submit_ns > enc->t_dirty_ns)
+                             ? (enc->t_submit_ns - enc->t_dirty_ns) : 0;
+    int64_t queue_to_worker_ns = (enc->t_worker_ns > enc->t_submit_ns)
+                                 ? (enc->t_worker_ns - enc->t_submit_ns) : 0;
+    int64_t bh_delay_ns = (t_worker_done_ns > 0 && t_bh_ns > t_worker_done_ns)
+                          ? (t_bh_ns - t_worker_done_ns) : 0;
+    int64_t submit_ns = enc->encode_ns + enc->commit_ns;
+
+    char line[1024];
+    int n = snprintf(
+        line, sizeof(line),
+        "fqdisp,%" PRIu64 ",%.3f,%" PRId64 ",%" PRId64 ",%" PRId64 ","
+        "%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ","
+        "%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ","
+        "%" PRId64 ",%" PRId64 ",%" PRIu32 ",%" PRIu32 ",%d,%u,%d,"
+        "display_id=%u,mode_gen=%" PRIu64 ",seq=%" PRIu64 ",target_idx=%d,"
+        "overlap_ns=%" PRId64 ",queued_ns=%" PRId64 ",replaced_count=%" PRIu64 ","
+        "pub_reason=%s,d3d11_state=%s,d3d11_device_ns=%" PRId64 ","
+        "d3d11_tex_ns=%" PRId64 ",d3d11_upload_ns=%" PRId64 ","
+        "submit_ns=%" PRId64 ",wait_ns=%" PRId64 ",readback_ns=%" PRId64 ","
+        "convert_ns=%" PRId64 ",bound_ns=%" PRId64 ",publish_wait_ns=%" PRId64 ","
+        "write_err=%" PRIu64 "\n",
+        idx, t_end_ns / 1e6, pub_gap_ns / 1000, enc->cb_interval_ns / 1000,
+        cb_to_begin_ns / 1000, queue_to_worker_ns / 1000,
+        enc->encode_ns / 1000, enc->commit_ns / 1000, enc->wait_ns / 1000,
+        read_ns / 1000, sub->convert_ns / 1000, sub->bound_ns / 1000,
+        sub->d3d11_ns / 1000, bh_delay_ns / 1000, total_ns / 1000,
+        sub->dirty_w, sub->dirty_h, sub->d3d11_ok ? 1 : 0,
+        (unsigned)enc->attempts, packed ? 1 : 0,
+        display_id, mode_gen, seq, target_idx,
+        overlap_ns, queued_ns, replaced_count,
+        sinapis_pub_reason_name(pub_reason),
+        sinapis_d3d11_state_name(sub->d3d11_state),
+        sub->d3d11_device_ns, sub->d3d11_tex_ns, sub->d3d11_upload_ns,
+        submit_ns, enc->wait_ns, read_ns,
+        sub->convert_ns, sub->bound_ns, sub->publish_wait_ns,
+        sinapis_display_timing_write_errors());
+    if (n > 0) {
+        size_t len = (size_t)n >= sizeof(line) ? sizeof(line) - 1 : (size_t)n;
+        bool force_flush = (idx & 63) == 0 || total_ns >= 15000000 ||
+                           pub_gap_ns >= 28000000;
+        sinapis_display_timing_write(line, len, force_flush);
+    }
+}
+
+static bool apple_gfx_console_watched(AppleGFXDisplay *d);
+
+/* Shared BQL completion path for both serial and ping-pong Stage 2 jobs. */
+static bool apple_gfx_complete_publish(AppleGFXDisplay *d, int target_idx,
+                                       uint64_t mode_gen, uint32_t width,
+                                       uint32_t height, const uint8_t *pixels,
+                                       uint8_t **owned_io, size_t stride,
+                                       SinapisFrameWrite *write, bool work_ok,
+                                       bool stale_worker,
+                                       const AppleGFXReadyTiming *enc,
+                                       int64_t read_ns,
+                                       int64_t t_worker_done_ns,
+                                       int64_t t_bh_ns, int64_t overlap_ns,
+                                       int64_t queued_ns,
+                                       uint64_t replaced_count,
+                                       bool *console_out)
+{
+    assert(bql_locked());
+    DisplaySurface *surface = d->surface;
+    uint64_t cur_gen = apple_gfx_mode_gen_load(d);
+    bool mode_match = !stale_worker && surface && mode_gen == cur_gen &&
+                      width == surface_width(surface) &&
+                      height == surface_height(surface);
+    bool present = work_ok && mode_match;
+    bool console = present && apple_gfx_console_watched(d);
+
+    if (console) {
+        apple_gfx_copy_to_console(surface, pixels, width, height, stride);
+    }
+
+    SinapisDisplayTiming sub = { 0 };
+    uint64_t seq = sinapis_display_finish_ex(d->sinapis_display, write, present,
+                                             G_UNLIKELY(enc->timed) ? &sub : NULL);
+
+    if (G_UNLIKELY(enc->timed)) {
+        SinapisPublishReason pub_reason = sub.pub_reason;
+        if (!write) {
+            if (!mode_match) {
+                pub_reason = SINAPIS_PUB_STALE_GEN;
+            } else if (!work_ok) {
+                pub_reason = SINAPIS_PUB_READBACK_FAIL;
+            } else {
+                pub_reason = sinapis_display_last_begin_reason(d->sinapis_display);
+            }
+        } else if (!present && pub_reason == SINAPIS_PUB_CANCELLED) {
+            pub_reason = !mode_match ? SINAPIS_PUB_STALE_GEN : SINAPIS_PUB_READBACK_FAIL;
+        }
+        int64_t t_end_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        /* C08: pub_gap and last_pub_ns advance ONLY on a real published_seq > 0. */
+        int64_t pub_gap_ns = (seq > 0 && d->last_pub_ns) ? (t_end_ns - d->last_pub_ns) : 0;
+        if (seq > 0) {
+            d->last_pub_ns = t_end_ns;
+        }
+        apple_gfx_emit_timing(d, mode_gen, seq, target_idx, enc, &sub, pub_reason,
+                              read_ns, t_worker_done_ns, t_bh_ns, t_end_ns,
+                              pub_gap_ns, overlap_ns, queued_ns, replaced_count,
+                              stride == (size_t)width * 4);
+    }
+
+    apple_gfx_recycle_readback(d, owned_io, stride, height, present && work_ok);
+    *console_out = console;
+    return present;
+}
+
+static bool apple_gfx_maybe_start_encode(AppleGFXDisplay *d);
+static bool apple_gfx_maybe_start_publish(AppleGFXDisplay *d, bool force);
+
+static void apple_gfx_render_frame_completed_bh(void *opaque);
+
+static int apple_gfx_do_render(void *opaque)
+{
+    AppleGFXRenderJob *job = opaque;
+    bool timed = job->timing.timed;
+
+    if (G_UNLIKELY(timed)) {
+        job->timing.t_worker_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+
+    /*
+     * This runs on a pool thread, not under the BQL: the encode takes the
+     * display's lock, which a guest present holds while it waits, up to 2 s,
+     * for the command buffers of the frames in flight to complete. The read
+     * of the target's pixels runs here too, so that a slow one never holds
+     * the main loop, and with it the guest's other devices.
+     */
+    bool ok = apple_gfx_encode_target(job->d, job->target, job->mode_gen, timed,
+                                      &job->timing, &job->stale_gen);
+    if (ok) {
+        ok = apple_gfx_readback_and_convert(job->d, job->target, job->mode_gen,
+                                            job->width, job->height, job->write,
+                                            &job->pixels, &job->owned,
+                                            job->stride, timed, &job->read_ns,
+                                            &job->stale_gen);
+    }
+    job->encoded = ok;
+    if (G_UNLIKELY(timed)) {
+        job->t_worker_done_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
 
     aio_bh_schedule_oneshot(qemu_get_aio_context(),
@@ -165,13 +556,50 @@ static bool apple_gfx_render_new_frame(AppleGFXDisplay *d, bool force)
     AppleGFXRenderJob *job;
 
     assert(bql_locked());
+    bool use_pingpong = apple_gfx_pingpong_enabled() && !d->pingpong_degraded &&
+                        (d->target_count >= 2 || d->encoding || d->publishing ||
+                         d->ready_target);
+    if (use_pingpong) {
+        if (force) {
+            d->force_update = true;
+        }
+        bool active = d->encoding || d->publishing;
+        /* C05: consume an existing ready frame before starting redundant encodes. */
+        if (d->ready_target && !d->publishing) {
+            active |= apple_gfx_maybe_start_publish(d, force);
+        }
+        if (d->frame_dirty) {
+            active |= apple_gfx_maybe_start_encode(d);
+        }
+        if (!active && d->ready_target) {
+            active |= apple_gfx_maybe_start_publish(d, force);
+        }
+        if (!active && force) {
+            d->force_update = false;
+        }
+        return active;
+    }
+    if (d->encoding || d->publishing) {
+        /* Mode switch happened while ping-pong jobs were active; let them
+         * drain on stale mode_gen before switching to single-target serial. */
+        if (force) {
+            d->force_update = true;
+        }
+        return true;
+    }
     if (d->rendering) {
+        if (force) {
+            d->force_update = true;
+        }
         return true;
     }
     if (d->state->quiescing || !d->frame_dirty || !d->surface || !d->target) {
         return false;
     }
     uint32_t width = surface_width(d->surface), height = surface_height(d->surface);
+    if (!apple_gfx_dims_valid(width, height)) {
+        return false;
+    }
     SinapisFrameWrite *write = sinapis_display_begin(d->sinapis_display, width, height);
     if (!write && !force) {
         /* 原生订阅已安排重试。旁听的控制台不能提前消耗最后一次更新，
@@ -181,23 +609,40 @@ static bool apple_gfx_render_new_frame(AppleGFXDisplay *d, bool force)
             return false;
         }
     }
+    uint8_t *pixels = NULL;
+    uint8_t *owned = NULL;
+    size_t stride = 0;
+    if (!apple_gfx_acquire_readback(d, write, width, height,
+                                    &pixels, &owned, &stride)) {
+        sinapis_display_finish(d->sinapis_display, write, false);
+        return false;
+    }
     d->frame_dirty = false;
     d->rendering = true;
+    if (force) {
+        d->force_update = true;
+    }
+    apple_gfx_target_set_state(d, 0, d->target,
+                               RVG_TARGET_IDLE, RVG_TARGET_ENCODING);
     job = g_new0(AppleGFXRenderJob, 1);
     job->d = d;
     job->target = rvg_frame_target_retain(d->target);
+    job->target_idx = 0;
     job->width = width;
     job->height = height;
+    job->mode_gen = apple_gfx_mode_gen_load(d);
     job->write = write;
-    job->stride = (size_t)width * 4;
-    job->pixels = sinapis_display_readback(write, &job->stride);
-    if (!job->pixels && d->readback_bytes == job->stride * height) {
-        job->owned = g_steal_pointer(&d->readback);
-        job->pixels = job->owned;
-    } else {
-        g_clear_pointer(&d->readback, g_free);
+    job->pixels = pixels;
+    job->owned = owned;
+    job->stride = stride;
+    job->timing.target_idx = 0;
+    if (G_UNLIKELY(sinapis_display_timing_enabled())) {
+        job->timing.timed = true;
+        job->timing.cb_interval_ns = qatomic_read(&d->last_cb_interval_ns);
+        job->timing.t_dirty_ns = d->dirty_since_ns;
+        d->dirty_since_ns = 0;
+        job->timing.t_submit_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
-    d->readback_bytes = 0;
 
     thread_pool_submit_immediate(d->state->pool, apple_gfx_do_render, job,
                                  NULL);
@@ -208,31 +653,23 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
 {
     AppleGFXRenderJob *job = opaque;
     AppleGFXDisplay *d = job->d;
-    DisplaySurface *surface = d->surface;
+    int64_t t_bh_ns = G_UNLIKELY(job->timing.timed)
+                      ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
 
+    assert(bql_locked());
     assert(d->rendering);
 
-    /* Only update display if mode hasn't changed since we started rendering. */
-    bool present = job->encoded && surface &&
-                   job->width == surface_width(surface) &&
-                   job->height == surface_height(surface);
-    bool console = present && apple_gfx_console_watched(d);
-    if (console) {
-        size_t stride = (size_t)job->width * 4;
-        uint8_t *dst = surface_data(surface);
-        uint32_t y;
+    bool console = false;
+    apple_gfx_complete_publish(d, job->target_idx, job->mode_gen,
+                               job->width, job->height,
+                               job->pixels, &job->owned, job->stride,
+                               job->write, job->encoded, job->stale_gen,
+                               &job->timing, job->read_ns,
+                               job->t_worker_done_ns, t_bh_ns, 0, 0, 0,
+                               &console);
 
-        /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
-        for (y = 0; y < job->height; y++) {
-            memcpy(dst + (size_t)y * surface_stride(surface),
-                   job->pixels + y * job->stride, stride);
-        }
-    }
-    sinapis_display_finish(d->sinapis_display, job->write, present);
-    if (present && job->owned) {
-        d->readback = g_steal_pointer(&job->owned);
-        d->readback_bytes = job->stride * job->height;
-    }
+    apple_gfx_target_set_state(d, job->target_idx, job->target,
+                               RVG_TARGET_ENCODING, RVG_TARGET_IDLE);
     d->rendering = false;
     rvg_frame_target_release(job->target);
     g_free(job->owned);
@@ -245,11 +682,368 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
      * The render gfx_update asked for, if one did, drawn or not: an update
      * that waits for it, a screendump's, never waits for another.
      */
-    graphic_hw_update_done(d->con);
-    if (apple_gfx_console_watched(d) ||
-        sinapis_display_watched(d->sinapis_display)) {
+    if (d->force_update) {
+        d->force_update = false;
+        graphic_hw_update_done(d->con);
+    }
+    if (!d->state->quiescing &&
+        (apple_gfx_console_watched(d) ||
+         sinapis_display_watched(d->sinapis_display))) {
         /* A frame the guest presented while this one rendered. */
         apple_gfx_render_new_frame(d, false);
+    }
+}
+
+/* ------ Ping-Pong 2-Stage Pipeline (SINAPIS_DISPLAY_PINGPONG=1) ------ */
+
+typedef struct AppleGFXEncodeJob {
+    AppleGFXDisplay *d;
+    RvgFrameTarget *target;
+    int target_idx;
+    uint32_t width;
+    uint32_t height;
+    uint64_t mode_gen;
+    bool ok;
+    bool stale_gen;
+    AppleGFXReadyTiming timing;
+} AppleGFXEncodeJob;
+
+typedef struct AppleGFXPublishJob {
+    AppleGFXDisplay *d;
+    RvgFrameTarget *target;
+    int target_idx;
+    uint32_t width;
+    uint32_t height;
+    uint64_t mode_gen;
+    uint8_t *pixels;
+    uint8_t *owned;
+    size_t stride;
+    bool read_ok;
+    bool stale_gen;
+    SinapisFrameWrite *write;
+    AppleGFXReadyTiming enc_timing;
+    int64_t read_ns;
+    int64_t t_worker_done_ns;
+    int64_t queued_ns;
+} AppleGFXPublishJob;
+
+static void apple_gfx_encode_done_bh(void *opaque);
+static void apple_gfx_publish_done_bh(void *opaque);
+
+static int apple_gfx_do_encode(void *opaque)
+{
+    AppleGFXEncodeJob *job = opaque;
+    bool timed = job->timing.timed;
+
+    if (G_UNLIKELY(timed)) {
+        job->timing.t_worker_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+
+    job->ok = apple_gfx_encode_target(job->d, job->target, job->mode_gen, timed,
+                                      &job->timing, &job->stale_gen);
+    if (G_UNLIKELY(timed)) {
+        job->timing.t_encode_done_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), apple_gfx_encode_done_bh, job);
+    return 0;
+}
+
+static int apple_gfx_do_publish(void *opaque)
+{
+    AppleGFXPublishJob *job = opaque;
+    bool timed = job->enc_timing.timed;
+
+    job->read_ok = apple_gfx_readback_and_convert(job->d, job->target,
+                                                  job->mode_gen,
+                                                  job->width, job->height,
+                                                  job->write,
+                                                  &job->pixels, &job->owned,
+                                                  job->stride, timed,
+                                                  &job->read_ns,
+                                                  &job->stale_gen);
+    if (G_UNLIKELY(timed)) {
+        job->t_worker_done_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), apple_gfx_publish_done_bh, job);
+    return 0;
+}
+
+static bool apple_gfx_maybe_start_encode(AppleGFXDisplay *d)
+{
+    assert(bql_locked());
+    if (d->encoding) {
+        return true;
+    }
+    if (d->state->quiescing || !d->frame_dirty || !d->surface ||
+        d->pingpong_degraded || d->target_count < 2) {
+        return false;
+    }
+    if (!d->force_update &&
+        !sinapis_display_watched(d->sinapis_display) &&
+        !apple_gfx_console_watched(d)) {
+        return false;
+    }
+    if (d->publish_blocked && d->ready_target && !d->force_update) {
+        /* C05: F7 pacing or full lease queue deferred Stage 2; keep
+         * d->frame_dirty=true and wait for apple_gfx_sink_request() so
+         * Stage 1 does not burn GPU work encoding discarded frames. */
+        return false;
+    }
+    uint32_t width = surface_width(d->surface);
+    uint32_t height = surface_height(d->surface);
+    if (!apple_gfx_dims_valid(width, height)) {
+        return false;
+    }
+    int idx = apple_gfx_pick_free_target_idx(d);
+    if (idx < 0) {
+        /* All targets busy (only possible when target_count == 2); publish_done_bh retries. */
+        return false;
+    }
+    RvgFrameTarget *t = d->targets[idx];
+
+    d->frame_dirty = false;
+    d->encoding = true;
+    d->encoding_target = t;
+    d->encoding_target_idx = idx;
+    apple_gfx_target_set_state(d, idx, t, RVG_TARGET_IDLE, RVG_TARGET_ENCODING);
+
+    AppleGFXEncodeJob *job = g_new0(AppleGFXEncodeJob, 1);
+    job->d = d;
+    job->target = rvg_frame_target_retain(t);
+    job->target_idx = idx;
+    job->width = width;
+    job->height = height;
+    job->mode_gen = apple_gfx_mode_gen_load(d);
+    job->timing.target_idx = idx;
+    if (G_UNLIKELY(sinapis_display_timing_enabled())) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        job->timing.timed = true;
+        job->timing.cb_interval_ns = qatomic_read(&d->last_cb_interval_ns);
+        job->timing.t_dirty_ns = d->dirty_since_ns;
+        d->dirty_since_ns = 0;
+        job->timing.t_submit_ns = now;
+        d->stage1_start_ns = now;
+    }
+
+    thread_pool_submit(d->state->pool, apple_gfx_do_encode, job, NULL);
+    return true;
+}
+
+static bool apple_gfx_maybe_start_publish(AppleGFXDisplay *d, bool force)
+{
+    assert(bql_locked());
+    if (d->publishing) {
+        return true;
+    }
+    if (d->state->quiescing || !d->ready_target || !d->surface) {
+        return false;
+    }
+    uint32_t width = surface_width(d->surface);
+    uint32_t height = surface_height(d->surface);
+    uint64_t cur_gen = apple_gfx_mode_gen_load(d);
+    if (d->ready_mode_gen != cur_gen ||
+        d->ready_width != width || d->ready_height != height) {
+        apple_gfx_clear_ready(d);
+        return false;
+    }
+
+    SinapisFrameWrite *write = sinapis_display_begin(d->sinapis_display, width, height);
+    if (!write && !force) {
+        /* Pacing or full F7 lease queue: keep d->ready_target intact!
+         * sinapis_display_begin() scheduled d->request -> apple_gfx_sink_request(). */
+        if (sinapis_display_watched(d->sinapis_display) ||
+            !apple_gfx_console_watched(d)) {
+            d->publish_blocked = true;
+            return false;
+        }
+    }
+    uint8_t *pixels = NULL;
+    uint8_t *owned = NULL;
+    size_t stride = 0;
+    if (!apple_gfx_acquire_readback(d, write, width, height,
+                                    &pixels, &owned, &stride)) {
+        sinapis_display_finish(d->sinapis_display, write, false);
+        apple_gfx_clear_ready(d);
+        return false;
+    }
+    d->publish_blocked = false;
+
+    int idx = d->ready_target_idx;
+    RvgFrameTarget *t = g_steal_pointer(&d->ready_target); /* transfers ref from ready_target */
+    apple_gfx_target_set_state(d, idx, t, RVG_TARGET_READY, RVG_TARGET_READING);
+
+    AppleGFXPublishJob *job = g_new0(AppleGFXPublishJob, 1);
+    job->d = d;
+    job->target = t;
+    job->target_idx = idx;
+    job->width = width;
+    job->height = height;
+    job->mode_gen = d->ready_mode_gen;
+    job->write = write;
+    job->pixels = pixels;
+    job->owned = owned;
+    job->stride = stride;
+    job->enc_timing = d->ready_timing;
+    if (G_UNLIKELY(job->enc_timing.timed)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (job->enc_timing.t_encode_done_ns > 0 &&
+            now > job->enc_timing.t_encode_done_ns) {
+            job->queued_ns = now - job->enc_timing.t_encode_done_ns;
+        }
+        d->stage2_start_ns = now;
+        d->stage2_overlap_ns = 0;
+    }
+
+    memset(&d->ready_timing, 0, sizeof(d->ready_timing));
+    d->ready_target_idx = -1;
+    d->ready_width = 0;
+    d->ready_height = 0;
+    d->ready_mode_gen = 0;
+
+    d->publishing = true;
+    d->publishing_target = t;
+    d->publishing_target_idx = idx;
+    thread_pool_submit(d->state->pool, apple_gfx_do_publish, job, NULL);
+    return true;
+}
+
+static void apple_gfx_encode_done_bh(void *opaque)
+{
+    AppleGFXEncodeJob *job = opaque;
+    AppleGFXDisplay *d = job->d;
+
+    assert(bql_locked());
+    assert(d->encoding);
+
+    if (G_UNLIKELY(job->timing.timed)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (d->publishing && d->stage1_start_ns > 0 && d->stage2_start_ns > 0) {
+            int64_t start = MAX(d->stage1_start_ns, d->stage2_start_ns);
+            if (now > start) {
+                d->stage2_overlap_ns += now - start;
+            }
+        }
+        d->stage1_start_ns = 0;
+    }
+
+    d->encoding = false;
+    d->encoding_target = NULL;
+    d->encoding_target_idx = -1;
+
+    uint64_t cur_gen = apple_gfx_mode_gen_load(d);
+    bool valid = job->ok && !job->stale_gen && !d->state->quiescing &&
+                 d->surface && job->mode_gen == cur_gen &&
+                 job->width == surface_width(d->surface) &&
+                 job->height == surface_height(d->surface);
+    if (valid) {
+        /* Latest-frame-wins: replace any unconsumed ready_target safely. */
+        if (d->ready_target) {
+            d->ready_replaced_count++;
+            apple_gfx_clear_ready(d);
+        }
+        apple_gfx_target_set_state(d, job->target_idx, job->target,
+                                   RVG_TARGET_ENCODING, RVG_TARGET_READY);
+        d->ready_target = g_steal_pointer(&job->target);
+        d->ready_target_idx = job->target_idx;
+        d->ready_width = job->width;
+        d->ready_height = job->height;
+        d->ready_mode_gen = job->mode_gen;
+        d->ready_timing = job->timing;
+    } else {
+        apple_gfx_target_set_state(d, job->target_idx, job->target,
+                                   RVG_TARGET_ENCODING, RVG_TARGET_IDLE);
+        rvg_frame_target_release(job->target);
+    }
+    g_free(job);
+
+    bool pub_started = apple_gfx_maybe_start_publish(d, d->force_update);
+    /* Start encoding the next guest frame in parallel with Stage 2! */
+    if (!d->state->quiescing && d->frame_dirty) {
+        if (d->pingpong_degraded || d->target_count < 2) {
+            apple_gfx_render_new_frame(d, d->force_update);
+        } else {
+            apple_gfx_maybe_start_encode(d);
+        }
+    }
+    /* Guarantee screendump / gfx_update never hangs on Stage 1 error or mode drop. */
+    if (d->force_update && !pub_started && !d->publishing && !d->encoding &&
+        !d->rendering) {
+        d->force_update = false;
+        graphic_hw_update_done(d->con);
+    }
+}
+
+static void apple_gfx_publish_done_bh(void *opaque)
+{
+    AppleGFXPublishJob *job = opaque;
+    AppleGFXDisplay *d = job->d;
+    int64_t t_bh_ns = G_UNLIKELY(job->enc_timing.timed)
+                      ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+
+    assert(bql_locked());
+    assert(d->publishing);
+
+    int64_t overlap_ns = 0;
+    if (G_UNLIKELY(job->enc_timing.timed)) {
+        overlap_ns = d->stage2_overlap_ns;
+        if (d->encoding && d->stage1_start_ns > 0 && d->stage2_start_ns > 0) {
+            int64_t start = MAX(d->stage1_start_ns, d->stage2_start_ns);
+            if (t_bh_ns > start) {
+                overlap_ns += t_bh_ns - start;
+            }
+        }
+        d->stage2_start_ns = 0;
+        d->stage2_overlap_ns = 0;
+    }
+
+    bool console = false;
+    bool present = apple_gfx_complete_publish(d, job->target_idx, job->mode_gen,
+                                              job->width, job->height,
+                                              job->pixels, &job->owned,
+                                              job->stride, job->write,
+                                              job->read_ok, job->stale_gen,
+                                              &job->enc_timing, job->read_ns,
+                                              job->t_worker_done_ns, t_bh_ns,
+                                              overlap_ns, job->queued_ns,
+                                              d->ready_replaced_count,
+                                              &console);
+
+    apple_gfx_target_set_state(d, job->target_idx, job->target,
+                               RVG_TARGET_READING, RVG_TARGET_IDLE);
+    d->publishing = false;
+    d->publishing_target = NULL;
+    d->publishing_target_idx = -1;
+    rvg_frame_target_release(job->target);
+    g_free(job->owned);
+    g_free(job);
+
+    if (console) {
+        dpy_gfx_update_full(d->con);
+    }
+    if (d->force_update) {
+        if (present || (!d->encoding && !d->ready_target)) {
+            d->force_update = false;
+            graphic_hw_update_done(d->con);
+        }
+    }
+
+    /* Kick next Stage 2 if Stage 1 already prepared a newer target, and Stage 1 if dirty. */
+    if (!d->state->quiescing) {
+        if (d->ready_target) {
+            apple_gfx_maybe_start_publish(d, d->force_update);
+        }
+        if (d->frame_dirty) {
+            if (d->pingpong_degraded || d->target_count < 2) {
+                apple_gfx_render_new_frame(d, d->force_update);
+            } else {
+                apple_gfx_maybe_start_encode(d);
+            }
+        }
+        if (d->force_update && !d->encoding && !d->publishing && !d->rendering) {
+            d->force_update = false;
+            graphic_hw_update_done(d->con);
+        }
     }
 }
 
@@ -264,10 +1058,15 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
 static void new_frame_handler_bh(void *opaque)
 {
     AppleGFXDisplay *d = opaque;
+    bool watched = apple_gfx_console_watched(d) ||
+                   sinapis_display_watched(d->sinapis_display);
 
+    if (G_UNLIKELY(sinapis_display_timing_enabled()) && watched &&
+        !d->dirty_since_ns) {
+        d->dirty_since_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
     d->frame_dirty = true;
-    if (apple_gfx_console_watched(d) ||
-        sinapis_display_watched(d->sinapis_display)) {
+    if (watched) {
         apple_gfx_render_new_frame(d, false);
     }
 }
@@ -324,7 +1123,27 @@ static void apple_gfx_fb_update_display(void *opaque)
 static void apple_gfx_sink_request(void *opaque)
 {
     AppleGFXDisplay *d = opaque;
-    /* A new subscription also needs the last frame of an idle guest. */
+
+    assert(bql_locked());
+    if (d->state->quiescing) {
+        return;
+    }
+    d->publish_blocked = false;
+    if (apple_gfx_pingpong_enabled() && !d->pingpong_degraded &&
+        (d->target_count >= 2 || d->ready_target)) {
+        /* C05: If Stage 1 already encoded a target while pacing/leases blocked
+         * Stage 2, publish it immediately and overlap the next Stage 1 if dirty. */
+        if (d->ready_target) {
+            apple_gfx_maybe_start_publish(d, false);
+            if (d->publishing || d->ready_target) {
+                if (d->frame_dirty) {
+                    apple_gfx_maybe_start_encode(d);
+                }
+                return;
+            }
+        }
+    }
+    /* A new subscription or cleared unblock also needs the last frame of an idle guest. */
     d->frame_dirty = true;
     apple_gfx_render_new_frame(d, false);
 }
@@ -347,28 +1166,56 @@ static void set_mode(AppleGFXDisplay *d, uint32_t width, uint32_t height)
     };
     RvgStatus status;
 
+    assert(bql_locked());
+    if (!apple_gfx_dims_valid(width, height)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: ignoring invalid mode %" PRIu32 "x%" PRIu32 "\n",
+                      __func__, width, height);
+        return;
+    }
     if (d->surface &&
         width == surface_width(d->surface) &&
         height == surface_height(d->surface)) {
         return;
     }
 
-    /* A render under way keeps its own reference. */
-    rvg_frame_target_release(d->target);
-    d->target = NULL;
+    /* Any in-flight render/encode/publish job keeps its own retained reference.
+     * Bumping mode_gen atomically invalidates every in-flight job on both
+     * serial and ping-pong paths (including A->B->A mode switches). */
+    apple_gfx_release_targets(d);
+    g_clear_pointer(&d->readback, g_free);
+    d->readback_bytes = 0;
+    d->publish_blocked = false;
+    d->dirty_since_ns = 0;
+    d->stage1_start_ns = 0;
+    d->stage2_start_ns = 0;
+    d->stage2_overlap_ns = 0;
+    apple_gfx_mode_gen_bump(d);
 
     d->surface = qemu_create_displaysurface(width, height);
     /* The new surface is blank until a render draws the current frame. */
     d->frame_dirty = true;
 
-    status = rvg_frame_target_create(d->state->pgdev, &target_config,
-                                     &d->target);
-    if (status != RVG_OK) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: rvg_frame_target_create(%" PRIu32 "x%" PRIu32
-                      "): %s\n", __func__, width, height,
-                      rvg_status_message(status));
+    bool want_pingpong = apple_gfx_pingpong_enabled();
+    uint32_t want = want_pingpong ? APPLE_GFX_MAX_TARGETS : 1;
+    for (uint32_t i = 0; i < want; i++) {
+        status = rvg_frame_target_create(d->state->pgdev, &target_config,
+                                         &d->targets[i]);
+        if (status != RVG_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: rvg_frame_target_create[%" PRIu32 "](%" PRIu32
+                          "x%" PRIu32 "): %s\n", __func__, i, width, height,
+                          rvg_status_message(status));
+            break;
+        }
+        d->target_states[i] = RVG_TARGET_IDLE;
+        d->target_count++;
     }
+    /* C02: deterministic degradation when secondary target allocation fails. */
+    if (want_pingpong && d->target_count < 2) {
+        d->pingpong_degraded = true;
+    }
+    d->target = d->targets[0];
 
     dpy_gfx_replace_surface(d->con, d->surface);
     sinapis_display_mode(d->sinapis_display, width, height);
@@ -384,11 +1231,36 @@ static void apple_gfx_unpause(AppleGFXState *s)
 
 void apple_gfx_drain(AppleGFXState *s)
 {
+    assert(bql_locked());
     s->quiescing = true;
     /* Pair each pause once before suspend, reset or destruction. */
     apple_gfx_unpause(s);
     for (unsigned port = 0; port < s->num_displays; port++) {
-        AIO_WAIT_WHILE(qemu_get_aio_context(), s->displays[port].rendering);
+        AppleGFXDisplay *d = &s->displays[port];
+        /* Invalidate any in-flight worker so it aborts early without touching
+         * stale surface/binding state across pause, reset, or snapshot load. */
+        apple_gfx_mode_gen_bump(d);
+        AIO_WAIT_WHILE(qemu_get_aio_context(),
+                       d->rendering || d->encoding || d->publishing);
+        apple_gfx_clear_ready(d);
+        for (uint32_t i = 0; i < APPLE_GFX_MAX_TARGETS; i++) {
+            d->target_states[i] = RVG_TARGET_IDLE;
+        }
+        d->encoding_target = NULL;
+        d->publishing_target = NULL;
+        d->encoding_target_idx = -1;
+        d->publishing_target_idx = -1;
+        g_clear_pointer(&d->readback, g_free);
+        d->readback_bytes = 0;
+        d->publish_blocked = false;
+        d->dirty_since_ns = 0;
+        d->stage1_start_ns = 0;
+        d->stage2_start_ns = 0;
+        d->stage2_overlap_ns = 0;
+        if (d->force_update) {
+            d->force_update = false;
+            graphic_hw_update_done(d->con);
+        }
     }
 }
 
@@ -449,14 +1321,19 @@ static int apple_gfx_suspend(AppleGFXState *s)
 
 static void apple_gfx_restart_frames(AppleGFXState *s)
 {
+    assert(bql_locked());
     g_clear_pointer(&s->mapper_blob, g_free);
     s->quiescing = false;
     for (unsigned port = 0; port < s->num_displays; port++) {
         AppleGFXDisplay *d = &s->displays[port];
 
+        d->publish_blocked = false;
+        d->dirty_since_ns = 0;
         if (d->cursor_pending) {
             update_cursor(d);
         }
+        /* C04: force one valid refresh after resume/restore even if guest is idle. */
+        sinapis_display_invalidate(d->sinapis_display);
         new_frame_handler_bh(d);
     }
 }
@@ -595,8 +1472,10 @@ static int apple_gfx_post_load(void *opaque, int version_id)
         if (width) {
             set_mode(display, width, height);
         } else if (display->surface) {
-            rvg_frame_target_release(display->target);
-            display->target = NULL;
+            apple_gfx_release_targets(display);
+            g_clear_pointer(&display->readback, g_free);
+            display->readback_bytes = 0;
+            apple_gfx_mode_gen_bump(display);
             display->surface = NULL;
             dpy_gfx_replace_surface(display->con, NULL);
         }
@@ -944,7 +1823,12 @@ static const MemoryRegionOps apple_gfx_ops = {
 void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char *obj_name)
 {
     for (uint32_t i = 0; i < RVG_MAX_DISPLAY_PORTS; i++) {
-        s->displays[i].sinapis_display = -1;
+        AppleGFXDisplay *d = &s->displays[i];
+        d->sinapis_display = -1;
+        d->encoding_target_idx = -1;
+        d->publishing_target_idx = -1;
+        d->ready_target_idx = -1;
+        atomic_init(&d->mode_gen, 0);
     }
     trace_apple_gfx_common_init(obj_name, RVG_DEVICE_MMIO_SIZE);
     memory_region_init_io(&s->iomem_gfx, obj, &apple_gfx_ops, s, obj_name,
@@ -1076,6 +1960,11 @@ static void apple_gfx_new_frame_cb(void *ctx)
 {
     AppleGFXDisplay *d = ctx;
 
+    if (G_UNLIKELY(sinapis_display_timing_enabled())) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int64_t prev = qatomic_xchg(&d->last_cb_ns, now);
+        qatomic_set(&d->last_cb_interval_ns, prev ? (now - prev) : 0);
+    }
     trace_apple_gfx_new_frame();
     aio_bh_schedule_oneshot(qemu_get_aio_context(), new_frame_handler_bh, d);
 }
@@ -1423,6 +2312,15 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
     qemu_mutex_init(&s->event_lock);
     QSIMPLEQ_INIT(&s->events);
     s->event_bh = qemu_bh_new(apple_gfx_event_bh, s);
+    if (apple_gfx_pingpong_enabled()) {
+        /* 2 concurrent workers per display (Stage 1 encode + Stage 2 publish);
+         * avoids thread_pool_submit_immediate() shrinking max_threads to 1. */
+        if (!thread_pool_set_max_threads(s->pool,
+                                         MAX(2, 2 * (int)s->num_displays))) {
+            error_setg(errp, "apple-gfx: failed to size render thread pool");
+            goto fail;
+        }
+    }
     s->window = apple_gfx_window_wanted();
     for (i = 0; i < s->num_displays; i++) {
         s->displays[i].state = s;
@@ -1530,9 +2428,14 @@ void apple_gfx_common_finalize(AppleGFXState *s)
         rvg_bytes_free(s->suspended);
     }
     for (uint32_t i = 0; i < RVG_MAX_DISPLAY_PORTS; i++) {
+        apple_gfx_release_targets(&s->displays[i]);
         sinapis_display_unregister(s->displays[i].sinapis_display);
         s->displays[i].sinapis_display = -1;
         g_clear_pointer(&s->displays[i].readback, g_free);
+        s->displays[i].readback_bytes = 0;
+    }
+    if (sinapis_display_timing_enabled()) {
+        sinapis_display_timing_flush();
     }
     g_clear_pointer(&s->mapper_blob, g_free);
     if (s->holds_activity) {
