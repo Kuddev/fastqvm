@@ -2275,9 +2275,50 @@ static inline void gen_check_sp_alignment(DisasContext *s)
  * match up with those in the manual.
  */
 
+/* Same-page forward B folding, informed by the upstream AArch64 translator
+ * at 43f3f0a90adfe98c60248b378664a4117ceb8d24, translate-a64.c.
+ * Keep FastQVM's existing two-exit ABI. The translated range includes the
+ * skipped bytes for invalidation, but they do not count as executed insns. */
+#if defined(__x86_64__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+static bool sinapis_follow_b(DisasContext *s, int64_t offset)
+{
+    static int enabled = -1;
+    int active = qatomic_read(&enabled);
+    DisasContextBase *db = &s->base;
+
+    if (unlikely(active < 0)) {
+        active = !g_strcmp0(g_getenv("SINAPIS_TCG_FOLLOW_B"), "1");
+        qatomic_set(&enabled, active);
+    }
+    if (!active || offset < 4 || s->ss_active || db->is_jmp != DISAS_NEXT ||
+        (tb_cflags(db->tb) & (CF_COUNT_MASK | CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
+                              CF_USE_ICOUNT | CF_SINGLE_STEP | CF_BP_PAGE |
+                              CF_NOIRQ | CF_MEMI_ONLY)) || tcg_op_buf_full()) {
+        return false;
+    }
+
+    /* The generic translator may stop after this instruction. Only fold
+     * when the target fits the remaining page and translation budget. */
+    int skip = offset / 4 - 1;
+    uint64_t dest = s->pc_curr + offset;
+    if (skip >= db->max_insns - db->num_insns ||
+        !translator_is_same_page(db, dest)) {
+        return false;
+    }
+    db->max_insns -= skip;
+    db->pc_next = dest;
+    return true;
+}
+#endif
+
 static bool trans_B(DisasContext *s, arg_i *a)
 {
     reset_btype(s);
+#if defined(__x86_64__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+    if (sinapis_follow_b(s, a->imm)) {
+        return true;
+    }
+#endif
     gen_goto_tb(s, 0, a->imm);
     return true;
 }
