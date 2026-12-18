@@ -61,7 +61,7 @@ static void iosfc_write(void *opaque, hwaddr offset, uint64_t val,
     AppleGFXMMIOState *s = opaque;
 
 #ifndef RVG_IOSURFACE_SNAPSHOT_VERSION
-    s->common.mapper_used = true;
+    qatomic_set(&s->common.mapper_used, true);
 #endif
     rvg_iosurface_device_mmio_write(s->common.mapper, offset, (uint32_t)val);
     trace_apple_gfx_mmio_iosfc_write(offset, val);
@@ -185,6 +185,7 @@ static void apple_gfx_mmio_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->common.iomem_gfx);
     memory_region_init_io(&s->iomem_iosfc, obj, &apple_iosfc_ops, s,
                           TYPE_APPLE_GFX_MMIO, 0x10000);
+    memory_region_enable_lockless_io(&s->iomem_iosfc);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem_iosfc);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_gfx);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_iosfc);

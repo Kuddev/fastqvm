@@ -1144,6 +1144,12 @@ int64_t gt_ticks_to_ns(ARMCPU *cpu, uint64_t ticks)
 {
     uint32_t hz = gt_cntfrq_capped(cpu);
 
+    if (likely(hz == 24000000)) {
+        if (ticks > muldiv64(INT64_MAX, 24000000, NANOSECONDS_PER_SECOND)) {
+            return INT64_MAX;
+        }
+        return muldiv64_round_up(ticks, 125, 3);
+    }
     if (ticks > muldiv64(INT64_MAX, hz, NANOSECONDS_PER_SECOND)) {
         return INT64_MAX;
     }

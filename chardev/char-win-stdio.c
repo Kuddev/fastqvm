@@ -89,12 +89,9 @@ static DWORD WINAPI win_stdio_thread(LPVOID param)
         /* Wait for one byte */
         ret = ReadFile(stdio->hStdIn, &stdio->win_stdio_buf, 1, &dwSize, NULL);
 
-        /* Exit in case of error, continue if nothing read */
-        if (!ret) {
+        /* Exit on error or EOF (e.g. redirected NUL / closed pipe stdin). */
+        if (!ret || !dwSize) {
             break;
-        }
-        if (!dwSize) {
-            continue;
         }
 
         /* Some terminal emulator returns \r\n for Enter, just pass \n */
@@ -112,7 +109,8 @@ static DWORD WINAPI win_stdio_thread(LPVOID param)
         }
     }
 
-    qemu_del_wait_object(stdio->hInputReadyEvent, NULL, NULL);
+    /* Do not call qemu_del_wait_object() off the main thread; wait_objects is
+     * not locked. char_win_stdio_finalize() removes hInputReadyEvent on main. */
     return 0;
 }
 
@@ -224,17 +222,23 @@ static void char_win_stdio_finalize(Object *obj)
 {
     WinStdioChardev *stdio = WIN_STDIO_CHARDEV(obj);
 
-    if (stdio->hStdIn != INVALID_HANDLE_VALUE) {
-        SetConsoleMode(stdio->hStdIn, stdio->dwOldMode);
+    if (stdio->hInputThread && stdio->hInputThread != INVALID_HANDLE_VALUE) {
+        if (WaitForSingleObject(stdio->hInputThread, 0) == WAIT_TIMEOUT) {
+            TerminateThread(stdio->hInputThread, 0);
+        }
+        CloseHandle(stdio->hInputThread);
     }
-    if (stdio->hInputReadyEvent != INVALID_HANDLE_VALUE) {
+    if (stdio->hInputReadyEvent &&
+        stdio->hInputReadyEvent != INVALID_HANDLE_VALUE) {
+        qemu_del_wait_object(stdio->hInputReadyEvent, NULL, NULL);
         CloseHandle(stdio->hInputReadyEvent);
     }
-    if (stdio->hInputDoneEvent != INVALID_HANDLE_VALUE) {
+    if (stdio->hInputDoneEvent &&
+        stdio->hInputDoneEvent != INVALID_HANDLE_VALUE) {
         CloseHandle(stdio->hInputDoneEvent);
     }
-    if (stdio->hInputThread != INVALID_HANDLE_VALUE) {
-        TerminateThread(stdio->hInputThread, 0);
+    if (stdio->hStdIn && stdio->hStdIn != INVALID_HANDLE_VALUE) {
+        SetConsoleMode(stdio->hStdIn, stdio->dwOldMode);
     }
 }
 
