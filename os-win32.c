@@ -58,7 +58,10 @@ void os_setup_early_signal_handling(void)
 
     pcore_mask = qemu_win32_tiered_pcore_mask();
     if (pcore_mask != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), pcore_mask);
+        if (SetThreadAffinityMask(GetCurrentThread(), pcore_mask) == 0) {
+            fprintf(stderr, "qemu: tiered affinity main thread (0x%llx) failed: %lu\n",
+                    (unsigned long long)pcore_mask, GetLastError());
+        }
     }
 }
 

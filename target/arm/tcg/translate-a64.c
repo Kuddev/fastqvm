@@ -2300,7 +2300,21 @@ static int sinapis_long_tb_limit(void)
         if (!e || !*e) {
             e = g_getenv("VPHONE_LONG_TB");
         }
-        n = (e && *e) ? atoi(e) : 3;
+        if (!e || !*e) {
+            n = 3;
+        } else if (!g_ascii_strcasecmp(e, "off") ||
+                   !g_ascii_strcasecmp(e, "false") ||
+                   !g_ascii_strcasecmp(e, "no")) {
+            n = 0;
+        } else if (!g_ascii_strcasecmp(e, "on") ||
+                   !g_ascii_strcasecmp(e, "true") ||
+                   !g_ascii_strcasecmp(e, "yes")) {
+            n = TB_JMP_SIDE_SLOTS;
+        } else {
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            n = (end && end != e && *end == '\0') ? (int)parsed : 3;
+        }
         limit = MIN(MAX(n, 0), TB_JMP_SIDE_SLOTS);
         qatomic_set(&cached, limit);
     }
@@ -2327,7 +2341,7 @@ static bool sinapis_side_exit_ok(DisasContext *s, int64_t diff)
     return diff > 4 &&
            s->vphone_nside < sinapis_long_tb_max(s) &&
            s->pc_save != -1 &&
-           tcg_ctx->nb_ops < 3500;
+           tcg_ctx->nb_ops < 1500;
 }
 
 /* Queue the taken side exit to be emitted after the TB's main exit. */
@@ -2359,10 +2373,14 @@ static bool sinapis_follow_b(DisasContext *s, int64_t offset)
         const char *e = g_getenv("SINAPIS_TCG_FOLLOW_B");
 
         if (e && *e) {
-            active = !g_strcmp0(e, "1");
+            active = (!g_strcmp0(e, "1") || !g_ascii_strcasecmp(e, "true") ||
+                      !g_ascii_strcasecmp(e, "on") || !g_ascii_strcasecmp(e, "yes"));
         } else {
             const char *vf = g_getenv("VPHONE_LONG_TB_FOLLOW");
-            active = sinapis_long_tb_limit() > 0 && !(vf && *vf == '0');
+            bool disabled = vf && *vf &&
+                            (!g_strcmp0(vf, "0") || !g_ascii_strcasecmp(vf, "false") ||
+                             !g_ascii_strcasecmp(vf, "off") || !g_ascii_strcasecmp(vf, "no"));
+            active = sinapis_long_tb_limit() > 0 && !disabled;
         }
         qatomic_set(&enabled, active);
     }

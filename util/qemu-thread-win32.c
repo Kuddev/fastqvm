@@ -136,17 +136,26 @@ static DWORD_PTR win32_probe_pcore_mask(void)
             size_t need = core_base_size +
                 (size_t)info->Processor.GroupCount * sizeof(GROUP_AFFINITY);
             if (info->Size >= need) {
-                BYTE ec = win32_processor_efficiency_class(&info->Processor);
-                if (!found_core) {
-                    min_ec = ec;
-                    max_ec = ec;
-                    found_core = true;
-                } else {
-                    if (ec < min_ec) {
-                        min_ec = ec;
+                DWORD_PTR core_mask = 0;
+                WORD g;
+                for (g = 0; g < info->Processor.GroupCount; g++) {
+                    if (info->Processor.GroupMask[g].Group == 0) {
+                        core_mask |= (DWORD_PTR)info->Processor.GroupMask[g].Mask;
                     }
-                    if (ec > max_ec) {
+                }
+                if ((core_mask & proc_mask) != 0) {
+                    BYTE ec = win32_processor_efficiency_class(&info->Processor);
+                    if (!found_core) {
+                        min_ec = ec;
                         max_ec = ec;
+                        found_core = true;
+                    } else {
+                        if (ec < min_ec) {
+                            min_ec = ec;
+                        }
+                        if (ec > max_ec) {
+                            max_ec = ec;
+                        }
                     }
                 }
             }
@@ -187,6 +196,10 @@ static DWORD_PTR win32_probe_pcore_mask(void)
     if (effective_mask == 0 || effective_mask == proc_mask) {
         return 0;
     }
+    /* Avoid pinning all vCPUs + main thread onto a tiny P-core subset (<=2 LPs). */
+    if (__builtin_popcountll((unsigned long long)effective_mask) <= 2) {
+        return 0;
+    }
     return effective_mask;
 }
 
@@ -210,12 +223,18 @@ void os_win32_apply_thread_affinity(HANDLE hThread, const char *name)
 {
     DWORD_PTR mask;
 
-    if (!hThread || !name || strncmp(name, "CPU ", 4) != 0) {
+    if (!hThread || !name) {
+        return;
+    }
+    if (strncmp(name, "CPU ", 4) != 0 && strcmp(name, "ALL CPUs/TCG") != 0) {
         return;
     }
     mask = qemu_win32_tiered_pcore_mask();
     if (mask != 0) {
-        SetThreadAffinityMask(hThread, mask);
+        if (SetThreadAffinityMask(hThread, mask) == 0) {
+            fprintf(stderr, "qemu: tiered affinity SetThreadAffinityMask(%s, 0x%llx) failed: %lu\n",
+                    name, (unsigned long long)mask, GetLastError());
+        }
     }
 }
 

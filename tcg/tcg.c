@@ -1879,12 +1879,20 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
 /*
  * Keep writes to TB descriptors off the translated code cache lines.
  */
+static __thread bool inline_tb_overflow;
+
 TranslationBlock *tcg_tb_alloc(TCGContext *s)
 {
     if (tcg_tb_arena_enabled()) {
         return tcg_tb_arena_alloc(s);
     }
 #ifdef SINAPIS_X64_COMPACT_TB
+    if (unlikely(inline_tb_overflow)) {
+        inline_tb_overflow = false;
+        if (tcg_region_alloc(s)) {
+            return NULL;
+        }
+    }
     /*
      * Each context owns its region. Grow code up at CODE_GEN_ALIGN and
      * descriptors down from the page-aligned end. Leave the same overrun
@@ -1909,6 +1917,12 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     TranslationBlock *tb;
     void *next;
 
+    if (unlikely(inline_tb_overflow)) {
+        inline_tb_overflow = false;
+        if (tcg_region_alloc(s)) {
+            return NULL;
+        }
+    }
  retry:
     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
     next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
@@ -1926,13 +1940,14 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
 
 /*
  * Record a code-buffer overflow so the next tcg_tb_alloc() advances to a
- * fresh code region when TB descriptors live in a separate arena
- * (informed by atomsprout/qemu-vphone@43f3f0a).
+ * fresh code region instead of re-translating into a tight tail.
  */
 void tcg_tb_alloc_overflowed(void)
 {
     if (tcg_tb_arena_enabled()) {
         tcg_tb_arena_note_overflow();
+    } else {
+        inline_tb_overflow = true;
     }
 }
 
@@ -1943,7 +1958,6 @@ void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code)
 {
     if (tcg_tb_arena_enabled()) {
         tcg_tb_arena_undo(s, tb, code);
-        qatomic_set(&s->code_gen_ptr, code);
         return;
     }
 #ifdef SINAPIS_X64_COMPACT_TB
@@ -7282,8 +7296,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
             return -1;
         }
-        /* Test for TB overflow, as seen by gen_insn_end_off.  */
-        if (unlikely(tcg_current_code_size(s) > UINT16_MAX)) {
+        /* Test for TB overflow, reserving UINT16_MAX (TB_JMP_OFFSET_INVALID). */
+        if (unlikely(tcg_current_code_size(s) >= TB_JMP_OFFSET_INVALID)) {
             return -2;
         }
     }

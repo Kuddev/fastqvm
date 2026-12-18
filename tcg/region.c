@@ -598,13 +598,14 @@ static bool tcg_resolve_tb_arena_enabled(const char **source_out)
     return true;
 }
 
-static void tcg_tb_arena_init(const char **source_out)
+static void tcg_tb_arena_init(const char **source_out, unsigned max_threads)
 {
     const char *src = "default";
     bool want_enable;
     size_t align;
     size_t stride;
     uint64_t cap;
+    uint64_t min_reserve_u64;
     uint64_t reserve_u64;
     uint64_t max_mb;
     size_t reserve;
@@ -631,6 +632,12 @@ static void tcg_tb_arena_init(const char **source_out)
         return;
     }
 
+#if !defined(__x86_64__) && !defined(_M_X64)
+    /* Non-x86-64 backends address jmp_target_addr via short PC-relative loads. */
+    *source_out = "host_arch(forced-off)";
+    return;
+#endif
+
     if (tcg_splitwx_diff != 0) {
         warn_report("tcg tb_arena disabled because split-wx is active");
         *source_out = "splitwx(forced-off)";
@@ -642,11 +649,15 @@ static void tcg_tb_arena_init(const char **source_out)
     stride = ROUND_UP(sizeof(TranslationBlock), align);
     assert(stride >= 64 && (stride & 63) == 0 && stride <= VTA_CHUNK / 2);
 
+    min_reserve_u64 = MAX((uint64_t)MAX(max_threads, 1u) * 2ULL, 16ULL) *
+                      (uint64_t)VTA_CHUNK;
     cap = (uint64_t)tcg_code_capacity();
-    reserve_u64 = (cap / 256ULL) * (uint64_t)stride;
+    /* Virtual reserve is cheap on 64-bit; reserve for >=128B avg TB code size
+     * so tb_arena never exhausts ahead of code_gen_buffer on short-TB loads. */
+    reserve_u64 = (cap / 128ULL) * (uint64_t)stride;
     reserve_u64 = ROUND_UP(reserve_u64, (uint64_t)VTA_CHUNK);
-    if (reserve_u64 < 16ULL * (uint64_t)VTA_CHUNK) {
-        reserve_u64 = 16ULL * (uint64_t)VTA_CHUNK;
+    if (reserve_u64 < min_reserve_u64) {
+        reserve_u64 = min_reserve_u64;
     }
 
     max_mb = tcg_parse_env_u64("SINAPIS_TCG_TB_ARENA_MAX_MB",
@@ -654,8 +665,13 @@ static void tcg_tb_arena_init(const char **source_out)
     if (max_mb > 0) {
         uint64_t cap_max = QEMU_ALIGN_DOWN(max_mb * (uint64_t)MiB,
                                            (uint64_t)VTA_CHUNK);
-        if (cap_max < (uint64_t)VTA_CHUNK) {
-            cap_max = (uint64_t)VTA_CHUNK;
+        if (cap_max < min_reserve_u64) {
+            warn_report("SINAPIS_TCG_TB_ARENA_MAX_MB=%" PRIu64 " too small for "
+                        "%u threads (need >= %" PRIu64 " MiB); disabling tb_arena",
+                        max_mb, max_threads,
+                        (min_reserve_u64 + (uint64_t)MiB - 1) / (uint64_t)MiB);
+            *source_out = "max_mb_too_small(forced-off)";
+            return;
         }
         if (reserve_u64 > cap_max) {
             reserve_u64 = cap_max;
@@ -1699,6 +1715,9 @@ TranslationBlock *tcg_tb_arena_alloc(TCGContext *s)
         if (tcg_region_alloc(s)) {
             return NULL;
         }
+        if (vta_last_tb) {
+            vta_last_code = s->code_gen_ptr;
+        }
     } else if (unlikely(s->code_gen_ptr >= s->code_gen_highwater)) {
         if (tcg_region_alloc(s)) {
             return NULL;
@@ -1735,17 +1754,35 @@ TranslationBlock *tcg_tb_arena_alloc(TCGContext *s)
         }
         off = tb_arena.next_offset;
         if (off + VTA_CHUNK > tb_arena.committed_bytes) {
+            const size_t batch_bytes = 4 * VTA_CHUNK;
+            size_t min_target = off + VTA_CHUNK;
+            size_t batch_target = MIN(tb_arena.size,
+                                      ROUND_UP(min_target, batch_bytes));
+            size_t target = batch_target;
 #ifdef _WIN32
-            size_t grow = (off + VTA_CHUNK) - tb_arena.committed_bytes;
+            size_t grow = target - tb_arena.committed_bytes;
             if (!VirtualAlloc((char *)tb_arena.base + tb_arena.committed_bytes,
                               grow, MEM_COMMIT, PAGE_READWRITE)) {
-                tb_arena.commit_failed = true;
-                tb_arena.commit_fail_count++;
-                qemu_mutex_unlock(&tb_arena.lock);
-                return NULL;
+                if (target > min_target) {
+                    target = min_target;
+                    grow = target - tb_arena.committed_bytes;
+                    if (!VirtualAlloc((char *)tb_arena.base +
+                                      tb_arena.committed_bytes,
+                                      grow, MEM_COMMIT, PAGE_READWRITE)) {
+                        tb_arena.commit_failed = true;
+                        tb_arena.commit_fail_count++;
+                        qemu_mutex_unlock(&tb_arena.lock);
+                        return NULL;
+                    }
+                } else {
+                    tb_arena.commit_failed = true;
+                    tb_arena.commit_fail_count++;
+                    qemu_mutex_unlock(&tb_arena.lock);
+                    return NULL;
+                }
             }
 #endif
-            tb_arena.committed_bytes = off + VTA_CHUNK;
+            tb_arena.committed_bytes = target;
             if (tb_arena.committed_bytes > tb_arena.peak_committed) {
                 tb_arena.peak_committed = tb_arena.committed_bytes;
             }
@@ -1774,12 +1811,8 @@ void tcg_tb_arena_note_overflow(void)
 
 void tcg_tb_arena_undo(TCGContext *s, TranslationBlock *tb, void *code)
 {
-    if (vta_last_tb == tb) {
-        vta_last_code = code;
-    } else {
-        vta_last_tb = tb;
-        vta_last_code = code;
-    }
+    vta_last_tb = tb;
+    vta_last_code = code;
     qatomic_set(&s->code_gen_ptr, code);
 }
 
@@ -1880,14 +1913,18 @@ void tcg_region_reset_all(void)
 
     if (tb_arena.enabled) {
         size_t arena_target_keep;
+        size_t arena_min_keep;
 
         qemu_mutex_lock(&tb_arena.lock);
         arena_committed_before = tb_arena.committed_bytes;
+        arena_min_keep = MIN(tb_arena.committed_bytes,
+                             (size_t)MAX(n_ctxs, 1u) * 2 * VTA_CHUNK);
 
         if (region.commit_failed || tb_arena.commit_failed ||
-            region.pressure_active ||
-            region.policy == TCG_FLUSH_POLICY_DECOMMIT) {
+            region.pressure_active) {
             arena_target_keep = 0;
+        } else if (region.policy == TCG_FLUSH_POLICY_DECOMMIT) {
+            arena_target_keep = arena_min_keep;
         } else if (region.retain_limit_bytes == 0) {
             arena_target_keep = tb_arena.committed_bytes;
         } else {
@@ -1895,7 +1932,8 @@ void tcg_region_reset_all(void)
                 QEMU_ALIGN_DOWN(region.retain_limit_bytes / 4,
                                 (uint64_t)VTA_CHUNK);
             arena_target_keep = (size_t)MIN((uint64_t)tb_arena.committed_bytes,
-                                            arena_budget);
+                                            MAX((uint64_t)arena_min_keep,
+                                                arena_budget));
         }
 
         if (tb_arena.committed_bytes > arena_target_keep) {
@@ -2075,6 +2113,13 @@ bool tcg_region_get_diag_snapshot(TcgRegionDiagSnapshot *out, size_t out_size)
         ? region.last_mem_info.avail_commit_bytes : 0ULL;
     out->pressure_transitions = region.pressure_transitions;
     out->last_tbs_before_flush = region.last_tbs_before_flush;
+    if (tb_arena.enabled) {
+        qemu_mutex_lock(&tb_arena.lock);
+        out->committed_prefix_bytes += tb_arena.committed_bytes;
+        out->commit_fail_count += tb_arena.commit_fail_count;
+        out->actual_decommitted_bytes_total += tb_arena.decommit_bytes;
+        qemu_mutex_unlock(&tb_arena.lock);
+    }
     qemu_mutex_unlock(&region.lock);
 
     return true;
@@ -2480,7 +2525,7 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
 
         {
             const char *arena_src = "default";
-            tcg_tb_arena_init(&arena_src);
+            tcg_tb_arena_init(&arena_src, max_threads);
 
             fprintf(stderr,
                     "tcg_region_cfg ver=%u policy=%s source=%s regions=%zu"
