@@ -44,6 +44,181 @@ static bool load_set_thread_description(void)
     return !!SetThreadDescriptionFunc;
 }
 
+static bool win32_tiered_cpus_enabled(void)
+{
+    const char *v;
+
+    v = g_getenv("SINAPIS_TCG_TIERED_CPUS");
+    if (v && *v) {
+        if (!g_strcmp0(v, "1") || !g_ascii_strcasecmp(v, "true") ||
+            !g_ascii_strcasecmp(v, "on")) {
+            return true;
+        }
+        if (!g_strcmp0(v, "0") || !g_ascii_strcasecmp(v, "false") ||
+            !g_ascii_strcasecmp(v, "off")) {
+            return false;
+        }
+        return false;
+    }
+
+    v = g_getenv("VPHONE_CPUS");
+    if (v && *v) {
+        if (!g_ascii_strcasecmp(v, "tiered")) {
+            return true;
+        }
+        if (!g_ascii_strcasecmp(v, "all")) {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+static BYTE win32_processor_efficiency_class(const PROCESSOR_RELATIONSHIP *pr)
+{
+    /*
+     * Windows 10+ places EfficiencyClass at byte offset 1 of
+     * PROCESSOR_RELATIONSHIP (replacing the first byte of Reserved[21] in
+     * older MinGW-w64 headers).
+     */
+    QEMU_BUILD_BUG_ON(offsetof(PROCESSOR_RELATIONSHIP, Flags) != 0);
+    QEMU_BUILD_BUG_ON(offsetof(PROCESSOR_RELATIONSHIP, GroupCount) != 22);
+    return ((const BYTE *)pr)[1];
+}
+
+static DWORD_PTR win32_probe_pcore_mask(void)
+{
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask = 0;
+    DWORD len = 0;
+    g_autofree uint8_t *buf = NULL;
+    DWORD offset;
+    bool found_core = false;
+    BYTE min_ec = 0;
+    BYTE max_ec = 0;
+    DWORD_PTR pcore_mask = 0;
+    DWORD_PTR effective_mask;
+    const size_t hdr_size =
+        offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    const size_t core_base_size =
+        hdr_size + offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
+
+    if (GetActiveProcessorGroupCount() != 1) {
+        return 0;
+    }
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) ||
+        proc_mask == 0) {
+        return 0;
+    }
+
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) {
+        return 0;
+    }
+
+    buf = g_malloc(len);
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        return 0;
+    }
+
+    offset = 0;
+    while (offset + hdr_size <= len) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info =
+            (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + offset);
+        if (info->Size < hdr_size || info->Size > len - offset) {
+            break;
+        }
+        if (info->Relationship == RelationProcessorCore &&
+            info->Size >= core_base_size &&
+            info->Processor.GroupCount > 0) {
+            size_t need = core_base_size +
+                (size_t)info->Processor.GroupCount * sizeof(GROUP_AFFINITY);
+            if (info->Size >= need) {
+                BYTE ec = win32_processor_efficiency_class(&info->Processor);
+                if (!found_core) {
+                    min_ec = ec;
+                    max_ec = ec;
+                    found_core = true;
+                } else {
+                    if (ec < min_ec) {
+                        min_ec = ec;
+                    }
+                    if (ec > max_ec) {
+                        max_ec = ec;
+                    }
+                }
+            }
+        }
+        offset += info->Size;
+    }
+
+    if (!found_core || min_ec == max_ec) {
+        return 0;
+    }
+
+    offset = 0;
+    while (offset + hdr_size <= len) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info =
+            (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + offset);
+        if (info->Size < hdr_size || info->Size > len - offset) {
+            break;
+        }
+        if (info->Relationship == RelationProcessorCore &&
+            info->Size >= core_base_size &&
+            info->Processor.GroupCount > 0) {
+            size_t need = core_base_size +
+                (size_t)info->Processor.GroupCount * sizeof(GROUP_AFFINITY);
+            if (info->Size >= need &&
+                win32_processor_efficiency_class(&info->Processor) == max_ec) {
+                WORD g;
+                for (g = 0; g < info->Processor.GroupCount; g++) {
+                    if (info->Processor.GroupMask[g].Group == 0) {
+                        pcore_mask |= (DWORD_PTR)info->Processor.GroupMask[g].Mask;
+                    }
+                }
+            }
+        }
+        offset += info->Size;
+    }
+
+    effective_mask = pcore_mask & proc_mask;
+    if (effective_mask == 0 || effective_mask == proc_mask) {
+        return 0;
+    }
+    return effective_mask;
+}
+
+static DWORD_PTR sinapis_win32_pcore_mask;
+
+DWORD_PTR qemu_win32_tiered_pcore_mask(void)
+{
+    static gsize init_once = 0;
+
+    if (g_once_init_enter(&init_once)) {
+        if (win32_tiered_cpus_enabled()) {
+            sinapis_win32_pcore_mask = win32_probe_pcore_mask();
+        }
+        g_once_init_leave(&init_once, 1);
+    }
+
+    return sinapis_win32_pcore_mask;
+}
+
+void os_win32_apply_thread_affinity(HANDLE hThread, const char *name)
+{
+    DWORD_PTR mask;
+
+    if (!hThread || !name || strncmp(name, "CPU ", 4) != 0) {
+        return;
+    }
+    mask = qemu_win32_tiered_pcore_mask();
+    if (mask != 0) {
+        SetThreadAffinityMask(hThread, mask);
+    }
+}
+
 void qemu_thread_naming(bool enable)
 {
     name_threads = enable;
@@ -377,6 +552,7 @@ void qemu_thread_create(QemuThread *thread, const char *name,
     if (name_threads && name && !set_thread_description(hThread, name)) {
         fprintf(stderr, "qemu: failed to set thread description: %s\n", name);
     }
+    os_win32_apply_thread_affinity(hThread, name);
     CloseHandle(hThread);
 
     thread->data = data;

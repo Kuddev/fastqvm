@@ -123,9 +123,15 @@ static gboolean tb_tree_stats_iter(gpointer key, gpointer value, gpointer data)
         tst->cross_page++;
     }
 
-    if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
+    int n_jmp = 0;
+    for (int i = 0; i < TB_JMP_SLOTS; i++) {
+        if (tb->jmp_reset_offset[i] != TB_JMP_OFFSET_INVALID) {
+            n_jmp++;
+        }
+    }
+    if (n_jmp > 0) {
         tst->direct_jmp_count++;
-        if (tb->jmp_reset_offset[1] != TB_JMP_OFFSET_INVALID) {
+        if (n_jmp >= 2) {
             tst->direct_jmp2_count++;
         }
     }

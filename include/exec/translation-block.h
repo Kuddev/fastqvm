@@ -30,8 +30,9 @@ struct tb_tc {
 #if defined(HOST_X86_64) && !defined(CONFIG_TCG_INTERPRETER) && \
     UINTPTR_MAX == UINT64_MAX && !defined(SINAPIS_LEGACY_TB)
 #define SINAPIS_X64_COMPACT_TB 1
-/* All TB links refer to the RW view of one <= 2 GiB buffer. The low bit
- * retains the list index or invalidation tag. Offsets 0 and 1 are sentinels. */
+/* All TB links refer to the RW view of one <= 2 GiB buffer. The low bits
+ * (TB_JMP_TAG_MASK) retain the list index or invalidation tag. Offsets
+ * 0..TB_JMP_TAG_MASK are sentinels. */
 typedef uint32_t TBLink;
 extern uintptr_t tcg_tb_base;
 #else
@@ -111,29 +112,36 @@ struct TranslationBlock {
     TBLink page_next[2];
     tb_page_addr_t page_addr[2];
 
-    /* jmp_lock placed here to fill a 4-byte hole. Its documentation is below */
+    /* jmp_lock and jmp_list_head placed here so SINAPIS_X64_COMPACT_TB packs
+     * Line 1 (page_addr..jmp_list_next) into exactly 64 bytes. */
     QemuSpin jmp_lock;
+    TBLink jmp_list_head;
 
     /* The following data are used to directly call another TB from
      * the code of this one. This can be done either by emitting direct or
      * indirect native jump instructions. These jumps are reset so that the TB
      * just continues its execution. The TB can be linked to another one by
-     * setting one of the jump targets (or patching the jump instruction). Only
-     * two of such jumps are supported.
+     * setting one of the jump targets (or patching the jump instruction).
+     * Slots 0 and 1 are the two exits at a TB's end; TB_JMP_SIDE_SLOTS adds
+     * slots for the side exits of a long TB that continues past forward
+     * conditional branches (informed by atomsprout/qemu-vphone@43f3f0a).
      */
+#define TB_JMP_SIDE_SLOTS 3
+#define TB_JMP_SLOTS (2 + TB_JMP_SIDE_SLOTS)
+#define TB_JMP_TAG_MASK 7
 #define TB_JMP_OFFSET_INVALID 0xffff /* indicates no jump generated */
-    uint16_t jmp_reset_offset[2]; /* offset of original jump target */
-    uint16_t jmp_insn_offset[2];  /* offset of direct jump insn */
+    uint16_t jmp_reset_offset[TB_JMP_SLOTS]; /* offset of original jump target */
+    uint16_t jmp_insn_offset[TB_JMP_SLOTS];  /* offset of direct jump insn */
 #ifndef SINAPIS_X64_COMPACT_TB
-    uintptr_t jmp_target_addr[2]; /* target address */
+    uintptr_t jmp_target_addr[TB_JMP_SLOTS]; /* target address */
 #endif
 
     /*
      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
-     * Each TB can have two outgoing jumps, and therefore can participate
-     * in two lists. The list entries are kept in jmp_list_next[2]. The least
-     * significant bit (LSB) of the pointers in these lists is used to encode
-     * which of the two list entries is to be used in the pointed TB.
+     * Each TB can have TB_JMP_SLOTS outgoing jumps, and therefore can be in
+     * as many lists. The list entries are kept in jmp_list_next[]. The low
+     * bits (TB_JMP_TAG_MASK) of the pointers in these lists encode
+     * which of the list entries is to be used in the pointed TB.
      *
      * List traversals are protected by jmp_lock. The destination TB of each
      * outgoing jump is kept in jmp_dest[] so that the appropriate jmp_lock
@@ -145,18 +153,19 @@ struct TranslationBlock {
      * jmp_lock also protects the CF_INVALID cflag; a jump must not be chained
      * to a destination TB that has CF_INVALID set.
      */
-    TBLink jmp_list_head;
-    TBLink jmp_list_next[2];
-    TBLink jmp_dest[2];
+    TBLink jmp_list_next[TB_JMP_SLOTS];
+    TBLink jmp_dest[TB_JMP_SLOTS];
 #ifdef SINAPIS_X64_COMPACT_TB
     /*
-     * The terminating A64 instruction determines the two slots. Conditional
+     * The terminating A64 instruction determines slots 0 and 1. Conditional
      * branches use both direct exits. BL uses exit 0 and a return slot.
      * BR/BLR and their authenticated forms have no direct exit and may use
      * both predictions. Slot 1 remains the return slot for both call forms.
+     * Side exits from forward conditional branches use slots 2..4, which do
+     * not overlap vphone_ibr_tb (slot 0) or vphone_ret_tb (slot 1).
      */
     union {
-        uintptr_t vphone_jmp_host[2];
+        uintptr_t vphone_jmp_host[TB_JMP_SLOTS];
         struct {
             TranslationBlock *vphone_ibr_tb;
             TranslationBlock *vphone_ret_tb;
@@ -169,7 +178,7 @@ struct TranslationBlock {
      * The exit's code takes the link only while the destination still
      * translates to it (see gen_goto_tb_checked in translate-a64.c).
      */
-    uintptr_t vphone_jmp_host[2];
+    uintptr_t vphone_jmp_host[TB_JMP_SLOTS];
     /*
      * vphone-linux return-address stack (accel/tcg/tb-jmp-cache.h): for a TB
      * that ends in a call whose return address lies in the call's page, the
@@ -191,7 +200,10 @@ struct TranslationBlock {
 
 #ifdef SINAPIS_X64_COMPACT_TB
 #define TCG_TB_STRIDE ROUND_UP(sizeof(TranslationBlock), CODE_GEN_ALIGN)
-QEMU_BUILD_BUG_ON(TCG_TB_STRIDE != 128);
+QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, page_addr) != 64);
+QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, jmp_dest) != 128);
+QEMU_BUILD_BUG_ON(TCG_TB_STRIDE != 192);
+QEMU_BUILD_BUG_ON(TCG_TB_STRIDE % 64 != 0);
 #endif
 
 /* Hide the qatomic_read to make code a little easier on the eyes */

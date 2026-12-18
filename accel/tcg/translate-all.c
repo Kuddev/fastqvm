@@ -333,6 +333,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
             qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
                           "Restarting code generation for "
                           "code_gen_buffer overflow\n");
+            tcg_tb_alloc_overflowed();
             tb_unlock_pages(tb);
             tcg_ctx->gen_tb = NULL;
             goto buffer_overflow;
@@ -385,6 +386,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
     if (unlikely(search_size < 0)) {
+        tcg_tb_alloc_overflowed();
         tb_unlock_pages(tb);
         goto buffer_overflow;
     }
@@ -471,25 +473,23 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
     tb->jmp_list_head = 0;
-    tb->jmp_list_next[0] = 0;
-    tb->jmp_list_next[1] = 0;
-    tb->jmp_dest[0] = 0;
-    tb->vphone_jmp_host[0] = 0;
-    tb->vphone_jmp_host[1] = 0;
+    for (int n = 0; n < TB_JMP_SLOTS; n++) {
+        tb->jmp_list_next[n] = 0;
+        tb->jmp_dest[n] = 0;
+        tb->vphone_jmp_host[n] = 0;
+    }
 #ifndef SINAPIS_X64_COMPACT_TB
     tb->vphone_ret_tb = NULL;
     tb->vphone_ibr_tb = NULL;
 #endif
     tb->vphone_host = (phys_pc != -1 && tb_page_addr1(tb) == -1) ?
                       (uintptr_t)host_pc : 0;
-    tb->jmp_dest[1] = 0;
 
     /* init original jump addresses which have been set during tcg_gen_code() */
-    if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
-        tb_reset_jump(tb, 0);
-    }
-    if (tb->jmp_reset_offset[1] != TB_JMP_OFFSET_INVALID) {
-        tb_reset_jump(tb, 1);
+    for (int n = 0; n < TB_JMP_SLOTS; n++) {
+        if (tb->jmp_reset_offset[n] != TB_JMP_OFFSET_INVALID) {
+            tb_reset_jump(tb, n);
+        }
     }
 
     /*
@@ -527,17 +527,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-#ifdef SINAPIS_X64_COMPACT_TB
-        /* A duplicate never escaped to the jump cache. Reclaim both ends. */
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)gen_code_buf);
-        qatomic_set(&tcg_ctx->code_gen_highwater,
-                    tcg_ctx->code_gen_highwater + TCG_TB_STRIDE);
-#else
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
-#endif
+        tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
         tcg_tb_remove(tb);
         return existing_tb;
     }

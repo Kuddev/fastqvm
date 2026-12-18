@@ -809,14 +809,16 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      * If we insist on touching both the RX and the RW pages, we
      * double the host TLB pressure.
      */
-    last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
+    last_tb = tcg_tb_arena_enabled() ?
+        (TranslationBlock *)(ret & ~TB_EXIT_MASK) :
+        tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
 
 #ifdef CONFIG_DEBUG_TCG
     trace_exec_tb_exit(last_tb, *tb_exit);
 #endif
 
-    if (*tb_exit > TB_EXIT_IDX1) {
+    if (*tb_exit > TB_EXIT_IDXMAX) {
         /* We didn't start executing this TB (eg because the instruction
          * counter hit zero); we must restore the guest PC to the address
          * of the start of the TB.
@@ -997,8 +999,11 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
      * There is no indirect jump reading a saved destination afterwards. */
     qatomic_set((int32_t *)jmp_rw, addr - (jmp_rx + 4));
 #else
+    const TranslationBlock *c_tb =
+        tcg_tb_arena_enabled() ? tb : tcg_splitwx_to_rx(tb);
+
     tb->jmp_target_addr[n] = addr;
-    tb_target_set_jmp_target(tcg_splitwx_to_rx(tb), n, jmp_rx, jmp_rw);
+    tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
 #endif
 }
 

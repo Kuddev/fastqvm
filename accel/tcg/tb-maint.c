@@ -894,9 +894,12 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     /* remove the TB from the hash list */
     tb_jmp_cache_inval_tb(tb);
 
-    /* suppress this TB from the two jump lists */
-    tb_remove_from_jmp_list(tb, 0);
-    tb_remove_from_jmp_list(tb, 1);
+    /* suppress this TB from the jump lists */
+    for (int n = 0; n < TB_JMP_SLOTS; n++) {
+        if (tb->jmp_reset_offset[n] != TB_JMP_OFFSET_INVALID) {
+            tb_remove_from_jmp_list(tb, n);
+        }
+    }
 
     /* suppress any remaining jumps to this TB */
     tb_jmp_unlink(tb);

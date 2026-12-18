@@ -49,10 +49,17 @@ static void os_undo_timer_resolution(void)
 
 void os_setup_early_signal_handling(void)
 {
+    DWORD_PTR pcore_mask;
+
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
     atexit(os_undo_timer_resolution);
+
+    pcore_mask = qemu_win32_tiered_pcore_mask();
+    if (pcore_mask != 0) {
+        SetThreadAffinityMask(GetCurrentThread(), pcore_mask);
+    }
 }
 
 void os_set_line_buffering(void)

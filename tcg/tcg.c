@@ -425,6 +425,9 @@ static void G_GNUC_UNUSED set_jmp_insn_offset(TCGContext *s, int which)
 #ifndef SINAPIS_X64_COMPACT_TB
 static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
 {
+    if (tcg_tb_arena_enabled()) {
+        return (uintptr_t)&s->gen_tb->jmp_target_addr[which];
+    }
     /*
      * Return the read-execute version of the pointer, for the benefit
      * of any pc-relative addressing mode.
@@ -1878,6 +1881,9 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
  */
 TranslationBlock *tcg_tb_alloc(TCGContext *s)
 {
+    if (tcg_tb_arena_enabled()) {
+        return tcg_tb_arena_alloc(s);
+    }
 #ifdef SINAPIS_X64_COMPACT_TB
     /*
      * Each context owns its region. Grow code up at CODE_GEN_ALIGN and
@@ -1915,6 +1921,41 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     }
     qatomic_set(&s->code_gen_ptr, next);
     return tb;
+#endif
+}
+
+/*
+ * Record a code-buffer overflow so the next tcg_tb_alloc() advances to a
+ * fresh code region when TB descriptors live in a separate arena
+ * (informed by atomsprout/qemu-vphone@43f3f0a).
+ */
+void tcg_tb_alloc_overflowed(void)
+{
+    if (tcg_tb_arena_enabled()) {
+        tcg_tb_arena_note_overflow();
+    }
+}
+
+/*
+ * Roll back a duplicate TB allocation after losing the QHT insert race.
+ */
+void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code)
+{
+    if (tcg_tb_arena_enabled()) {
+        tcg_tb_arena_undo(s, tb, code);
+        qatomic_set(&s->code_gen_ptr, code);
+        return;
+    }
+#ifdef SINAPIS_X64_COMPACT_TB
+    /* A duplicate never escaped to the jump cache. Reclaim both ends. */
+    qatomic_set(&s->code_gen_ptr, code);
+    qatomic_set(&s->code_gen_highwater,
+                s->code_gen_highwater + TCG_TB_STRIDE);
+#else
+    uintptr_t orig_aligned = (uintptr_t)code;
+
+    orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
+    qatomic_set(&s->code_gen_ptr, (void *)orig_aligned);
 #endif
 }
 
@@ -7115,10 +7156,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 
     /* Initialize goto_tb jump offsets. */
-    tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
-    tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
-    tb->jmp_insn_offset[0] = TB_JMP_OFFSET_INVALID;
-    tb->jmp_insn_offset[1] = TB_JMP_OFFSET_INVALID;
+    QEMU_BUILD_BUG_ON(TB_EXIT_IDXMAX != TB_JMP_SLOTS - 1);
+    for (i = 0; i < TB_JMP_SLOTS; i++) {
+        tb->jmp_reset_offset[i] = TB_JMP_OFFSET_INVALID;
+        tb->jmp_insn_offset[i] = TB_JMP_OFFSET_INVALID;
+    }
 
     tcg_reg_alloc_start(s);
 

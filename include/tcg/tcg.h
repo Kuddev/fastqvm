@@ -642,6 +642,9 @@ static inline bool tcg_op_buf_full(void)
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
+bool tcg_tb_arena_enabled(void);
+void tcg_tb_alloc_overflowed(void);
+void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code);
 
 void tcg_region_reset_all(void);
 
@@ -921,24 +924,20 @@ static inline size_t tcg_current_code_size(TCGContext *s)
  *
  * Return: The return value is the value passed to the corresponding
  * tcg_gen_exit_tb() at translation time of the last TB attempted to execute.
- * The value is either zero or a 4-byte aligned pointer to that TB combined
- * with additional information in its two least significant bits. The
+ * The value is either zero or an 8-byte aligned pointer to that TB combined
+ * with additional information in its three least significant bits. The
  * additional information is encoded as follows:
- *  0, 1: the link between this TB and the next is via the specified
- *        TB index (0 or 1). That is, we left the TB via (the equivalent
- *        of) "goto_tb <index>". The main loop uses this to determine
- *        how to link the TB just executed to the next.
- *  2:    we are using instruction counting code generation, and we
- *        did not start executing this TB because the instruction counter
- *        would hit zero midway through it. In this case the pointer
- *        returned is the TB we were about to execute, and the caller must
- *        arrange to execute the remaining count of instructions.
- *  3:    we stopped because the CPU's exit_request flag was set
+ *  0..4: the link between this TB and the next is via the specified
+ *        TB index (0..TB_EXIT_IDXMAX). That is, we left the TB via (the
+ *        equivalent of) "goto_tb <index>". The main loop uses this to
+ *        determine how to link the TB just executed to the next.
+ *  7:    we stopped because the CPU's exit_request flag was set
  *        (usually meaning that there is an interrupt that needs to be
- *        handled). The pointer returned is the TB we were about to execute
- *        when we noticed the pending exit request.
+ *        handled) or the instruction counter expired. The pointer returned is
+ *        the TB we were about to execute when we noticed the pending exit
+ *        request.
  *
- * If the bottom two bits indicate an exit-via-index then the CPU
+ * If the bottom three bits indicate an exit-via-index then the CPU
  * state is correctly synchronised and ready for execution of the next
  * TB (and in particular the guest PC is the address to execute next).
  * Otherwise, we gave up on execution of this TB before it started, and
@@ -951,11 +950,11 @@ static inline size_t tcg_current_code_size(TCGContext *s)
  * to this default (which just calls the prologue.code emitted by
  * tcg_target_qemu_prologue()).
  */
-#define TB_EXIT_MASK      3
+#define TB_EXIT_MASK      7
 #define TB_EXIT_IDX0      0
 #define TB_EXIT_IDX1      1
-#define TB_EXIT_IDXMAX    1
-#define TB_EXIT_REQUESTED 3
+#define TB_EXIT_IDXMAX    4
+#define TB_EXIT_REQUESTED 7
 
 #ifdef CONFIG_TCG_INTERPRETER
 uintptr_t tcg_qemu_tb_exec(CPUArchState *env, const void *tb_ptr);

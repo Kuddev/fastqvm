@@ -2275,11 +2275,80 @@ static inline void gen_check_sp_alignment(DisasContext *s)
  * match up with those in the manual.
  */
 
-/* Same-page forward B folding, informed by the upstream AArch64 translator
- * at 43f3f0a90adfe98c60248b378664a4117ceb8d24, translate-a64.c.
- * Keep FastQVM's existing two-exit ABI. The translated range includes the
- * skipped bytes for invalidation, but they do not count as executed insns. */
+/*
+ * Long TB side exits and same-page forward B folding, informed by
+ * atomsprout/qemu-vphone@43f3f0a (target/arm/tcg/translate-a64.c).
+ *
+ * SINAPIS_TCG_LONG_TB (fallback: VPHONE_LONG_TB, default 3, clamped to
+ * [0, TB_JMP_SIDE_SLOTS]) lets a TB continue past forward conditional branches
+ * by deferring their taken exits to slots 2..4 after the TB's main exit.
+ * Forward same-page B folding follows when SINAPIS_TCG_FOLLOW_B="1", or by
+ * default when long TB is active and VPHONE_LONG_TB_FOLLOW != "0". The
+ * translated range includes any skipped bytes for invalidation, while skipped
+ * instructions do not count as executed insns.
+ */
 #if defined(__x86_64__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+static int sinapis_long_tb_limit(void)
+{
+    static int cached = -1;
+    int limit = qatomic_read(&cached);
+
+    if (unlikely(limit < 0)) {
+        const char *e = g_getenv("SINAPIS_TCG_LONG_TB");
+        int n;
+
+        if (!e || !*e) {
+            e = g_getenv("VPHONE_LONG_TB");
+        }
+        n = (e && *e) ? atoi(e) : 3;
+        limit = MIN(MAX(n, 0), TB_JMP_SIDE_SLOTS);
+        qatomic_set(&cached, limit);
+    }
+    return limit;
+}
+
+static int sinapis_long_tb_max(DisasContext *s)
+{
+    int limit = sinapis_long_tb_limit();
+
+    if (!limit || s->ss_active ||
+        (tb_cflags(s->base.tb) & (CF_COUNT_MASK | CF_NO_GOTO_TB |
+                                  CF_NO_GOTO_PTR | CF_USE_ICOUNT |
+                                  CF_SINGLE_STEP | CF_BP_PAGE |
+                                  CF_NOIRQ | CF_MEMI_ONLY))) {
+        return 0;
+    }
+    return limit;
+}
+
+/* Forward conditional branch to pc_curr + @diff: may the TB continue? */
+static bool sinapis_side_exit_ok(DisasContext *s, int64_t diff)
+{
+    return diff > 4 &&
+           s->vphone_nside < sinapis_long_tb_max(s) &&
+           s->pc_save != -1 &&
+           tcg_ctx->nb_ops < 3500;
+}
+
+/* Queue the taken side exit to be emitted after the TB's main exit. */
+static void sinapis_side_exit(DisasContext *s, DisasLabel l, int64_t diff)
+{
+    int i = s->vphone_nside++;
+
+    s->vphone_side[i].l = l;
+    s->vphone_side[i].pc_curr = s->pc_curr;
+    s->vphone_side[i].diff = diff;
+}
+
+static void sinapis_gen_side_exits(DisasContext *s)
+{
+    for (int i = 0; i < s->vphone_nside; i++) {
+        set_disas_label(s, s->vphone_side[i].l);
+        s->pc_curr = s->vphone_side[i].pc_curr;
+        gen_goto_tb(s, 2 + i, s->vphone_side[i].diff);
+    }
+}
+
 static bool sinapis_follow_b(DisasContext *s, int64_t offset)
 {
     static int enabled = -1;
@@ -2287,10 +2356,18 @@ static bool sinapis_follow_b(DisasContext *s, int64_t offset)
     DisasContextBase *db = &s->base;
 
     if (unlikely(active < 0)) {
-        active = !g_strcmp0(g_getenv("SINAPIS_TCG_FOLLOW_B"), "1");
+        const char *e = g_getenv("SINAPIS_TCG_FOLLOW_B");
+
+        if (e && *e) {
+            active = !g_strcmp0(e, "1");
+        } else {
+            const char *vf = g_getenv("VPHONE_LONG_TB_FOLLOW");
+            active = sinapis_long_tb_limit() > 0 && !(vf && *vf == '0');
+        }
         qatomic_set(&enabled, active);
     }
-    if (!active || offset < 4 || s->ss_active || db->is_jmp != DISAS_NEXT ||
+    if (!active || offset < 4 || s->ss_active || s->pc_save == -1 ||
+        db->is_jmp != DISAS_NEXT ||
         (tb_cflags(db->tb) & (CF_COUNT_MASK | CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
                               CF_USE_ICOUNT | CF_SINGLE_STEP | CF_BP_PAGE |
                               CF_NOIRQ | CF_MEMI_ONLY)) || tcg_op_buf_full()) {
@@ -2308,6 +2385,20 @@ static bool sinapis_follow_b(DisasContext *s, int64_t offset)
     db->max_insns -= skip;
     db->pc_next = dest;
     return true;
+}
+#else
+static inline bool sinapis_side_exit_ok(DisasContext *s, int64_t diff)
+{
+    return false;
+}
+
+static inline void sinapis_side_exit(DisasContext *s, DisasLabel l,
+                                     int64_t diff)
+{
+}
+
+static inline void sinapis_gen_side_exits(DisasContext *s)
+{
 }
 #endif
 
@@ -2345,6 +2436,10 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
+    if (sinapis_side_exit_ok(s, a->imm)) {
+        sinapis_side_exit(s, match, a->imm);
+        return true;
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -2364,6 +2459,10 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
+    if (sinapis_side_exit_ok(s, a->imm)) {
+        sinapis_side_exit(s, match, a->imm);
+        return true;
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -2381,6 +2480,10 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
         arm_gen_test_cc(a->cond, match.label);
+        if (sinapis_side_exit_ok(s, a->imm)) {
+            sinapis_side_exit(s, match, a->imm);
+            return true;
+        }
         gen_goto_tb(s, 0, 4);
         set_disas_label(s, match);
         gen_goto_tb(s, 1, a->imm);
@@ -13355,6 +13458,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->isar = &arm_cpu->isar;
     dc->condjmp = 0;
     dc->rbit.next_insn = 0;
+    dc->vphone_nside = 0;
     dc->pc_save = dc->base.pc_first;
     dc->gxf_active = arm_feature(env, ARM_FEATURE_GXF);
     dc->aarch64 = true;
@@ -13630,6 +13734,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             break;
         }
     }
+    sinapis_gen_side_exits(dc);
 }
 
 const TranslatorOps aarch64_translator_ops = {

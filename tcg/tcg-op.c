@@ -3218,7 +3218,9 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx)
      * This requires coordination with targets that do not use
      * the translator_loop.
      */
-    uintptr_t val = (uintptr_t)tcg_splitwx_to_rx((void *)tb) + idx;
+    uintptr_t val = (uintptr_t)(tcg_tb_arena_enabled() ?
+                                (const void *)tb :
+                                tcg_splitwx_to_rx((void *)tb)) + idx;
 
     if (tb == NULL) {
         tcg_debug_assert(idx == 0);
@@ -3240,7 +3242,7 @@ void tcg_gen_goto_tb(unsigned idx)
 {
     /* We tested CF_NO_GOTO_TB in translator_use_goto_tb. */
     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
-    /* We only support two chained exits.  */
+    /* Verify the exit index fits the supported chained exits.  */
     tcg_debug_assert(idx <= TB_EXIT_IDXMAX);
 #ifdef CONFIG_DEBUG_TCG
     /* Verify that we haven't seen this numbered exit before.  */

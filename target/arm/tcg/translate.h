@@ -119,6 +119,17 @@ typedef struct DisasContext {
     int vphone_lookup_reason;
     /* vphone-linux: the TB ends in a return (RET, RETAA, RETAB): VPHONE_RAS. */
     bool vphone_ras_ret;
+    /*
+     * Side exits queued for forward conditional branches in a long TB
+     * (SINAPIS_TCG_LONG_TB / VPHONE_LONG_TB, informed by
+     * atomsprout/qemu-vphone@43f3f0a).
+     */
+    int vphone_nside;
+    struct {
+        DisasLabel l;
+        target_ulong pc_curr;
+        int64_t diff;
+    } vphone_side[TB_JMP_SIDE_SLOTS];
     bool pstate_ss;
     /* True if the insn just emitted was a load-exclusive instruction
      * (necessary for syndrome information for single step exceptions),

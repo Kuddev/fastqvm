@@ -19,9 +19,11 @@ static inline TBLink tb_link_ref(const TranslationBlock *tb)
 {
 #ifdef SINAPIS_X64_COMPACT_TB
     uintptr_t offset = (uintptr_t)tb - tcg_tb_base;
-    assert(offset > 1 && offset <= UINT32_MAX && !(offset & 1));
+    assert(offset > TB_JMP_TAG_MASK && offset <= UINT32_MAX &&
+           !(offset & TB_JMP_TAG_MASK));
     return offset;
 #else
+    assert(!((uintptr_t)tb & TB_JMP_TAG_MASK));
     return (uintptr_t)tb;
 #endif
 }
@@ -29,9 +31,9 @@ static inline TBLink tb_link_ref(const TranslationBlock *tb)
 static inline TranslationBlock *tb_link_ptr(TBLink ref, int *index)
 {
     if (index) {
-        *index = ref & 1;
+        *index = ref & TB_JMP_TAG_MASK;
     }
-    ref &= ~(TBLink)1;
+    ref &= ~(TBLink)TB_JMP_TAG_MASK;
 #ifdef SINAPIS_X64_COMPACT_TB
     return ref ? (TranslationBlock *)(tcg_tb_base + ref) : NULL;
 #else
