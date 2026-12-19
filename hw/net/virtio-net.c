@@ -690,13 +690,10 @@ default_value:
 static int peer_attach(VirtIONet *n, int index)
 {
     NetClientState *nc = qemu_get_subqueue(n->nic, index);
-    struct vhost_net *net;
 
     if (!nc->peer) {
         return 0;
     }
-
-    net = get_vhost_net(nc->peer);
 
     if (nc->peer->info->type != NET_CLIENT_DRIVER_TAP) {
         return 0;
@@ -712,13 +709,10 @@ static int peer_attach(VirtIONet *n, int index)
 static int peer_detach(VirtIONet *n, int index)
 {
     NetClientState *nc = qemu_get_subqueue(n->nic, index);
-    struct vhost_net *net;
 
     if (!nc->peer) {
         return 0;
     }
-
-    net = get_vhost_net(nc->peer);
 
     if (nc->peer->info->type !=  NET_CLIENT_DRIVER_TAP) {
         return 0;
