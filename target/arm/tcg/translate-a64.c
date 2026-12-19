@@ -2057,6 +2057,37 @@ static TCGv_i64 a64_cmp_extend(TCGCond cond, TCGv_i64 v)
     return t;
 }
 
+/* A low-word mask lets an i64 select test W bits without extending Rn. */
+static bool a64_test_w_mask(DisasCompare64 *c)
+{
+    TCGTemp *rhs = tcgv_i64_temp(c->rhs);
+
+    if (!a64_ir_opt || rhs->kind != TEMP_CONST) {
+        return false;
+    }
+    if (is_tst_cond(c->cond)) {
+        c->rhs = tcg_constant_i64((uint32_t)rhs->val);
+        return true;
+    }
+    if ((uint32_t)rhs->val != 0) {
+        return false;
+    }
+    switch (c->cond) {
+    case TCG_COND_EQ:
+    case TCG_COND_NE:
+        c->cond = c->cond == TCG_COND_EQ ? TCG_COND_TSTEQ : TCG_COND_TSTNE;
+        c->rhs = tcg_constant_i64(UINT32_MAX);
+        return true;
+    case TCG_COND_LT:
+    case TCG_COND_GE:
+        c->cond = c->cond == TCG_COND_LT ? TCG_COND_TSTNE : TCG_COND_TSTEQ;
+        c->rhs = tcg_constant_i64(1u << 31);
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void a64_test_cc(DisasContext *s, DisasCompare64 *c, int cc)
 {
     DisasCompare c32;
@@ -2069,7 +2100,7 @@ static void a64_test_cc(DisasContext *s, DisasCompare64 *c, int cc)
             c->lhs = tcg_temp_new_i64();
             c->rhs = tcg_constant_i64(0);
             tcg_gen_extu_i32_i64(c->lhs, mask);
-        } else if (!s->nzcv.sf) {
+        } else if (!s->nzcv.sf && !a64_test_w_mask(c)) {
             c->lhs = a64_cmp_extend(c->cond, c->lhs);
             c->rhs = a64_cmp_extend(c->cond, c->rhs);
         }
