@@ -2046,6 +2046,17 @@ void tcg_prologue_init(void)
     tcg_region_prologue_set(s);
 }
 
+/*
+ * Like tcg_ctx, this table belongs to the translating thread. Each slot
+ * holds a temp index plus one. Never evict within a TB: a colliding key
+ * must always go to const_table to preserve constant identity.
+ */
+enum { SCALAR_CONST_BITS = 6 };
+static __thread struct {
+    TCGContext *owner;
+    uint16_t slot[1 << SCALAR_CONST_BITS];
+} scalar_constants;
+
 void tcg_func_start(TCGContext *s)
 {
     tcg_pool_reset(s);
@@ -2055,6 +2066,8 @@ void tcg_func_start(TCGContext *s)
     tcg_temp_ebb_reset_freed(s);
 
     /* No constant temps have been previously allocated. */
+    scalar_constants.owner = s;
+    memset(scalar_constants.slot, 0, sizeof(scalar_constants.slot));
     for (int i = 0; i < TCG_TYPE_COUNT; ++i) {
         if (s->const_table[i]) {
             g_hash_table_remove_all(s->const_table[i]);
@@ -2396,11 +2409,39 @@ void tcg_temp_free_vec(TCGv_vec arg)
     tcg_temp_free_internal(tcgv_vec_temp(arg));
 }
 
+static void init_constant(TCGTemp *ts, TCGType type, int64_t val)
+{
+    ts->base_type = type;
+    ts->type = type;
+    ts->kind = TEMP_CONST;
+    ts->temp_allocated = 1;
+    ts->val = val;
+}
+
 TCGTemp *tcg_constant_internal(TCGType type, int64_t val)
 {
     TCGContext *s = tcg_ctx;
     GHashTable *h = s->const_table[type];
     TCGTemp *ts;
+
+    if (type <= TCG_TYPE_REG && scalar_constants.owner == s) {
+        /* Mix aligned offsets as well as small consecutive constants. */
+        uint64_t hash = (uint64_t)val * 0x9e3779b97f4a7c15ull;
+        unsigned slot = (hash >> (64 - SCALAR_CONST_BITS)) ^ type;
+        unsigned idx = scalar_constants.slot[slot];
+
+        QEMU_BUILD_BUG_ON(TCG_MAX_TEMPS > UINT16_MAX);
+        if (!idx) {
+            ts = tcg_temp_alloc(s);
+            init_constant(ts, type, val);
+            scalar_constants.slot[slot] = s->nb_temps;
+            return ts;
+        }
+        ts = &s->temps[idx - 1];
+        if (ts->type == type && ts->val == val) {
+            return ts;
+        }
+    }
 
     if (h == NULL) {
         h = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -2438,11 +2479,7 @@ TCGTemp *tcg_constant_internal(TCGType type, int64_t val)
             ts[!HOST_BIG_ENDIAN].val = val >> 32;
             val_ptr = &ts[HOST_BIG_ENDIAN].val;
         } else {
-            ts->base_type = type;
-            ts->type = type;
-            ts->kind = TEMP_CONST;
-            ts->temp_allocated = 1;
-            ts->val = val;
+            init_constant(ts, type, val);
             val_ptr = &ts->val;
         }
         g_hash_table_insert(h, val_ptr, ts);
@@ -3085,7 +3122,6 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             }
         } else if (c == INDEX_op_call) {
             const TCGHelperInfo *info = tcg_call_info(op);
-            void *func = tcg_call_func(op);
 
             /* variable number of arguments */
             nb_oargs = TCGOP_CALLO(op);
@@ -3997,21 +4033,15 @@ static void la_cross_call(TCGTemp **temps, int nt)
  * to TEMP_EBB, if possible.
  */
 static void __attribute__((noinline))
-liveness_pass_0(TCGContext *s)
+liveness_pass_0(TCGContext *s, TCGTempSet *seen)
 {
-    void * const multiple_ebb = (void *)(uintptr_t)-1;
-    int nb_temps = s->nb_temps;
     TCGOp *op, *ebb;
-
-    for (int i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = NULL;
-    }
 
     /*
      * Represent each EBB by the op at which it begins.  In the case of
      * the first EBB, this is the first op, otherwise it is a label.
-     * Collect the uses of each TEMP_TB: NULL for unused, EBB for use
-     * within a single EBB, else MULTIPLE_EBB.
+     * Only read state_ptr for a TEMP_TB seen in this pass. It holds the
+     * unique EBB using that temp, or NULL for more than one EBB.
      */
     ebb = QTAILQ_FIRST(&s->ops);
     QTAILQ_FOREACH(op, &s->ops, link) {
@@ -4025,7 +4055,7 @@ liveness_pass_0(TCGContext *s)
         case INDEX_op_discard:
             /* A discard references a global but does not extend a local. */
             if (arg_temp(op->args[0])->kind >= TEMP_GLOBAL) {
-                arg_temp(op->args[0])->state_ptr = op;
+                set_bit(temp_idx(arg_temp(op->args[0])), seen->l);
             }
             continue;
         case INDEX_op_call:
@@ -4042,29 +4072,15 @@ liveness_pass_0(TCGContext *s)
         for (int i = 0; i < nb_oargs + nb_iargs; ++i) {
             TCGTemp *ts = arg_temp(op->args[i]);
 
-            /* Also mark referenced globals for the reverse walk. */
-            if (ts->kind >= TEMP_GLOBAL) {
-                ts->state_ptr = op;
+            if (ts->kind == TEMP_TB) {
+                if (!test_and_set_bit(temp_idx(ts), seen->l)) {
+                    ts->state_ptr = ebb;
+                } else if (ts->state_ptr != ebb) {
+                    ts->state_ptr = NULL;
+                }
+            } else if (ts->kind == TEMP_GLOBAL || ts->kind == TEMP_FIXED) {
+                set_bit(temp_idx(ts), seen->l);
             }
-            if (ts->kind != TEMP_TB) {
-                continue;
-            }
-            if (ts->state_ptr == NULL) {
-                ts->state_ptr = ebb;
-            } else if (ts->state_ptr != ebb) {
-                ts->state_ptr = multiple_ebb;
-            }
-        }
-    }
-
-    /*
-     * For TEMP_TB that turned out not to be used beyond one EBB,
-     * reduce the liveness to TEMP_EBB.
-     */
-    for (int i = s->nb_globals; i < nb_temps; ++i) {
-        TCGTemp *ts = &s->temps[i];
-        if (ts->kind == TEMP_TB && ts->state_ptr != multiple_ebb) {
-            ts->kind = TEMP_EBB;
         }
     }
 }
@@ -4084,7 +4100,7 @@ static void assert_carry_dead(TCGContext *s)
    given input arguments is dead. Instructions updating dead
    temporaries are removed. */
 static void __attribute__((noinline))
-liveness_pass_1(TCGContext *s)
+liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
 {
     int nb_globals = 0, nb_sync, nb_temps;
     TCGOp *op, *op_prev;
@@ -4100,11 +4116,20 @@ liveness_pass_1(TCGContext *s)
      */
     temps = tcg_malloc(sizeof(*temps) * TCG_MAX_TEMPS);
     prefs = tcg_malloc(sizeof(*prefs) * s->nb_temps);
-    for (int i = 0; i < s->nb_globals; i++) {
-        TCGTemp *ts = &s->temps[i];
-        if (ts->state_ptr || s->nb_indirects) {
+    for (int i = 0; i < s->nb_globals; i += BITS_PER_LONG) {
+        unsigned long mask = s->nb_indirects ? ~0ul : seen->l[BIT_WORD(i)];
+
+        while (mask) {
+            int idx = i + ctzl(mask);
+            TCGTemp *ts;
+
+            if (idx >= s->nb_globals) {
+                break;
+            }
+            ts = &s->temps[idx];
             ts->state_ptr = prefs + nb_globals;
             temps[nb_globals++] = ts;
+            mask &= mask - 1;
         }
     }
     /*
@@ -4115,12 +4140,17 @@ liveness_pass_1(TCGContext *s)
     nb_sync = nb_temps = nb_globals;
     for (int i = s->nb_globals; i < s->nb_temps; i++) {
         TCGTemp *ts = &s->temps[i];
-        ts->state_ptr = prefs + nb_temps;
         temps[nb_temps] = ts;
         if (ts->kind == TEMP_TB) {
-            temps[nb_temps] = temps[nb_sync];
-            temps[nb_sync++] = ts;
+            /* Demote unused or single-EBB temps on the first pass only. */
+            if (seen && (!test_bit(i, seen->l) || ts->state_ptr)) {
+                ts->kind = TEMP_EBB;
+            } else {
+                temps[nb_temps] = temps[nb_sync];
+                temps[nb_sync++] = ts;
+            }
         }
+        ts->state_ptr = prefs + nb_temps;
         nb_temps++;
     }
 
@@ -4216,7 +4246,8 @@ liveness_pass_1(TCGContext *s)
                         case TCG_CALL_ARG_EXTEND_U:
                         case TCG_CALL_ARG_EXTEND_S:
                             if (arg_slot_reg_p(loc->arg_slot)) {
-                                la_dead_pref(ts);
+                                /* A dying global can also require TS_MEM. */
+                                la_set_pref(ts, 0);
                                 break;
                             }
                             /* fall through */
@@ -5434,10 +5465,21 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     nb_oargs = def->nb_oargs;
     nb_iargs = def->nb_iargs;
 
-    /* copy constants */
-    memcpy(new_args + nb_oargs + nb_iargs,
-           op->args + nb_oargs + nb_iargs,
-           sizeof(TCGArg) * def->nb_cargs);
+    /* Most operations have zero or one constant argument. */
+    i = nb_oargs + nb_iargs;
+    switch (def->nb_cargs) {
+    case 0:
+        break;
+    case 2:
+        new_args[i + 1] = op->args[i + 1];
+        QEMU_FALLTHROUGH;
+    case 1:
+        new_args[i] = op->args[i];
+        break;
+    default:
+        memcpy(new_args + i, op->args + i, sizeof(TCGArg) * def->nb_cargs);
+        break;
+    }
 
     i_allocated_regs = s->reserved_regs;
     o_allocated_regs = s->reserved_regs;
@@ -7098,6 +7140,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
     TCGOp *op;
+    TCGTempSet seen = { };
 #ifdef TCG_TARGET_HAS_addsub_cv
     bool chained = false;
 #endif
@@ -7136,8 +7179,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     tcg_optimize(s);
 
     reachable_code_pass(s);
-    liveness_pass_0(s);
-    liveness_pass_1(s);
+    liveness_pass_0(s, &seen);
+    liveness_pass_1(s, &seen);
 
     if (s->nb_indirects > 0) {
         if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_IND)
@@ -7154,7 +7197,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         /* Replace indirect temps with direct temps.  */
         if (liveness_pass_2(s)) {
             /* If changes were made, re-run liveness.  */
-            liveness_pass_1(s);
+            liveness_pass_1(s, NULL);
         }
     }
 

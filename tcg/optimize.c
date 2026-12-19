@@ -45,12 +45,18 @@ typedef struct TempOptInfo {
     uint64_t z_mask;  /* mask bit is 0 if and only if value bit is 0 */
     uint64_t o_mask;  /* mask bit is 1 if and only if value bit is 1 */
     uint64_t s_mask;  /* mask bit is 1 if value bit matches msb */
+    TCGOp *def;       /* Reusable scalar definition, if any. */
 } TempOptInfo;
 
 typedef struct OptContext {
     TCGContext *tcg;
     TCGOp *prev_mb;
-    TCGTempSet temps_used;
+    TempOptInfo *info;
+    size_t nb_info;
+    TCGTempSet temps_used;  /* Initialized in this EBB. */
+    uintptr_t version;
+    uintptr_t barrier_version;
+    bool extra;
 
     IntervalTreeRoot mem_copy;
     QSIMPLEQ_HEAD(, MemCopyInfo) mem_free;
@@ -59,6 +65,18 @@ typedef struct OptContext {
     TCGType type;
     int carry_state;  /* -1 = non-constant, {0,1} = constant carry-in */
 } OptContext;
+
+static bool opt_extra_enabled(void)
+{
+    static gsize mode;
+
+    if (g_once_init_enter(&mode)) {
+        const char *env = getenv("FASTQVM_TCG_OPT_EXTRA");
+
+        g_once_init_leave(&mode, env && !strcmp(env, "0") ? 2 : 1);
+    }
+    return mode == 1;
+}
 
 static inline TempOptInfo *ts_info(TCGTemp *ts)
 {
@@ -123,7 +141,8 @@ static TCGTemp *cmp_better_copy(TCGTemp *a, TCGTemp *b)
 }
 
 /* Initialize and activate a temporary.  */
-static void init_ts_info(OptContext *ctx, TCGTemp *ts)
+static inline QEMU_ALWAYS_INLINE
+void init_ts_info(OptContext *ctx, TCGTemp *ts)
 {
     size_t idx = temp_idx(ts);
     TempOptInfo *ti;
@@ -133,12 +152,15 @@ static void init_ts_info(OptContext *ctx, TCGTemp *ts)
     }
     set_bit(idx, ctx->temps_used.l);
 
-    ti = ts->state_ptr;
-    if (ti == NULL) {
-        ti = tcg_malloc(sizeof(TempOptInfo));
-        ts->state_ptr = ti;
+    if (likely(idx < ctx->nb_info)) {
+        ti = &ctx->info[idx];
+    } else {
+        /* Additional temporaries created by the optimizer. */
+        ti = tcg_malloc(sizeof(*ti));
     }
-
+    ts->state_ptr = ti;
+    ts->state = 0;
+    ti->def = NULL;
     ti->next_copy = ts;
     ti->prev_copy = ts;
     QSIMPLEQ_INIT(&ti->mem_copy);
@@ -225,15 +247,18 @@ static void move_mem_copies(TCGTemp *dst_ts, TCGTemp *src_ts)
 static void reset_ts(OptContext *ctx, TCGTemp *ts)
 {
     TempOptInfo *ti = ts_info(ts);
-    TCGTemp *pts = ti->prev_copy;
     TCGTemp *nts = ti->next_copy;
-    TempOptInfo *pi = ts_info(pts);
-    TempOptInfo *ni = ts_info(nts);
 
-    ni->prev_copy = ti->prev_copy;
-    pi->next_copy = ti->next_copy;
-    ti->next_copy = ts;
-    ti->prev_copy = ts;
+    ts->state = ++ctx->version;
+    ti->def = NULL;
+    if (nts != ts) {
+        TCGTemp *pts = ti->prev_copy;
+
+        ts_info(nts)->prev_copy = pts;
+        ts_info(pts)->next_copy = nts;
+        ti->next_copy = ts;
+        ti->prev_copy = ts;
+    }
     ti->z_mask = -1;
     ti->o_mask = 0;
     ti->s_mask = 0;
@@ -255,6 +280,37 @@ static void reset_ts(OptContext *ctx, TCGTemp *ts)
 static void reset_temp(OptContext *ctx, TCGArg arg)
 {
     reset_ts(ctx, arg_temp(arg));
+}
+
+/*
+ * During optimization, state is the serial number of the last write.
+ * A strict inequality rejects in-place definitions as well as later
+ * writes. Do not follow indirect globals through changes of their base.
+ */
+static bool unchanged_input(TCGArg arg, TCGType type, uintptr_t version)
+{
+    TCGTemp *ts = arg_temp(arg);
+
+    return ts->type == type && ts->base_type == type &&
+           ts->kind != TEMP_FIXED && !ts->indirect_reg && ts->state < version;
+}
+
+static TCGOp *available_def(OptContext *ctx, TCGArg arg)
+{
+    TCGTemp *ts = arg_temp(arg);
+    TCGOp *def = ts_info(ts)->def;
+    TCGType type = ctx->type;
+
+    if (!def || ts->state <= ctx->barrier_version ||
+        (type != TCG_TYPE_I32 && type != TCG_TYPE_I64) ||
+        TCGOP_TYPE(def) != type || ts->type != type || ts->base_type != type ||
+        ts->indirect_reg || ts->kind == TEMP_FIXED ||
+        !unchanged_input(def->args[1], type, ts->state) ||
+        (tcg_op_defs[def->opc].nb_iargs == 2 &&
+         !unchanged_input(def->args[2], type, ts->state))) {
+        return NULL;
+    }
+    return def;
 }
 
 static void record_mem_copy(OptContext *ctx, TCGType type,
@@ -695,6 +751,63 @@ static int do_constant_folding_cond_eq(TCGCond c)
 }
 
 /*
+ * Reuse a predicate or a bit test. Return 0 or 1 for a constant outcome,
+ * otherwise leave the (possibly rewritten) comparison for normal folding.
+ */
+static int fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
+                            TCGArg *p2, TCGArg *pcond)
+{
+    TCGOp *def = available_def(ctx, *p1);
+    TCGCond cond = *pcond;
+    uint64_t val, mask;
+    bool f, t;
+
+    if (!def || arg_temp(*p2)->type != ctx->type ||
+        (op->opc != INDEX_op_brcond &&
+         arg_temp(op->args[0])->type != ctx->type)) {
+        return -1;
+    }
+    val = arg_const_val(*p2);
+    switch (def->opc) {
+    case INDEX_op_setcond:
+    case INDEX_op_negsetcond:
+        /* Evaluate the consumer on both possible values of its input. */
+        mask = def->opc == INDEX_op_setcond ? 1 : UINT64_MAX;
+        if (val == 0 && (cond == TCG_COND_EQ || cond == TCG_COND_NE)) {
+            f = cond == TCG_COND_EQ;
+            t = !f;
+        } else if (ctx->type == TCG_TYPE_I32) {
+            f = do_constant_folding_cond_32(0, val, cond);
+            t = do_constant_folding_cond_32(mask, val, cond);
+        } else {
+            f = do_constant_folding_cond_64(0, val, cond);
+            t = do_constant_folding_cond_64(mask, val, cond);
+        }
+        if (f == t) {
+            return f;
+        }
+        cond = def->args[3];
+        if (f) {
+            cond = tcg_invert_cond(cond);
+        }
+        break;
+    case INDEX_op_and:
+        if (!TCG_TARGET_HAS_tst || val != 0 ||
+            (cond != TCG_COND_EQ && cond != TCG_COND_NE)) {
+            return -1;
+        }
+        cond = cond == TCG_COND_EQ ? TCG_COND_TSTEQ : TCG_COND_TSTNE;
+        break;
+    default:
+        return -1;
+    }
+    *p1 = def->args[1];
+    *p2 = def->args[2];
+    *pcond = cond;
+    return -1;
+}
+
+/*
  * Return -1 if the condition can't be simplified,
  * and the result of the condition (0 or 1) if it can.
  */
@@ -797,10 +910,16 @@ static int do_constant_folding_cond1(OptContext *ctx, TCGOp *op, TCGArg dest,
     int r;
 
     swap = swap_commutative(dest, p1, p2);
-    cond = *pcond;
     if (swap) {
-        *pcond = cond = tcg_swap_cond(cond);
+        *pcond = tcg_swap_cond(*pcond);
     }
+    if (ctx->extra && arg_info(*p1)->def && arg_is_const(*p2)) {
+        r = fold_compare_def(ctx, op, p1, p2, pcond);
+        if (r >= 0) {
+            return r;
+        }
+    }
+    cond = *pcond;
 
     r = do_constant_folding_cond(ctx->type, *p1, *p2, cond);
     if (r >= 0) {
@@ -949,19 +1068,17 @@ static int do_constant_folding_cond2(OptContext *ctx, TCGOp *op, TCGArg *args)
     return -1;
 }
 
-static void init_arguments(OptContext *ctx, TCGOp *op, int nb_args)
+static inline QEMU_ALWAYS_INLINE
+void init_arguments(OptContext *ctx, TCGOp *op,
+                    int nb_oargs, int nb_iargs)
 {
-    for (int i = 0; i < nb_args; i++) {
-        TCGTemp *ts = arg_temp(op->args[i]);
-        init_ts_info(ctx, ts);
+    for (int i = 0; i < nb_oargs; i++) {
+        init_ts_info(ctx, arg_temp(op->args[i]));
     }
-}
-
-static void copy_propagate(OptContext *ctx, TCGOp *op,
-                           int nb_oargs, int nb_iargs)
-{
     for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
         TCGTemp *ts = arg_temp(op->args[i]);
+
+        init_ts_info(ctx, ts);
         if (ts_is_copy(ts)) {
             op->args[i] = temp_arg(find_better_copy(ts));
         }
@@ -972,6 +1089,7 @@ static void finish_bb(OptContext *ctx)
 {
     /* We only optimize memory barriers across basic blocks. */
     ctx->prev_mb = NULL;
+    ctx->barrier_version = ctx->version;
 }
 
 static void finish_ebb(OptContext *ctx)
@@ -1041,6 +1159,49 @@ static bool fold_const2_commutative(OptContext *ctx, TCGOp *op)
     return fold_const2(ctx, op);
 }
 
+/* Combine (base OP imm1) OP imm2 before computing the new result masks. */
+static bool reassociate(OptContext *ctx, TCGOp *op, TCGOpcode opc,
+                        uint64_t imm2)
+{
+    TCGOp *def = available_def(ctx, op->args[1]);
+    uint64_t imm1, val;
+
+    if (!def || arg_temp(op->args[0])->type != ctx->type ||
+        ctx->tcg->nb_temps >= TCG_MAX_TEMPS) {
+        return false;
+    }
+    if (def->opc == opc && arg_is_const(def->args[2])) {
+        imm1 = arg_const_val(def->args[2]);
+    } else if (opc == INDEX_op_and && def->opc == INDEX_op_extract &&
+               def->args[2] == 0) {
+        imm1 = MAKE_64BIT_MASK(0, def->args[3]);
+    } else if (opc == INDEX_op_xor && def->opc == INDEX_op_not) {
+        imm1 = UINT64_MAX;
+    } else {
+        return false;
+    }
+
+    /* arg_new_constant truncates and sign-extends the unsigned result. */
+    val = do_constant_folding_2(opc, ctx->type, imm1, imm2);
+    op->opc = opc;
+    op->args[1] = def->args[1];
+    op->args[2] = arg_new_constant(ctx, val);
+    return true;
+}
+
+static bool fold_associative(OptContext *ctx, TCGOp *op)
+{
+    if (fold_const2_commutative(ctx, op)) {
+        return true;
+    }
+    if (ctx->extra && arg_info(op->args[1])->def &&
+        arg_is_const(op->args[2]) &&
+        arg_temp(op->args[2])->type == ctx->type) {
+        reassociate(ctx, op, op->opc, arg_const_val(op->args[2]));
+    }
+    return false;
+}
+
 /*
  * Record "zero" and "sign" masks for the single output of @op.
  * See TempOptInfo definition of z_mask and s_mask.
@@ -1107,6 +1268,16 @@ static bool fold_masks_zosa(OptContext *ctx, TCGOp *op, uint64_t z_mask,
                             uint64_t o_mask, int64_t s_mask, uint64_t a_mask)
 {
     fold_masks_zosa_int(ctx, op, z_mask, o_mask, s_mask, a_mask);
+    return true;
+}
+
+static bool fold_chain_masks(OptContext *ctx, TCGOp *op, uint64_t z_mask,
+                             uint64_t o_mask, uint64_t s_mask, uint64_t a_mask)
+{
+    if (!fold_masks_zosa_int(ctx, op, z_mask, o_mask, s_mask, a_mask) &&
+        (ctx->type == TCG_TYPE_I32 || ctx->type == TCG_TYPE_I64)) {
+        arg_info(op->args[0])->def = op;
+    }
     return true;
 }
 
@@ -1250,13 +1421,34 @@ static bool fold_orc(OptContext *ctx, TCGOp *op);
 static bool fold_subbo(OptContext *ctx, TCGOp *op);
 static bool fold_xor(OptContext *ctx, TCGOp *op);
 
-static bool fold_add(OptContext *ctx, TCGOp *op)
+static bool finish_add(OptContext *ctx, TCGOp *op)
 {
-    if (fold_const2_commutative(ctx, op) ||
-        fold_xi_to_x(ctx, op, 0)) {
+    if (arg_is_const(op->args[2])) {
+        bool sub = op->opc == INDEX_op_sub;
+        uint64_t val = arg_const_val(op->args[2]);
+
+        /* Combine the signed offsets before interning a new constant. */
+        if (ctx->extra && arg_info(op->args[1])->def &&
+            arg_temp(op->args[2])->type == ctx->type &&
+            reassociate(ctx, op, INDEX_op_add, sub ? -val : val)) {
+            val = arg_const_val(op->args[2]);
+        } else if (sub) {
+            op->opc = INDEX_op_add;
+            op->args[2] = arg_new_constant(ctx, -val);
+        }
+        if (val == 0) {
+            return tcg_opt_gen_mov(ctx, op, op->args[0], op->args[1]);
+        }
+        reset_temp(ctx, op->args[0]);
+        arg_info(op->args[0])->def = op;
         return true;
     }
     return finish_folding(ctx, op);
+}
+
+static bool fold_add(OptContext *ctx, TCGOp *op)
+{
+    return fold_const2_commutative(ctx, op) || finish_add(ctx, op);
 }
 
 /* We cannot as yet do_constant_folding with vectors. */
@@ -1438,7 +1630,7 @@ static bool fold_and(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask, a_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op)) {
+    if (fold_associative(ctx, op)) {
         return true;
     }
 
@@ -1474,8 +1666,9 @@ static bool fold_and(OptContext *ctx, TCGOp *op)
                     op->args[3] = len;
                 }
             }
-        } else {
-            fold_xx_to_x(ctx, op);
+            arg_info(op->args[0])->def = op;
+        } else if (!fold_xx_to_x(ctx, op) && op->opc == INDEX_op_and) {
+            arg_info(op->args[0])->def = op;
         }
     }
     return true;
@@ -1753,17 +1946,23 @@ static bool fold_call(OptContext *ctx, TCGOp *op)
     int nb_iargs = TCGOP_CALLI(op);
     int flags, i;
 
-    init_arguments(ctx, op, nb_oargs + nb_iargs);
-    copy_propagate(ctx, op, nb_oargs, nb_iargs);
+    init_arguments(ctx, op, nb_oargs, nb_iargs);
 
     /* If the function reads or writes globals, reset temp data. */
     flags = tcg_call_flags(op);
     if (!(flags & (TCG_CALL_NO_READ_GLOBALS | TCG_CALL_NO_WRITE_GLOBALS))) {
         int nb_globals = s->nb_globals;
 
-        for (i = 0; i < nb_globals; i++) {
-            if (test_bit(i, ctx->temps_used.l)) {
-                reset_ts(ctx, &ctx->tcg->temps[i]);
+        for (i = 0; i < nb_globals; i += BITS_PER_LONG) {
+            unsigned long used = ctx->temps_used.l[BIT_WORD(i)];
+
+            while (used) {
+                int idx = i + ctzl(used);
+                if (idx >= nb_globals) {
+                    break;
+                }
+                reset_ts(ctx, &s->temps[idx]);
+                used &= used - 1;
             }
         }
     }
@@ -1998,11 +2197,15 @@ static bool fold_extract(OptContext *ctx, TCGOp *op)
                                 extract64(ti_const_val(t1), pos, len));
     }
 
+    if (ctx->extra && pos == 0 &&
+        reassociate(ctx, op, INDEX_op_and, MAKE_64BIT_MASK(0, len))) {
+        return fold_and(ctx, op);
+    }
     z_mask = extract64(t1->z_mask, pos, len);
     o_mask = extract64(t1->o_mask, pos, len);
     a_mask = pos ? -1 : t1->z_mask ^ z_mask;
 
-    return fold_masks_zosa(ctx, op, z_mask, o_mask, 0, a_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, 0, a_mask);
 }
 
 static bool fold_extract2(OptContext *ctx, TCGOp *op)
@@ -2116,6 +2319,17 @@ static bool fold_mov(OptContext *ctx, TCGOp *op)
     return tcg_opt_gen_mov(ctx, op, op->args[0], op->args[1]);
 }
 
+static bool fold_cond_masks(OptContext *ctx, TCGOp *op, uint64_t z_mask,
+                            uint64_t o_mask, uint64_t s_mask)
+{
+    fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
+    /* A power-of-two test may have expanded to several operations. */
+    if (op->opc == INDEX_op_setcond || op->opc == INDEX_op_negsetcond) {
+        arg_info(op->args[0])->def = op;
+    }
+    return true;
+}
+
 static bool fold_movcond(OptContext *ctx, TCGOp *op)
 {
     uint64_t z_mask, o_mask, s_mask;
@@ -2167,7 +2381,7 @@ static bool fold_movcond(OptContext *ctx, TCGOp *op)
         }
     }
 
-    return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
+    return fold_cond_masks(ctx, op, z_mask, o_mask, s_mask);
 }
 
 static bool fold_mul(OptContext *ctx, TCGOp *op)
@@ -2338,8 +2552,12 @@ static bool fold_not(OptContext *ctx, TCGOp *op)
         return true;
     }
 
+    if (ctx->extra && op->opc == INDEX_op_not &&
+        reassociate(ctx, op, INDEX_op_xor, UINT64_MAX)) {
+        return fold_xor(ctx, op);
+    }
     t1 = arg_info(op->args[1]);
-    return fold_masks_zos(ctx, op, ~t1->o_mask, ~t1->z_mask, t1->s_mask);
+    return fold_chain_masks(ctx, op, ~t1->o_mask, ~t1->z_mask, t1->s_mask, -1);
 }
 
 static bool fold_or(OptContext *ctx, TCGOp *op)
@@ -2347,7 +2565,7 @@ static bool fold_or(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask, a_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op) ||
+    if (fold_associative(ctx, op) ||
         fold_xi_to_x(ctx, op, 0) ||
         fold_xx_to_x(ctx, op)) {
         return true;
@@ -2363,7 +2581,7 @@ static bool fold_or(OptContext *ctx, TCGOp *op)
     /* Affected bits are those not known one, masked by those known zero. */
     a_mask = ~t1->o_mask & t2->z_mask;
 
-    return fold_masks_zosa(ctx, op, z_mask, o_mask, s_mask, a_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, s_mask, a_mask);
 }
 
 static bool fold_orc(OptContext *ctx, TCGOp *op)
@@ -2621,7 +2839,7 @@ static bool fold_setcond(OptContext *ctx, TCGOp *op)
         fold_setcond_tst_pow2(ctx, op, false);
     }
 
-    return fold_masks_z(ctx, op, 1);
+    return fold_cond_masks(ctx, op, 1, 0, 0);
 }
 
 static bool fold_negsetcond(OptContext *ctx, TCGOp *op)
@@ -2641,7 +2859,7 @@ static bool fold_negsetcond(OptContext *ctx, TCGOp *op)
     }
 
     /* Value is {0,-1} so all bits are repetitions of the sign. */
-    return fold_masks_s(ctx, op, -1);
+    return fold_cond_masks(ctx, op, -1, 0, -1);
 }
 
 static bool fold_setcond2(OptContext *ctx, TCGOp *op)
@@ -2853,14 +3071,7 @@ static bool fold_sub(OptContext *ctx, TCGOp *op)
         return true;
     }
 
-    /* Fold sub r,x,i to add r,x,-i */
-    if (arg_is_const(op->args[2])) {
-        uint64_t val = arg_const_val(op->args[2]);
-
-        op->opc = INDEX_op_add;
-        op->args[2] = arg_new_constant(ctx, -val);
-    }
-    return finish_folding(ctx, op);
+    return finish_add(ctx, op);
 }
 
 static void squash_prev_borrowout(OptContext *ctx, TCGOp *op)
@@ -3123,7 +3334,7 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op) ||
+    if (fold_associative(ctx, op) ||
         fold_xx_to_i(ctx, op, 0) ||
         fold_xi_to_x(ctx, op, 0) ||
         fold_xi_to_not(ctx, op, -1)) {
@@ -3137,27 +3348,20 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
     o_mask = (t1->o_mask & ~t2->z_mask) | (t2->o_mask & ~t1->z_mask);
     s_mask = t1->s_mask & t2->s_mask;
 
-    return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, s_mask, -1);
 }
 
 /* Propagate constants and copies, fold constant expressions. */
 void tcg_optimize(TCGContext *s)
 {
-    int nb_temps, i;
     TCGOp *op, *op_next;
-    OptContext ctx = { .tcg = s };
+    OptContext ctx = { .tcg = s, .extra = opt_extra_enabled() };
 
+    /* Reserve one slot per existing temp. Initialize only on first use
+     * in each EBB, without reading state_ptr left by an earlier pass. */
+    ctx.nb_info = s->nb_temps;
+    ctx.info = tcg_malloc(ctx.nb_info * sizeof(*ctx.info));
     QSIMPLEQ_INIT(&ctx.mem_free);
-
-    /* Array VALS has an element for each temp.
-       If this temp holds a constant then its value is kept in VALS' element.
-       If this temp is a copy of other ones then the other copies are
-       available through the doubly linked circular list. */
-
-    nb_temps = s->nb_temps;
-    for (i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = NULL;
-    }
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         TCGOpcode opc = op->opc;
@@ -3167,12 +3371,16 @@ void tcg_optimize(TCGContext *s)
         /* Calls are special. */
         if (opc == INDEX_op_call) {
             fold_call(&ctx, op);
+            ctx.barrier_version = ctx.version;
             continue;
         }
 
         def = &tcg_op_defs[opc];
-        init_arguments(&ctx, op, def->nb_oargs + def->nb_iargs);
-        copy_propagate(&ctx, op, def->nb_oargs, def->nb_iargs);
+        /* Stop forwarding at global sync points and host stores. */
+        if (def->flags & TCG_OPF_SIDE_EFFECTS) {
+            ctx.barrier_version = ctx.version;
+        }
+        init_arguments(&ctx, op, def->nb_oargs, def->nb_iargs);
 
         /* Pre-compute the type of the operation. */
         ctx.type = TCGOP_TYPE(op);
@@ -3274,10 +3482,12 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_st8:
         case INDEX_op_st16:
         case INDEX_op_st32:
+            ctx.barrier_version = ctx.version;
             done = fold_tcg_st(&ctx, op);
             break;
         case INDEX_op_st:
         case INDEX_op_st_vec:
+            ctx.barrier_version = ctx.version;
             done = fold_tcg_st_memcopy(&ctx, op);
             break;
         case INDEX_op_mb:
