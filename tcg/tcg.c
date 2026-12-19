@@ -3996,21 +3996,15 @@ static void la_cross_call(TCGTemp **temps, int nt)
  * to TEMP_EBB, if possible.
  */
 static void __attribute__((noinline))
-liveness_pass_0(TCGContext *s)
+liveness_pass_0(TCGContext *s, TCGTempSet *seen)
 {
-    void * const multiple_ebb = (void *)(uintptr_t)-1;
-    int nb_temps = s->nb_temps;
     TCGOp *op, *ebb;
-
-    for (int i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = NULL;
-    }
 
     /*
      * Represent each EBB by the op at which it begins.  In the case of
      * the first EBB, this is the first op, otherwise it is a label.
-     * Collect the uses of each TEMP_TB: NULL for unused, EBB for use
-     * within a single EBB, else MULTIPLE_EBB.
+     * Only read state_ptr for a TEMP_TB seen in this pass. It holds the
+     * unique EBB using that temp, or NULL for more than one EBB.
      */
     ebb = QTAILQ_FIRST(&s->ops);
     QTAILQ_FOREACH(op, &s->ops, link) {
@@ -4024,7 +4018,7 @@ liveness_pass_0(TCGContext *s)
         case INDEX_op_discard:
             /* A discard references a global but does not extend a local. */
             if (arg_temp(op->args[0])->kind >= TEMP_GLOBAL) {
-                arg_temp(op->args[0])->state_ptr = op;
+                set_bit(temp_idx(arg_temp(op->args[0])), seen->l);
             }
             continue;
         case INDEX_op_call:
@@ -4041,29 +4035,15 @@ liveness_pass_0(TCGContext *s)
         for (int i = 0; i < nb_oargs + nb_iargs; ++i) {
             TCGTemp *ts = arg_temp(op->args[i]);
 
-            /* Also mark referenced globals for the reverse walk. */
-            if (ts->kind >= TEMP_GLOBAL) {
-                ts->state_ptr = op;
+            if (ts->kind == TEMP_TB) {
+                if (!test_and_set_bit(temp_idx(ts), seen->l)) {
+                    ts->state_ptr = ebb;
+                } else if (ts->state_ptr != ebb) {
+                    ts->state_ptr = NULL;
+                }
+            } else if (ts->kind == TEMP_GLOBAL || ts->kind == TEMP_FIXED) {
+                set_bit(temp_idx(ts), seen->l);
             }
-            if (ts->kind != TEMP_TB) {
-                continue;
-            }
-            if (ts->state_ptr == NULL) {
-                ts->state_ptr = ebb;
-            } else if (ts->state_ptr != ebb) {
-                ts->state_ptr = multiple_ebb;
-            }
-        }
-    }
-
-    /*
-     * For TEMP_TB that turned out not to be used beyond one EBB,
-     * reduce the liveness to TEMP_EBB.
-     */
-    for (int i = s->nb_globals; i < nb_temps; ++i) {
-        TCGTemp *ts = &s->temps[i];
-        if (ts->kind == TEMP_TB && ts->state_ptr != multiple_ebb) {
-            ts->kind = TEMP_EBB;
         }
     }
 }
@@ -4083,7 +4063,7 @@ static void assert_carry_dead(TCGContext *s)
    given input arguments is dead. Instructions updating dead
    temporaries are removed. */
 static void __attribute__((noinline))
-liveness_pass_1(TCGContext *s)
+liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
 {
     int nb_globals = 0, nb_sync, nb_temps;
     TCGOp *op, *op_prev;
@@ -4099,11 +4079,20 @@ liveness_pass_1(TCGContext *s)
      */
     temps = tcg_malloc(sizeof(*temps) * TCG_MAX_TEMPS);
     prefs = tcg_malloc(sizeof(*prefs) * s->nb_temps);
-    for (int i = 0; i < s->nb_globals; i++) {
-        TCGTemp *ts = &s->temps[i];
-        if (ts->state_ptr || s->nb_indirects) {
+    for (int i = 0; i < s->nb_globals; i += BITS_PER_LONG) {
+        unsigned long mask = s->nb_indirects ? ~0ul : seen->l[BIT_WORD(i)];
+
+        while (mask) {
+            int idx = i + ctzl(mask);
+            TCGTemp *ts;
+
+            if (idx >= s->nb_globals) {
+                break;
+            }
+            ts = &s->temps[idx];
             ts->state_ptr = prefs + nb_globals;
             temps[nb_globals++] = ts;
+            mask &= mask - 1;
         }
     }
     /*
@@ -4114,12 +4103,17 @@ liveness_pass_1(TCGContext *s)
     nb_sync = nb_temps = nb_globals;
     for (int i = s->nb_globals; i < s->nb_temps; i++) {
         TCGTemp *ts = &s->temps[i];
-        ts->state_ptr = prefs + nb_temps;
         temps[nb_temps] = ts;
         if (ts->kind == TEMP_TB) {
-            temps[nb_temps] = temps[nb_sync];
-            temps[nb_sync++] = ts;
+            /* Demote unused or single-EBB temps on the first pass only. */
+            if (seen && (!test_bit(i, seen->l) || ts->state_ptr)) {
+                ts->kind = TEMP_EBB;
+            } else {
+                temps[nb_temps] = temps[nb_sync];
+                temps[nb_sync++] = ts;
+            }
         }
+        ts->state_ptr = prefs + nb_temps;
         nb_temps++;
     }
 
@@ -7098,6 +7092,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
     TCGOp *op;
+    TCGTempSet seen = { };
 #ifdef TCG_TARGET_HAS_addsub_cv
     bool chained = false;
 #endif
@@ -7136,8 +7131,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     tcg_optimize(s);
 
     reachable_code_pass(s);
-    liveness_pass_0(s);
-    liveness_pass_1(s);
+    liveness_pass_0(s, &seen);
+    liveness_pass_1(s, &seen);
 
     if (s->nb_indirects > 0) {
         if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_IND)
@@ -7154,7 +7149,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         /* Replace indirect temps with direct temps.  */
         if (liveness_pass_2(s)) {
             /* If changes were made, re-run liveness.  */
-            liveness_pass_1(s);
+            liveness_pass_1(s, NULL);
         }
     }
 
