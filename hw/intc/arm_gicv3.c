@@ -79,6 +79,10 @@ static uint32_t gicd_int_pending(GICv3State *s, int irq)
     pend &= enable;
     pend &= ~active;
 
+    if (!pend) {
+        return 0;
+    }
+
     if (s->gicd_ctlr & GICD_CTLR_DS) {
         grpmod = 0;
     }
@@ -117,6 +121,10 @@ static uint32_t gicr_int_pending(GICv3CPUState *cs)
     pend &= cs->gicr_ienabler0;
     pend &= ~cs->gicr_iactiver0;
 
+    if (!pend) {
+        return 0;
+    }
+
     if (cs->gic->gicd_ctlr & GICD_CTLR_DS) {
         grpmod = 0;
     } else {
@@ -146,8 +154,7 @@ static bool gicv3_get_priority(GICv3CPUState *cs, bool is_redist, int irq,
     if (is_redist) {
         nmi = extract32(cs->gicr_inmir0, irq, 1);
     } else {
-        nmi = *gic_bmp_ptr32(cs->gic->nmi, irq);
-        nmi = nmi & (1 << (irq & 0x1f));
+        nmi = gicv3_gicd_nmi_test(cs->gic, irq);
     }
 
     if (nmi) {
@@ -172,38 +179,30 @@ static bool gicv3_get_priority(GICv3CPUState *cs, bool is_redist, int irq,
     return false;
 }
 
-/* Update the interrupt status after state in a redistributor
- * or CPU interface has changed, but don't tell the CPU i/f.
- */
-static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
+/* Consider an eligible SGI, PPI or SPI. Resolve the group once per winner. */
+static bool gicv3_update_hppi(GICv3CPUState *cs, int irq)
 {
-    /* Find the highest priority pending interrupt among the
-     * redistributor interrupts (SGIs and PPIs).
-     */
-    bool seenbetter = false;
     uint8_t prio;
-    int i;
-    uint32_t pend;
-    bool nmi = false;
+    bool nmi = gicv3_get_priority(cs, irq < GIC_INTERNAL, irq, &prio);
 
-    /* Find out which redistributor interrupts are eligible to be
-     * signaled to the CPU interface.
-     */
-    pend = gicr_int_pending(cs);
+    if (!irqbetter(cs, irq, prio, nmi)) {
+        return false;
+    }
+    cs->hppi.irq = irq;
+    cs->hppi.prio = prio;
+    cs->hppi.nmi = nmi;
+    return true;
+}
 
-    if (pend) {
-        for (i = 0; i < GIC_INTERNAL; i++) {
-            if (!(pend & (1 << i))) {
-                continue;
-            }
-            nmi = gicv3_get_priority(cs, true, i, &prio);
-            if (irqbetter(cs, i, prio, nmi)) {
-                cs->hppi.irq = i;
-                cs->hppi.prio = prio;
-                cs->hppi.nmi = nmi;
-                seenbetter = true;
-            }
-        }
+/* Merge SGIs, PPIs and the cached best LPI into the current HPPI. */
+static bool gicv3_scan_redist(GICv3CPUState *cs)
+{
+    uint32_t pend = gicr_int_pending(cs);
+    bool seenbetter = false;
+
+    while (pend) {
+        seenbetter |= gicv3_update_hppi(cs, ctz32(pend));
+        pend &= pend - 1;
     }
 
     if (seenbetter) {
@@ -212,31 +211,83 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
 
     if ((cs->gicr_ctlr & GICR_CTLR_ENABLE_LPIS) && cs->gic->lpi_enable &&
         (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) &&
-        (cs->hpplpi.prio != 0xff)) {
-        if (irqbetter(cs, cs->hpplpi.irq, cs->hpplpi.prio, cs->hpplpi.nmi)) {
-            cs->hppi.irq = cs->hpplpi.irq;
-            cs->hppi.prio = cs->hpplpi.prio;
-            cs->hppi.nmi = cs->hpplpi.nmi;
-            cs->hppi.grp = cs->hpplpi.grp;
-            seenbetter = true;
+        cs->hpplpi.prio != 0xff &&
+        irqbetter(cs, cs->hpplpi.irq, cs->hpplpi.prio, cs->hpplpi.nmi)) {
+        cs->hppi = cs->hpplpi;
+        return true;
+    }
+    return seenbetter;
+}
+
+/* Scan [start, end), optionally restricting the search to one CPU. */
+static void gicv3_scan_spis(GICv3State *s, int start, int end,
+                            GICv3CPUState *only)
+{
+    for (int base = start & ~31; base < end; base += 32) {
+        uint32_t pend = gicd_int_pending(s, base);
+
+        if (!pend) {
+            continue;
+        }
+        if (base < start) {
+            pend &= UINT32_MAX << (start - base);
+        }
+        if (base + 32 > end) {
+            pend &= UINT32_MAX >> (base + 32 - end);
+        }
+        while (pend) {
+            int irq = base + ctz32(pend);
+            GICv3CPUState *cs = s->gicd_irouter_target[irq];
+
+            pend &= pend - 1;
+            if (cs && (!only || cs == only) && gicv3_update_hppi(cs, irq)) {
+                cs->seenbetter = true;
+            }
         }
     }
+}
 
-    /* If the best interrupt we just found would preempt whatever
-     * was the previous best interrupt before this update, then
-     * we know it's definitely the best one now.
-     * If we didn't find an interrupt that would preempt the previous
-     * best, and the previous best is outside our range (or there was no
-     * previous pending interrupt at all), then that is still valid, and
-     * we leave it as the best.
-     * Otherwise, we need to do a full update (because the previous best
-     * interrupt has reduced in priority and any other interrupt could
-     * now be the new best one).
-     */
-    if (!seenbetter && cs->hppi.prio != 0xff &&
+static void gicv3_full_update_cpu_noirqset(GICv3CPUState *cs)
+{
+    GICv3State *s = cs->gic;
+
+    cs->hppi.prio = 0xff;
+    cs->hppi.nmi = false;
+    cs->seenbetter = false;
+    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, cs);
+    if (cs->seenbetter) {
+        cs->hppi.grp = gicv3_irq_group(s, cs, cs->hppi.irq);
+    }
+    gicv3_scan_redist(cs);
+}
+
+static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
+{
+    /* Only a previous winner from this redistributor can have gone stale. */
+    if (!gicv3_scan_redist(cs) && cs->hppi.prio != 0xff &&
         (cs->hppi.irq < GIC_INTERNAL ||
          cs->hppi.irq >= GICV3_LPI_INTID_START)) {
-        gicv3_full_update_noirqset(cs->gic);
+        GICv3State *s = cs->gic;
+
+        gicv3_full_update_cpu_noirqset(cs);
+
+        /*
+         * A CPU without EL3 maps G1S to G0 in gicv3_cpuif_update().
+         * The old global rescan restored the distributor group on other
+         * CPUs without driving their lines. Preserve that until their
+         * next CPU interface update, without searching for new winners.
+         */
+        if (!(s->gicd_ctlr & GICD_CTLR_DS)) {
+            for (int i = 0; i < s->num_cpu; i++) {
+                GICv3CPUState *other = &s->cpu[i];
+
+                if (other != cs && other->hppi.prio != 0xff &&
+                    other->hppi.grp == GICV3_G0) {
+                    other->hppi.grp = gicv3_irq_group(s, other,
+                                                      other->hppi.irq);
+                }
+            }
+        }
     }
 }
 
@@ -256,68 +307,41 @@ void gicv3_redist_update(GICv3CPUState *cs)
  */
 static void gicv3_update_noirqset(GICv3State *s, int start, int len)
 {
-    int i;
-    uint8_t prio;
-    uint32_t pend = 0;
-    bool nmi = false;
+    int end = MIN(start + len, s->num_irq);
+    GICv3CPUState *winner = NULL;
 
     assert(start >= GIC_INTERNAL);
     assert(len > 0);
 
-    for (i = 0; i < s->num_cpu; i++) {
-        s->cpu[i].seenbetter = false;
+    if (start >= end) {
+        return;
+    }
+    if (len == 1) {
+        GICv3CPUState *cs = s->gicd_irouter_target[start];
+
+        if (cs && (gicd_int_pending(s, start & ~31) & BIT32_MASK(start)) &&
+            gicv3_update_hppi(cs, start)) {
+            winner = cs;
+        }
+    } else {
+        for (int i = 0; i < s->num_cpu; i++) {
+            s->cpu[i].seenbetter = false;
+        }
+        gicv3_scan_spis(s, start, end, NULL);
     }
 
-    /* Find the highest priority pending interrupt in this range. */
-    for (i = start; i < start + len; i++) {
-        GICv3CPUState *cs;
-
-        if (i == start || (i & 0x1f) == 0) {
-            /* Calculate the next 32 bits worth of pending status */
-            pend = gicd_int_pending(s, i & ~0x1f);
-        }
-
-        if (!(pend & (1 << (i & 0x1f)))) {
-            continue;
-        }
-        cs = s->gicd_irouter_target[i];
-        if (!cs) {
-            /* Interrupts targeting no implemented CPU should remain pending
-             * and not be forwarded to any CPU.
-             */
-            continue;
-        }
-        nmi = gicv3_get_priority(cs, false, i, &prio);
-        if (irqbetter(cs, i, prio, nmi)) {
-            cs->hppi.irq = i;
-            cs->hppi.prio = prio;
-            cs->hppi.nmi = nmi;
-            cs->seenbetter = true;
-        }
-    }
-
-    /* If the best interrupt we just found would preempt whatever
-     * was the previous best interrupt before this update, then
-     * we know it's definitely the best one now.
-     * If we didn't find an interrupt that would preempt the previous
-     * best, and the previous best is outside our range (or there was
-     * no previous pending interrupt at all), then that
-     * is still valid, and we leave it as the best.
-     * Otherwise, we need to do a full update (because the previous best
-     * interrupt has reduced in priority and any other interrupt could
-     * now be the new best one).
-     */
-    for (i = 0; i < s->num_cpu; i++) {
+    for (int i = 0; i < s->num_cpu; i++) {
         GICv3CPUState *cs = &s->cpu[i];
 
-        if (cs->seenbetter) {
-            cs->hppi.grp = gicv3_irq_group(cs->gic, cs, cs->hppi.irq);
-        }
-
-        if (!cs->seenbetter && cs->hppi.prio != 0xff &&
-            cs->hppi.irq >= start && cs->hppi.irq < start + len) {
-            gicv3_full_update_noirqset(s);
-            break;
+        if (len == 1 ? cs == winner : cs->seenbetter) {
+            cs->hppi.grp = gicv3_irq_group(s, cs, cs->hppi.irq);
+        } else if (cs->hppi.prio != 0xff &&
+                   cs->hppi.irq >= start && cs->hppi.irq < end) {
+            /*
+             * The previous winner lost priority or moved to another CPU.
+             * A single IROUTER write can affect both old and new targets.
+             */
+            gicv3_full_update_cpu_noirqset(cs);
         }
     }
 }
@@ -344,15 +368,11 @@ void gicv3_full_update_noirqset(GICv3State *s)
         s->cpu[i].hppi.nmi = false;
     }
 
-    /* Note that we can guarantee that these functions will not
-     * recursively call back into gicv3_full_update(), because
-     * at each point the "previous best" is always outside the
-     * range we ask them to update.
-     */
-    gicv3_update_noirqset(s, GIC_INTERNAL, s->num_irq - GIC_INTERNAL);
-
+    if (s->num_irq > GIC_INTERNAL) {
+        gicv3_update_noirqset(s, GIC_INTERNAL, s->num_irq - GIC_INTERNAL);
+    }
     for (i = 0; i < s->num_cpu; i++) {
-        gicv3_redist_update_noirqset(&s->cpu[i]);
+        gicv3_scan_redist(&s->cpu[i]);
     }
 }
 
