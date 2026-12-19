@@ -357,7 +357,7 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
          * page/range invalidations. Only the owning vCPU updates this map.
          */
         if (cpu->env.sprr_cfg.unified_perms && !res.ttbr1_global) {
-            cs->tlb_ng_dirty |= 1u << mmu_idx;
+            qatomic_set(&cs->tlb_ng_dirty, cs->tlb_ng_dirty | (1u << mmu_idx));
         }
         res.f.extra.arm.pte_attrs = res.cacheattrs.attrs;
         res.f.extra.arm.shareability = res.cacheattrs.shareability;

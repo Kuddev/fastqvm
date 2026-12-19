@@ -530,8 +530,23 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int mask = vae1_tlbmask(env);
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
+    bool by_asid = ri->opc2 == 1 || ri->opc2 == 5;
+    bool last_level = ri->opc2 == 5 || ri->opc2 == 7;
 
-    tlbi_pwc_broadcast(env);
+    /* VALE1* / VAALE1* invalidate leaf entries only; L3 table bases stay valid. */
+    if (!last_level) {
+        tlbi_pwc_broadcast(env);
+    }
+    if (by_asid && tlbi_aa64_aside1_precise(env)) {
+        uint32_t asid = arm_el1_asid_from_val(env, value);
+        MMUIdxMap ng_mask = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                            ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
+
+        tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(cs, pageaddr,
+                                                           ARMMMUIdxBit_E10_0,
+                                                           ng_mask, bits, asid);
+        return;
+    }
     tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
 }
 
@@ -540,20 +555,42 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     /*
      * Invalidate by VA, EL1&0 (AArch64 version).
-     * Currently handles all of VAE1, VAAE1, VAALE1 and VALE1,
-     * since we don't support flush-for-specific-ASID-only or
-     * flush-last-level-only.
+     * Handles VAE1 (opc2=1), VAAE1 (opc2=3), VALE1 (opc2=5) and VAALE1 (opc2=7).
      */
     CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
+    bool by_asid = ri->opc2 == 1 || ri->opc2 == 5;
+    bool last_level = ri->opc2 == 5 || ri->opc2 == 7;
+    bool broadcast = tlb_force_broadcast(env);
 
-    if (tlb_force_broadcast(env)) {
-        tlbi_pwc_broadcast(env);
+    if (!last_level) {
+        if (broadcast) {
+            tlbi_pwc_broadcast(env);
+        } else {
+            arm_pwc_invalidate(env_archcpu(env));
+        }
+    }
+    if (by_asid && tlbi_aa64_aside1_precise(env)) {
+        uint32_t asid = arm_el1_asid_from_val(env, value);
+        MMUIdxMap ng_mask = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                            ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
+
+        if (broadcast) {
+            tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(cs, pageaddr,
+                                                               ARMMMUIdxBit_E10_0,
+                                                               ng_mask, bits,
+                                                               asid);
+        } else {
+            tlb_flush_page_bits_asid_by_mmuidx(cs, pageaddr, ARMMMUIdxBit_E10_0,
+                                               ng_mask, bits, asid);
+        }
+        return;
+    }
+    if (broadcast) {
         tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
     } else {
-        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_page_bits_by_mmuidx(cs, pageaddr, mask, bits);
     }
 }
@@ -985,8 +1022,9 @@ static TLBIRange tlbi_aa64_get_range(CPUARMState *env, ARMMMUIdx mmuidx,
     return ret;
 }
 
-static void do_rvae_write(CPUARMState *env, uint64_t value,
-                          int idxmap, bool synced)
+static void do_rvae_write_ex(CPUARMState *env, uint64_t value,
+                             int idxmap, bool synced,
+                             bool by_asid, bool last_level)
 {
     ARMMMUIdx one_idx = ARM_MMU_IDX_A | ctz32(idxmap);
     TLBIRange range;
@@ -995,18 +1033,50 @@ static void do_rvae_write(CPUARMState *env, uint64_t value,
     range = tlbi_aa64_get_range(env, one_idx, value);
     bits = tlbbits_for_regime(env, one_idx, range.base);
 
+    if (!last_level) {
+        if (synced) {
+            tlbi_pwc_broadcast(env);
+        } else {
+            arm_pwc_invalidate(env_archcpu(env));
+        }
+    }
+
+    if (by_asid && tlbi_aa64_aside1_precise(env)) {
+        uint32_t asid = arm_el1_asid_from_val(env, value);
+        MMUIdxMap ng_mask = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                            ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
+
+        if (synced) {
+            tlb_flush_range_asid_by_mmuidx_all_cpus_synced(env_cpu(env),
+                                                           range.base,
+                                                           range.length,
+                                                           ARMMMUIdxBit_E10_0,
+                                                           ng_mask,
+                                                           bits, asid);
+        } else {
+            tlb_flush_range_asid_by_mmuidx(env_cpu(env), range.base,
+                                           range.length, ARMMMUIdxBit_E10_0,
+                                           ng_mask, bits, asid);
+        }
+        return;
+    }
+
     if (synced) {
-        tlbi_pwc_broadcast(env);
         tlb_flush_range_by_mmuidx_all_cpus_synced(env_cpu(env),
                                                   range.base,
                                                   range.length,
                                                   idxmap,
                                                   bits);
     } else {
-        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_range_by_mmuidx(env_cpu(env), range.base,
                                   range.length, idxmap, bits);
     }
+}
+
+static void do_rvae_write(CPUARMState *env, uint64_t value,
+                          int idxmap, bool synced)
+{
+    do_rvae_write_ex(env, value, idxmap, synced, false, false);
 }
 
 static void tlbi_aa64_rvae1_write(CPUARMState *env,
@@ -1014,14 +1084,14 @@ static void tlbi_aa64_rvae1_write(CPUARMState *env,
                                   uint64_t value)
 {
     /*
-     * Invalidate by VA range, EL1&0.
-     * Currently handles all of RVAE1, RVAAE1, RVAALE1 and RVALE1,
-     * since we don't support flush-for-specific-ASID-only or
-     * flush-last-level-only.
+     * Invalidate by VA range, EL1&0:
+     * RVAE1 (opc2=1), RVAAE1 (opc2=3), RVALE1 (opc2=5), RVAALE1 (opc2=7).
      */
+    bool by_asid = ri->opc2 == 1 || ri->opc2 == 5;
+    bool last_level = ri->opc2 == 5 || ri->opc2 == 7;
 
-    do_rvae_write(env, value, vae1_tlbmask(env),
-                  tlb_force_broadcast(env));
+    do_rvae_write_ex(env, value, vae1_tlbmask(env),
+                     tlb_force_broadcast(env), by_asid, last_level);
 }
 
 static void tlbi_aa64_rvae1is_write(CPUARMState *env,
@@ -1029,14 +1099,13 @@ static void tlbi_aa64_rvae1is_write(CPUARMState *env,
                                     uint64_t value)
 {
     /*
-     * Invalidate by VA range, Inner/Outer Shareable EL1&0.
-     * Currently handles all of RVAE1IS, RVAE1OS, RVAAE1IS, RVAAE1OS,
-     * RVAALE1IS, RVAALE1OS, RVALE1IS and RVALE1OS, since we don't support
-     * flush-for-specific-ASID-only, flush-last-level-only or inner/outer
-     * shareable specific flushes.
+     * Invalidate by VA range, Inner/Outer Shareable EL1&0:
+     * RVAE1* (opc2=1), RVAAE1* (opc2=3), RVALE1* (opc2=5), RVAALE1* (opc2=7).
      */
+    bool by_asid = ri->opc2 == 1 || ri->opc2 == 5;
+    bool last_level = ri->opc2 == 5 || ri->opc2 == 7;
 
-    do_rvae_write(env, value, vae1_tlbmask(env), true);
+    do_rvae_write_ex(env, value, vae1_tlbmask(env), true, by_asid, last_level);
 }
 
 static void tlbi_aa64_rvae2_write(CPUARMState *env,

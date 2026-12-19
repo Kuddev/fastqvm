@@ -274,22 +274,26 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
  */
 void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
                                     vaddr len, MMUIdxMap idxmap,
+                                    MMUIdxMap ng_idxmap,
                                     unsigned bits, uint32_t asid);
 
 void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                     vaddr addr,
                                                     vaddr len,
                                                     MMUIdxMap idxmap,
+                                                    MMUIdxMap ng_idxmap,
                                                     unsigned bits,
                                                     uint32_t asid);
 
 void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu, vaddr addr,
-                                        MMUIdxMap idxmap, unsigned bits,
+                                        MMUIdxMap idxmap,
+                                        MMUIdxMap ng_idxmap, unsigned bits,
                                         uint32_t asid);
 
 void tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                         vaddr addr,
                                                         MMUIdxMap idxmap,
+                                                        MMUIdxMap ng_idxmap,
                                                         unsigned bits,
                                                         uint32_t asid);
 #else
@@ -369,18 +373,21 @@ static inline void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
 }
 static inline void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
                                                   vaddr len, MMUIdxMap idxmap,
+                                                  MMUIdxMap ng_idxmap,
                                                   unsigned bits, uint32_t asid)
 {
 }
 static inline void
 tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
                                                vaddr len, MMUIdxMap idxmap,
+                                               MMUIdxMap ng_idxmap,
                                                unsigned bits, uint32_t asid)
 {
 }
 static inline void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu,
                                                       vaddr addr,
                                                       MMUIdxMap idxmap,
+                                                      MMUIdxMap ng_idxmap,
                                                       unsigned bits,
                                                       uint32_t asid)
 {
@@ -388,6 +395,7 @@ static inline void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu,
 static inline void
 tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
                                                    MMUIdxMap idxmap,
+                                                   MMUIdxMap ng_idxmap,
                                                    unsigned bits,
                                                    uint32_t asid)
 {

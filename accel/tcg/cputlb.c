@@ -1892,7 +1892,7 @@ static bool tlb_asid_try_remote_elide_asid(CPUState *dst,
     }
 
     qemu_spin_lock(&dst->neg.tlb.c.lock);
-    if ((dst->tlb_ng_dirty & ng_idxmap) != 0 ||
+    if ((qatomic_read(&dst->tlb_ng_dirty) & ng_idxmap) != 0 ||
         st->active_asid == CPU_TLB_ASID_NONE ||
         st->active_asid == asid) {
         qemu_spin_unlock(&dst->neg.tlb.c.lock);
@@ -1925,7 +1925,8 @@ static bool tlb_asid_try_remote_elide_range(CPUState *dst,
     }
 
     qemu_spin_lock(&dst->neg.tlb.c.lock);
-    if (st->active_asid == CPU_TLB_ASID_NONE ||
+    if ((qatomic_read(&dst->tlb_ng_dirty) & d->ng_idxmap) != 0 ||
+        st->active_asid == CPU_TLB_ASID_NONE ||
         st->active_asid == d->asid) {
         qemu_spin_unlock(&dst->neg.tlb.c.lock);
         return false;
@@ -1954,7 +1955,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
     CPUTLBAsidState *st = cpu->tlb_asid;
-    MMUIdxMap live_idxmap = d.idxmap;
+    MMUIdxMap live_idxmap = d.idxmap | (d.ng_idxmap & qatomic_read(&cpu->tlb_ng_dirty));
     bool skip_active_jc = false;
 
     assert_cpu_is_self(cpu);
@@ -2069,6 +2070,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, vaddr addr,
 
 void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
                                     vaddr len, MMUIdxMap idxmap,
+                                    MMUIdxMap ng_idxmap,
                                     unsigned bits, uint32_t asid)
 {
     TLBFlushRangeData d;
@@ -2076,14 +2078,14 @@ void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
     assert_cpu_is_self(cpu);
 
     if (bits < TARGET_PAGE_BITS) {
-        tlb_flush_asid_by_mmuidx(cpu, idxmap, 0, asid);
+        tlb_flush_asid_by_mmuidx(cpu, idxmap, ng_idxmap, asid);
         return;
     }
 
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
-    d.ng_idxmap = 0;
+    d.ng_idxmap = ng_idxmap;
     d.bits = bits;
     d.asid = asid;
 
@@ -2091,11 +2093,12 @@ void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
 }
 
 void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu, vaddr addr,
-                                        MMUIdxMap idxmap, unsigned bits,
+                                        MMUIdxMap idxmap,
+                                        MMUIdxMap ng_idxmap, unsigned bits,
                                         uint32_t asid)
 {
     tlb_flush_range_asid_by_mmuidx(cpu, addr, TARGET_PAGE_SIZE, idxmap,
-                                   bits, asid);
+                                   ng_idxmap, bits, asid);
 }
 
 void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
@@ -2161,6 +2164,7 @@ void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
                                                     vaddr addr,
                                                     vaddr len,
                                                     MMUIdxMap idxmap,
+                                                    MMUIdxMap ng_idxmap,
                                                     unsigned bits,
                                                     uint32_t asid)
 {
@@ -2168,14 +2172,14 @@ void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     CPUState *dst_cpu;
 
     if (bits < TARGET_PAGE_BITS) {
-        tlb_flush_asid_by_mmuidx_all_cpus_synced(src_cpu, idxmap, 0, asid);
+        tlb_flush_asid_by_mmuidx_all_cpus_synced(src_cpu, idxmap, ng_idxmap, asid);
         return;
     }
 
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
-    d.ng_idxmap = 0;
+    d.ng_idxmap = ng_idxmap;
     d.bits = bits;
     d.asid = asid;
 
@@ -2205,12 +2209,13 @@ void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
 void tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
                                                         vaddr addr,
                                                         MMUIdxMap idxmap,
+                                                        MMUIdxMap ng_idxmap,
                                                         unsigned bits,
                                                         uint32_t asid)
 {
     tlb_flush_range_asid_by_mmuidx_all_cpus_synced(src_cpu, addr,
                                                    TARGET_PAGE_SIZE, idxmap,
-                                                   bits, asid);
+                                                   ng_idxmap, bits, asid);
 }
 
 /* update the TLBs so that writes to code in the virtual page 'addr'

@@ -2939,8 +2939,15 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t changed = cpreg_field_is_64bit(ri) ? raw_read(env, ri) ^ value : 0;
     bool asid_changed = extract64(changed, 48, 16) != 0;
 
-    /* A same-ASID write can replace the root without a SoftMMU flush. */
-    arm_pwc_invalidate(env_archcpu(env));
+    /*
+     * PWC entries carry full TTBR (BADDR + ASID) and ASID keys. Preserve
+     * cached L3 table bases across cross-ASID TTBR0 switches so context
+     * switches back to a recent process hit warm walk entries; invalidate on
+     * TTBR1 updates or same-ASID root replacements.
+     */
+    if (changed && !(el1 && ri->opc2 == 0 && asid_changed)) {
+        arm_pwc_invalidate(env_archcpu(env));
+    }
     if (el1 && ri->opc2 == 1 && changed) {
         /* A new TTBR1 base need not change the ASID. */
         env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
