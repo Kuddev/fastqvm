@@ -1561,6 +1561,65 @@ typedef struct ARMVAParameters {
     ARMGranuleSize gran : 2;
 } ARMVAParameters;
 
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU) && UINTPTR_MAX == UINT64_MAX
+#define ARM_PTW_FAST
+
+typedef struct ARMVAParamCache {
+    uint64_t tcr;
+    bool el1_is_aa32;
+    ARMVAParameters param[2];
+} ARMVAParamCache;
+
+typedef struct ARMPWCEntry {
+    uint64_t local_gen;
+    uint64_t global_gen;
+    uint64_t prefix;
+    uint64_t ttbr;
+    uint64_t tcr;
+    hwaddr table;
+    uint8_t *host;
+    uint16_t asid;
+    uint8_t mmu_idx;
+    uint8_t stride;
+    int8_t start_level;
+    uint8_t tableattrs;
+    bool be;
+} ARMPWCEntry;
+
+typedef struct ARMPTWCache {
+    MemoryRegionCache ram[2];
+    unsigned next_ram;
+    uint64_t pwc_local_gen;
+    ARMPWCEntry pwc[64];
+
+    /* Include NOTLB indices, which overlap core indices in the low bits. */
+    uint64_t va_param_valid;
+    ARMVAParamCache va[ARMMMUIdx_Stage1_GE1_PAN - ARM_MMU_IDX_A + 1];
+} ARMPTWCache;
+
+extern uint64_t arm_pwc_global_gen;
+void arm_ptw_drop_ram(ARMPTWCache *cache);
+#endif
+
+static inline void arm_pwc_invalidate(ARMCPU *cpu)
+{
+#ifdef ARM_PTW_FAST
+    if (cpu->ptw_cache) {
+        cpu->ptw_cache->pwc_local_gen++;
+    }
+#endif
+}
+
+static inline void arm_ptw_invalidate(ARMCPU *cpu)
+{
+#ifdef ARM_PTW_FAST
+    if (cpu->ptw_cache) {
+        arm_pwc_invalidate(cpu);
+        cpu->ptw_cache->va_param_valid = 0;
+    }
+#endif
+}
+
 /**
  * aa64_va_parameters: Return parameters for an AArch64 virtual address
  * @env: CPU
