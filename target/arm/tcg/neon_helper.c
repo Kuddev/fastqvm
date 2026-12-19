@@ -13,6 +13,13 @@
 #include "fpu/softfloat.h"
 #include "vec_internal.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define HAVE_A64_NEON
+#elif defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
 
@@ -216,16 +223,37 @@ NEON_VOP(shl_u16, neon_u16, 2)
 NEON_VOP(shl_s16, neon_s16, 2)
 #undef NEON_FN
 
+#ifdef HAVE_A64_NEON
+/* VRSHL uses the low signed byte of each shift, including for D lanes. */
+#define NEON_GVEC_RSHL(name, type, suffix, bits)                         \
+void HELPER(name)(void *vd, void *vn, void *vm, uint32_t desc)          \
+{                                                                       \
+    intptr_t i, opr_sz = simd_oprsz(desc);                              \
+                                                                        \
+    for (i = 0; i + 16 <= opr_sz; i += 16) {                           \
+        vst1q_##suffix(vd + i, vrshlq_##suffix(vld1q_##suffix(vn + i),  \
+                                               vld1q_s##bits(vm + i))); \
+    }                                                                   \
+    if (i < opr_sz) {                                                   \
+        vst1_##suffix(vd + i, vrshl_##suffix(vld1_##suffix(vn + i),     \
+                                             vld1_s##bits(vm + i)));    \
+    }                                                                   \
+    clear_tail(vd, opr_sz, simd_maxsz(desc));                           \
+}
+#else
+#define NEON_GVEC_RSHL(name, type, suffix, bits) NEON_GVEC_VOP2(name, type)
+#endif
+
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_bhs(src1, (int8_t)src2, 8, true, NULL))
 NEON_VOP(rshl_s8, neon_s8, 4)
-NEON_GVEC_VOP2(gvec_srshl_b, int8_t)
+NEON_GVEC_RSHL(gvec_srshl_b, int8_t, s8, 8)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_bhs(src1, (int8_t)src2, 16, true, NULL))
 NEON_VOP(rshl_s16, neon_s16, 2)
-NEON_GVEC_VOP2(gvec_srshl_h, int16_t)
+NEON_GVEC_RSHL(gvec_srshl_h, int16_t, s16, 16)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -235,7 +263,7 @@ NEON_GVEC_VOP2(sme2_srshl_h, int16_t)
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_bhs(src1, (int8_t)src2, 32, true, NULL))
-NEON_GVEC_VOP2(gvec_srshl_s, int32_t)
+NEON_GVEC_RSHL(gvec_srshl_s, int32_t, s32, 32)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -245,7 +273,7 @@ NEON_GVEC_VOP2(sme2_srshl_s, int32_t)
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_d(src1, (int8_t)src2, true, NULL))
-NEON_GVEC_VOP2(gvec_srshl_d, int64_t)
+NEON_GVEC_RSHL(gvec_srshl_d, int64_t, s64, 64)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -266,13 +294,13 @@ uint64_t HELPER(neon_rshl_s64)(uint64_t val, uint64_t shift)
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_bhs(src1, (int8_t)src2, 8, true, NULL))
 NEON_VOP(rshl_u8, neon_u8, 4)
-NEON_GVEC_VOP2(gvec_urshl_b, uint8_t)
+NEON_GVEC_RSHL(gvec_urshl_b, uint8_t, u8, 8)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_bhs(src1, (int8_t)src2, 16, true, NULL))
 NEON_VOP(rshl_u16, neon_u16, 2)
-NEON_GVEC_VOP2(gvec_urshl_h, uint16_t)
+NEON_GVEC_RSHL(gvec_urshl_h, uint16_t, u16, 16)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -282,7 +310,7 @@ NEON_GVEC_VOP2(sme2_urshl_h, uint16_t)
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_bhs(src1, (int8_t)src2, 32, true, NULL))
-NEON_GVEC_VOP2(gvec_urshl_s, int32_t)
+NEON_GVEC_RSHL(gvec_urshl_s, int32_t, u32, 32)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -292,7 +320,7 @@ NEON_GVEC_VOP2(sme2_urshl_s, int32_t)
 
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_d(src1, (int8_t)src2, true, NULL))
-NEON_GVEC_VOP2(gvec_urshl_d, int64_t)
+NEON_GVEC_RSHL(gvec_urshl_d, int64_t, u64, 64)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -310,10 +338,74 @@ uint64_t HELPER(neon_rshl_u64)(uint64_t val, uint64_t shift)
     return do_uqrshl_d(val, (int8_t)shift, true, NULL);
 }
 
+#undef NEON_GVEC_RSHL
+
+#ifdef HAVE_A64_NEON
+/*
+ * Detect overflow without using saturating instructions, which would set
+ * the host FPSR.QC. A nonzero signed byte can shift left by CLS bits,
+ * an unsigned byte by CLZ bits. Negative shifts never saturate.
+ */
+static inline void QEMU_ALWAYS_INLINE
+neon_qshl_b(void *vd, void *vn, void *vm, CPUARMState *env, uint32_t desc,
+            bool sign, bool round)
+{
+    intptr_t opr_sz = simd_oprsz(desc);
+    uint8x16_t qc = vdupq_n_u8(0);
+
+    for (intptr_t i = 0; i < opr_sz; i += 16) {
+        bool half = opr_sz - i == 8;
+        uint8x16_t x, y, limit, sat;
+        int8x16_t shift;
+
+        if (half) {
+            x = vcombine_u8(vld1_u8(vn + i), vdup_n_u8(0));
+            shift = vcombine_s8(vld1_s8(vm + i), vdup_n_s8(0));
+        } else {
+            x = vld1q_u8(vn + i);
+            shift = vld1q_s8(vm + i);
+        }
+        if (sign) {
+            int8x16_t s = vreinterpretq_s8_u8(x);
+
+            sat = vcgtq_s8(shift, vclsq_s8(s));
+            limit = veorq_u8(vcltzq_s8(s), vdupq_n_u8(0x7f));
+            y = vreinterpretq_u8_s8(round ? vrshlq_s8(s, shift)
+                                         : vshlq_s8(s, shift));
+        } else {
+            sat = vcgtq_s8(shift, vreinterpretq_s8_u8(vclzq_u8(x)));
+            limit = vdupq_n_u8(0xff);
+            y = round ? vrshlq_u8(x, shift) : vshlq_u8(x, shift);
+        }
+        sat = vbicq_u8(sat, vceqzq_u8(x));
+        qc = vorrq_u8(qc, sat);
+        y = vbslq_u8(sat, limit, y);
+        if (half) {
+            vst1_u8(vd + i, vget_low_u8(y));
+        } else {
+            vst1q_u8(vd + i, y);
+        }
+    }
+    if (vmaxvq_u8(qc)) {
+        SET_QC();
+    }
+    clear_tail(vd, opr_sz, simd_maxsz(desc));
+}
+
+#define NEON_GVEC_QSHL_B(name, type, sign, round)                       \
+void HELPER(name)(void *vd, void *vn, void *vm, CPUARMState *env,       \
+                  uint32_t desc)                                       \
+{                                                                      \
+    neon_qshl_b(vd, vn, vm, env, desc, sign, round);                    \
+}
+#else
+#define NEON_GVEC_QSHL_B(name, type, sign, round) NEON_GVEC_VOP2_ENV(name, type)
+#endif
+
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_bhs(src1, (int8_t)src2, 8, false, env->vfp.qc))
 NEON_VOP_ENV(qshl_u8, neon_u8, 4)
-NEON_GVEC_VOP2_ENV(neon_uqshl_b, uint8_t)
+NEON_GVEC_QSHL_B(neon_uqshl_b, uint8_t, false, false)
 NEON_GVEC_VOP2i_ENV(neon_uqshli_b, uint8_t)
 #undef NEON_FN
 
@@ -349,7 +441,7 @@ uint64_t HELPER(neon_qshl_u64)(CPUARMState *env, uint64_t val, uint64_t shift)
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_bhs(src1, (int8_t)src2, 8, false, env->vfp.qc))
 NEON_VOP_ENV(qshl_s8, neon_s8, 4)
-NEON_GVEC_VOP2_ENV(neon_sqshl_b, int8_t)
+NEON_GVEC_QSHL_B(neon_sqshl_b, int8_t, true, false)
 NEON_GVEC_VOP2i_ENV(neon_sqshli_b, int8_t)
 #undef NEON_FN
 
@@ -417,7 +509,7 @@ NEON_GVEC_VOP2i_ENV(neon_sqshlui_d, int64_t)
 #define NEON_FN(dest, src1, src2) \
     (dest = do_uqrshl_bhs(src1, (int8_t)src2, 8, true, env->vfp.qc))
 NEON_VOP_ENV(qrshl_u8, neon_u8, 4)
-NEON_GVEC_VOP2_ENV(neon_uqrshl_b, uint8_t)
+NEON_GVEC_QSHL_B(neon_uqrshl_b, uint8_t, false, true)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -449,7 +541,7 @@ uint64_t HELPER(neon_qrshl_u64)(CPUARMState *env, uint64_t val, uint64_t shift)
 #define NEON_FN(dest, src1, src2) \
     (dest = do_sqrshl_bhs(src1, (int8_t)src2, 8, true, env->vfp.qc))
 NEON_VOP_ENV(qrshl_s8, neon_s8, 4)
-NEON_GVEC_VOP2_ENV(neon_sqrshl_b, int8_t)
+NEON_GVEC_QSHL_B(neon_sqrshl_b, int8_t, true, true)
 #undef NEON_FN
 
 #define NEON_FN(dest, src1, src2) \
@@ -477,6 +569,8 @@ uint64_t HELPER(neon_qrshl_s64)(CPUARMState *env, uint64_t val, uint64_t shift)
 {
     return do_sqrshl_d(val, (int8_t)shift, true, env->vfp.qc);
 }
+
+#undef NEON_GVEC_QSHL_B
 
 uint32_t HELPER(neon_add_u8)(uint32_t a, uint32_t b)
 {
@@ -646,80 +740,71 @@ uint32_t HELPER(neon_narrow_round_high_u16)(uint64_t x)
     return ((x >> 16) & 0xffff) | ((x >> 32) & 0xffff0000);
 }
 
-/* Only the low 32-bits of output are significant. */
-uint64_t HELPER(neon_unarrow_sat8)(CPUARMState *env, uint64_t x)
+/* Only the low 32 bits of the result are significant. */
+static inline uint64_t QEMU_ALWAYS_INLINE
+neon_narrow_sat8(CPUARMState *env, uint64_t x, bool src_signed, bool dst_signed)
 {
-    uint16_t s;
-    uint8_t d;
-    uint32_t res = 0;
-#define SAT8(n) \
-    s = x >> n; \
-    if (s & 0x8000) { \
-        SET_QC(); \
-    } else { \
-        if (s > 0xff) { \
-            d = 0xff; \
-            SET_QC(); \
-        } else  { \
-            d = s; \
-        } \
-        res |= (uint32_t)d << (n / 2); \
+    /*
+     * For unsigned output, bits 15:8 must be zero even for signed input.
+     * For signed output, bits 15:8 must all be copies of bit 7.
+     */
+    uint64_t overflow = dst_signed ? x ^ (x << 1) : x;
+
+    if (overflow & 0xff00ff00ff00ff00ull) {
+        SET_QC();
     }
 
-    SAT8(0);
-    SAT8(16);
-    SAT8(32);
-    SAT8(48);
-#undef SAT8
-    return res;
+#if defined(__x86_64__) && defined(__SSE2__)
+    __m128i v = _mm_cvtsi64_si128(x);
+
+    if (!src_signed) {
+        /* PACKUSWB interprets its input as signed. Clamp before packing. */
+        v = _mm_sub_epi16(v, _mm_subs_epu16(v, _mm_set1_epi16(255)));
+    }
+    v = dst_signed ? _mm_packs_epi16(v, v) : _mm_packus_epi16(v, v);
+    return (uint32_t)_mm_cvtsi128_si32(v);
+#elif defined(HAVE_A64_NEON)
+    uint16x4_t v = vcreate_u16(x);
+    uint8x8_t bytes;
+
+    if (src_signed) {
+        int16x4_t s = vreinterpret_s16_u16(v);
+
+        s = vmax_s16(s, vdup_n_s16(dst_signed ? INT8_MIN : 0));
+        s = vmin_s16(s, vdup_n_s16(dst_signed ? INT8_MAX : UINT8_MAX));
+        v = vreinterpret_u16_s16(s);
+    } else {
+        v = vmin_u16(v, vdup_n_u16(UINT8_MAX));
+    }
+    bytes = vreinterpret_u8_u16(v);
+    return vget_lane_u32(vreinterpret_u32_u8(vuzp1_u8(bytes, bytes)), 0);
+#else
+    uint32_t result = 0;
+
+    for (int i = 0; i < 4; i++) {
+        int v = src_signed ? (int16_t)x : (uint16_t)x;
+        uint8_t byte = dst_signed ? do_ssat_b(v) : do_usat_b(v);
+
+        result |= (uint32_t)byte << (i * 8);
+        x >>= 16;
+    }
+    return result;
+#endif
 }
 
-/* Only the low 32-bits of output are significant. */
+uint64_t HELPER(neon_unarrow_sat8)(CPUARMState *env, uint64_t x)
+{
+    return neon_narrow_sat8(env, x, true, false);
+}
+
 uint64_t HELPER(neon_narrow_sat_u8)(CPUARMState *env, uint64_t x)
 {
-    uint16_t s;
-    uint8_t d;
-    uint32_t res = 0;
-#define SAT8(n) \
-    s = x >> n; \
-    if (s > 0xff) { \
-        d = 0xff; \
-        SET_QC(); \
-    } else  { \
-        d = s; \
-    } \
-    res |= (uint32_t)d << (n / 2);
-
-    SAT8(0);
-    SAT8(16);
-    SAT8(32);
-    SAT8(48);
-#undef SAT8
-    return res;
+    return neon_narrow_sat8(env, x, false, false);
 }
 
-/* Only the low 32-bits of output are significant. */
 uint64_t HELPER(neon_narrow_sat_s8)(CPUARMState *env, uint64_t x)
 {
-    int16_t s;
-    uint8_t d;
-    uint32_t res = 0;
-#define SAT8(n) \
-    s = x >> n; \
-    if (s != (int8_t)s) { \
-        d = (s >> 15) ^ 0x7f; \
-        SET_QC(); \
-    } else  { \
-        d = s; \
-    } \
-    res |= (uint32_t)d << (n / 2);
-
-    SAT8(0);
-    SAT8(16);
-    SAT8(32);
-    SAT8(48);
-#undef SAT8
-    return res;
+    return neon_narrow_sat8(env, x, true, true);
 }
 
 /* Only the low 32-bits of output are significant. */
