@@ -2936,18 +2936,20 @@ static void tcg_reg_alloc_start(TCGContext *s)
 {
     int i, n;
 
-    for (i = 0, n = s->nb_temps; i < n; i++) {
+    /* Globals have permanent homes. Only locals need frame allocation. */
+    for (i = 0; i < s->nb_globals; i++) {
+        TCGTemp *ts = &s->temps[i];
+
+        tcg_debug_assert(ts->kind == TEMP_FIXED || ts->kind == TEMP_GLOBAL);
+        ts->val_type = ts->kind == TEMP_FIXED ? TEMP_VAL_REG : TEMP_VAL_MEM;
+    }
+    for (n = s->nb_temps; i < n; i++) {
         TCGTemp *ts = &s->temps[i];
         TCGTempVal val = TEMP_VAL_MEM;
 
         switch (ts->kind) {
         case TEMP_CONST:
             val = TEMP_VAL_CONST;
-            break;
-        case TEMP_FIXED:
-            val = TEMP_VAL_REG;
-            break;
-        case TEMP_GLOBAL:
             break;
         case TEMP_EBB:
             val = TEMP_VAL_DEAD;
@@ -4931,61 +4933,56 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
                             TCGRegSet allocated_regs,
                             TCGRegSet preferred_regs, bool rev)
 {
-    int i, j, f, n = ARRAY_SIZE(tcg_target_reg_alloc_order);
-    TCGRegSet reg_ct[2];
-    const int *order;
+    const int *order = rev ? indirect_reg_alloc_order
+                           : tcg_target_reg_alloc_order;
+    const int n = ARRAY_SIZE(tcg_target_reg_alloc_order);
+    TCGRegSet regs = required_regs & ~allocated_regs;
+    TCGRegSet pref = regs & preferred_regs;
+    TCGRegSet set = pref ? pref : regs;
 
-    reg_ct[1] = required_regs & ~allocated_regs;
-    tcg_debug_assert(reg_ct[1] != 0);
-    reg_ct[0] = reg_ct[1] & preferred_regs;
+    tcg_debug_assert(regs != 0);
 
-    /* Skip the preferred_regs option if it cannot be satisfied,
-       or if the preference made no difference.  */
-    f = reg_ct[0] == 0 || reg_ct[0] == reg_ct[1];
-
-    order = rev ? indirect_reg_alloc_order : tcg_target_reg_alloc_order;
-
-    /* Try free registers, preferences first.  */
-    for (j = f; j < 2; j++) {
-        TCGRegSet set = reg_ct[j];
-
+    /* Retry with all candidates only if the preference narrowed the set. */
+    for (;;) {
         if (tcg_regset_single(set)) {
-            /* One register in the set.  */
             TCGReg reg = tcg_regset_first(set);
-            if (s->reg_to_temp[reg] == NULL) {
+            if (!s->reg_to_temp[reg]) {
                 return reg;
             }
         } else {
-            for (i = 0; i < n; i++) {
+            for (int i = 0; i < n; i++) {
                 TCGReg reg = order[i];
-                if (s->reg_to_temp[reg] == NULL &&
-                    tcg_regset_test_reg(set, reg)) {
+                if (!s->reg_to_temp[reg] && tcg_regset_test_reg(set, reg)) {
                     return reg;
                 }
             }
         }
+        if (set == regs) {
+            break;
+        }
+        set = regs;
     }
 
-    /* We must spill something.  */
-    for (j = f; j < 2; j++) {
-        TCGRegSet set = reg_ct[j];
-
+    /* No register is free. Spill in the same order. */
+    set = pref ? pref : regs;
+    for (;;) {
         if (tcg_regset_single(set)) {
-            /* One register in the set.  */
             TCGReg reg = tcg_regset_first(set);
             tcg_reg_free(s, reg, allocated_regs);
             return reg;
-        } else {
-            for (i = 0; i < n; i++) {
-                TCGReg reg = order[i];
-                if (tcg_regset_test_reg(set, reg)) {
-                    tcg_reg_free(s, reg, allocated_regs);
-                    return reg;
-                }
+        }
+        for (int i = 0; i < n; i++) {
+            TCGReg reg = order[i];
+            if (tcg_regset_test_reg(set, reg)) {
+                tcg_reg_free(s, reg, allocated_regs);
+                return reg;
             }
         }
+        if (set == regs) {
+            break;
+        }
+        set = regs;
     }
-
     assert_not_reached();
 }
 
@@ -5145,7 +5142,7 @@ static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
             tcg_debug_assert(ts->val_type == TEMP_VAL_CONST);
             break;
         default:
-            assert_not_reached();
+            tcg_debug_assert_not_reached();
         }
     }
 
@@ -5176,7 +5173,7 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, TCGRegSet allocated_regs)
         case TEMP_CONST:
             break;
         default:
-            assert_not_reached();
+            tcg_debug_assert_not_reached();
         }
     }
 }
@@ -5578,10 +5575,16 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
                 }
             }
             if (!allocate_new_reg) {
-                temp_load(s, ts, i_required_regs, i_allocated_regs,
-                          i_preferred_regs);
-                reg = ts->reg;
-                allocate_new_reg = !tcg_regset_test_reg(i_required_regs, reg);
+                if (ts->val_type == TEMP_VAL_REG) {
+                    allocate_new_reg =
+                        !tcg_regset_test_reg(i_required_regs, reg);
+                } else {
+                    temp_load(s, ts, i_required_regs, i_allocated_regs,
+                              i_preferred_regs);
+                    reg = ts->reg;
+                    tcg_debug_assert(tcg_regset_test_reg(i_required_regs,
+                                                         reg));
+                }
             }
             if (allocate_new_reg) {
                 /*
