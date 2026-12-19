@@ -3887,63 +3887,75 @@ static inline HostVector tblx_neon(CPUARMState *env, unsigned rn,
     return tbx ? vqtbx4q_u8(dest, t, idx) : vqtbl4q_u8(t, idx);
 }
 #elif defined(HAVE_X86_SSE2)
-static HostVector __attribute__((target("ssse3")))
-tblx_ssse3(CPUARMState *env, unsigned rn, unsigned len, HostVector idx,
-           HostVector dest, bool tbx)
+static inline __m128i __attribute__((target("ssse3")))
+tbl_part(CPUARMState *env, unsigned rn, unsigned part, __m128i idx)
 {
-    __m128i result = _mm_setzero_si128();
+    __m128i table = load_vec(aa64_vfp_qreg(env, (rn + part) & 31), false);
+    /*
+     * Wrap subtraction maps this register to 0..15. Saturating
+     * addition preserves the low nibble there and sets bit 7 for
+     * every other index, including 128..255 and wrapped negatives.
+     */
+    __m128i local = _mm_sub_epi8(idx, _mm_set1_epi8(part * 16));
+    __m128i ctrl = _mm_adds_epu8(local, _mm_set1_epi8(0x70));
 
-    for (unsigned offset = 0; offset < len; offset += 16) {
-        __m128i table = load_vec(aa64_vfp_qreg(env, rn), false);
-        /*
-         * Wrap subtraction maps this register to 0..15. Saturating
-         * addition preserves the low nibble there and sets bit 7 for
-         * every other index, including 128..255 and wrapped negatives.
-         */
-        __m128i local = _mm_sub_epi8(idx, _mm_set1_epi8(offset));
-        __m128i ctrl = _mm_adds_epu8(local, _mm_set1_epi8(0x70));
+    return _mm_shuffle_epi8(table, ctrl);
+}
 
-        result = _mm_or_si128(result, _mm_shuffle_epi8(table, ctrl));
-        rn = (rn + 1) & 31;
+static void __attribute__((target("ssse3")))
+tblx_ssse3(void *vd, void *vm, CPUARMState *env, uint32_t desc)
+{
+    unsigned rn = extract32(desc, SIMD_DATA_SHIFT, 5);
+    unsigned len = desc >> (SIMD_DATA_SHIFT + 6);
+    intptr_t size = simd_oprsz(desc);
+    bool half = size == 8;
+    __m128i idx = load_vec(vm, half);
+    __m128i result = tbl_part(env, rn, 0, idx);
+
+    /* Constant offsets avoid a second PSHUFB to broadcast each offset. */
+    if (len >= 32) {
+        result = _mm_or_si128(result, tbl_part(env, rn, 1, idx));
     }
-    if (tbx) {
+    if (len >= 48) {
+        result = _mm_or_si128(result, tbl_part(env, rn, 2, idx));
+    }
+    if (len == 64) {
+        result = _mm_or_si128(result, tbl_part(env, rn, 3, idx));
+    }
+    if (extract32(desc, SIMD_DATA_SHIFT + 5, 1)) {
         __m128i excess = _mm_subs_epu8(idx, _mm_set1_epi8(len - 1));
         __m128i valid = _mm_cmpeq_epi8(excess, _mm_setzero_si128());
+        __m128i keep = _mm_andnot_si128(valid, load_vec(vd, half));
 
-        result = _mm_or_si128(result, _mm_andnot_si128(valid, dest));
+        result = _mm_or_si128(result, keep);
     }
-    return result;
+    store_vec(vd, result, half);
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 #endif
 
 void HELPER(simd_tblx)(void *vd, void *vm, CPUARMState *env, uint32_t desc)
 {
+#ifdef HAVE_X86_SSE2
+    if (__builtin_cpu_supports("ssse3")) {
+        tblx_ssse3(vd, vm, env, desc);
+        return;
+    }
+#endif
     size_t oprsz = simd_oprsz(desc);
     uint32_t rn = extract32(desc, SIMD_DATA_SHIFT, 5);
     bool is_tbx = extract32(desc, SIMD_DATA_SHIFT + 5, 1);
     uint32_t table_len = desc >> (SIMD_DATA_SHIFT + 6);
 
-#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
-#ifdef HAVE_X86_SSE2
-    if (__builtin_cpu_supports("ssse3"))
-#endif
-    {
-        bool half = oprsz == 8;
-        HostVector idx = load_vec(vm, half);
-        HostVector dest = is_tbx ? load_vec(vd, half) : (HostVector){ 0 };
-        HostVector r;
-
 #ifdef HAVE_A64_NEON
-        r = tblx_neon(env, rn, table_len, idx, dest, is_tbx);
+    bool half = oprsz == 8;
+    HostVector idx = load_vec(vm, half);
+    HostVector dest = is_tbx ? load_vec(vd, half) : (HostVector){ 0 };
+    HostVector r = tblx_neon(env, rn, table_len, idx, dest, is_tbx);
+
+    store_vec(vd, r, half);
+    clear_tail(vd, oprsz, simd_maxsz(desc));
 #else
-        r = tblx_ssse3(env, rn, table_len, idx, dest, is_tbx);
-#endif
-        store_vec(vd, r, half);
-        clear_tail(vd, oprsz, simd_maxsz(desc));
-        return;
-    }
-#endif
-#ifndef HAVE_A64_NEON
     const uint8_t *indices = vm;
     union {
         uint8_t b[16];
