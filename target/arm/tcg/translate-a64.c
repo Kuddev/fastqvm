@@ -1907,9 +1907,13 @@ static void a64_flush_nzcv(DisasContext *s)
         }
     }
     if (f->failed) {
-        TCGv_i32 bit = tcg_temp_new_i32();
+        TCGv_i32 bit = NULL;
 
-        tcg_gen_neg_i32(bit, f->failed);
+        /* Only a fallback carry of one needs the normalized bit. */
+        if (f->fallback & 2) {
+            bit = tcg_temp_new_i32();
+            tcg_gen_neg_i32(bit, f->failed);
+        }
         gen_ccmp_fallback(f->fallback, bit, f->failed);
     }
     f->kind = A64_NZCV_NONE;
@@ -12172,14 +12176,16 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
     return true;
 }
 
-/* T0 is !COND, T1 is its all-bits mask. T2 is only needed without ANDC. */
+/* T1 is the failure mask. T0 is the failure bit when fallback C is set. */
 static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 tcg_t0, TCGv_i32 tcg_t1)
 {
-    TCGv_i32 tcg_t2 = tcg_temp_new_i32();
-    bool has_andc;
+    TCGv_i32 tcg_t2 = NULL;
+    bool has_andc = tcg_op_supported(INDEX_op_andc, TCG_TYPE_I32, 0);
 
-    tcg_gen_subi_i32(tcg_t2, tcg_t0, 1);
-    has_andc = tcg_op_supported(INDEX_op_andc, TCG_TYPE_I32, 0);
+    if (!has_andc) {
+        tcg_t2 = tcg_temp_new_i32();
+        tcg_gen_not_i32(tcg_t2, tcg_t1);
+    }
     if (nzcv & 8) { /* N */
         tcg_gen_or_i32(cpu_NF, cpu_NF, tcg_t1);
     } else {
@@ -12196,7 +12202,8 @@ static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 tcg_t0, TCGv_i32 tcg_t1)
             tcg_gen_and_i32(cpu_ZF, cpu_ZF, tcg_t2);
         }
     } else {
-        tcg_gen_or_i32(cpu_ZF, cpu_ZF, tcg_t0);
+        /* Any nonzero ZF represents Z clear. */
+        tcg_gen_or_i32(cpu_ZF, cpu_ZF, tcg_t1);
     }
     if (nzcv & 2) { /* C */
         tcg_gen_or_i32(cpu_CF, cpu_CF, tcg_t0);
