@@ -10,6 +10,15 @@ typedef enum SinapisNeonPermute {
     SINAPIS_NEON_TRN,
 } SinapisNeonPermute;
 
+typedef enum SinapisNeonUnary {
+    SINAPIS_NEON_CNT,
+    SINAPIS_NEON_RBIT,
+    SINAPIS_NEON_CLZ,
+    SINAPIS_NEON_REV16,
+    SINAPIS_NEON_REV32,
+    SINAPIS_NEON_REV64,
+} SinapisNeonUnary;
+
 typedef enum SinapisNeonWide {
     SINAPIS_WIDE_SCALAR,
     SINAPIS_WIDE_ADD,
@@ -42,6 +51,13 @@ typedef enum SinapisNeonLevel {
     SINAPIS_NEON_NARROW,
 } SinapisNeonLevel;
 
+/* x86_blend_vec controls 0..255 select lanes. This extra control requests
+ * a rounded equal-weight blend of unsigned bytes or words. */
+#define SINAPIS_BLEND_AVG 0x100
+
+void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q);
+void sinapis_neon_unary(SinapisNeonUnary op, TCGArg rd, TCGArg rn,
+                        unsigned esz, bool q);
 bool sinapis_neon_available(SinapisNeonLevel required);
 void sinapis_neon_narrow(SinapisNeonNarrow op, TCGArg dst, TCGArg src,
                          TCGArg qc, unsigned esz, unsigned shift, bool round);

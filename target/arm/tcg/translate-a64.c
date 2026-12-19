@@ -615,18 +615,12 @@ static void gen_goto_tb_checked(DisasContext *s, int n)
 }
 
 /*
- * vphone-linux: an indirect branch's TB lookup, inline. The jump cache entry
- * for cpu_pc is checked in the generated code against this TB's own flags,
- * cs_base and cflags (a BR/BLR/RET changes none of them once BTI is off) and
- * the cache's generation; a hit jumps straight to its code, anything else
- * takes helper_lookup_tb_ptr as before. This skips the helper call and its
- * recomputation of the CPU state (arm_get_tb_cpu_state, curr_cflags) for
- * most returns. VPHONE_INLINE_LOOKUP: 0 off, 1 this inline check, 2 (the
- * default) the same check in helper_vphone_lookup_fast, a third of the code.
+ * VPHONE_INLINE_LOOKUP: 0 uses generic lookup. Both 1 and 2 (default)
+ * check the per-CPU jump cache in C, including bucket generations.
  */
 static int vphone_inline_lookup(void)
 {
-    static int mode = -1;
+    static __thread int mode = -1;
 
     if (unlikely(mode < 0)) {
         const char *e = getenv("VPHONE_INLINE_LOOKUP");
@@ -644,19 +638,20 @@ static int vphone_inline_lookup(void)
  */
 static bool vphone_ras(DisasContext *s)
 {
-    static int mode = -1;
+    static __thread int mode = -1;
 
     if (unlikely(mode < 0)) {
         const char *e = getenv("VPHONE_RAS");
         mode = e && *e ? atoi(e) : 1;
     }
     return mode && vphone_inline_lookup() >= 1 &&
-           (tb_cflags(s->base.tb) & CF_PCREL) && !s->ss_active;
+           (tb_cflags(s->base.tb) & CF_PCREL) && !s->ss_active &&
+           !dc_isar_feature(aa64_bti, s);
 }
 
 static bool vphone_ras_stats_on(void)
 {
-    static int on = -1;
+    static __thread int on = -1;
 
     if (unlikely(on < 0)) {
         const char *e = getenv("VPHONE_RAS_STATS");
@@ -752,6 +747,16 @@ static void vphone_gen_check_keys(TranslationBlock *tb, TCGv_ptr rtb,
     tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
 }
 
+static bool vphone_ibc_2way(void)
+{
+    static __thread int on = -1;
+
+    if (unlikely(on < 0)) {
+        on = g_strcmp0(g_getenv("FASTQVM_IBC_2WAY"), "0") != 0;
+    }
+    return on;
+}
+
 /*
  * A return: pop the top entry when it is for this target,
  * with a valid TB of this TB's flags, cs_base and cflags (a return changes
@@ -770,7 +775,21 @@ static void vphone_gen_ras_ret(DisasContext *s)
     e = vphone_gen_ras_entry(jc, top);
 
     tcg_gen_ld_i64(t, e, VPHONE_RAS_E(pc));
-    tcg_gen_brcond_i64(TCG_COND_NE, t, cpu_pc, miss);
+    if (vphone_ibc_2way()) {
+        TCGLabel *check = gen_new_label();
+
+        /* A non-local return can skip one frame. Only inspect the live
+         * prefix and commit the pop after the same TB checks as usual. */
+        tcg_gen_brcond_i64(TCG_COND_EQ, t, cpu_pc, check);
+        tcg_gen_brcondi_i64(TCG_COND_LEU, top, sizeof(VphoneRasEntry), miss);
+        tcg_gen_subi_i64(top, top, sizeof(VphoneRasEntry));
+        tcg_gen_addi_ptr(e, e, -(intptr_t)sizeof(VphoneRasEntry));
+        tcg_gen_ld_i64(t, e, VPHONE_RAS_E(pc));
+        tcg_gen_brcond_i64(TCG_COND_NE, t, cpu_pc, miss);
+        gen_set_label(check);
+    } else {
+        tcg_gen_brcond_i64(TCG_COND_NE, t, cpu_pc, miss);
+    }
     rtb = tcg_temp_new_ptr();
     tcg_gen_ld_ptr(rtb, e, VPHONE_RAS_E(tb));
     tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
@@ -792,8 +811,9 @@ static void vphone_gen_ras_ret(DisasContext *s)
 
 /*
  * vphone-linux: an indirect-branch cache per branch site. A TB that ends in
- * BR, BLR, BRAA, BLRAA, BRAAZ, BLRAAZ (and the B-key forms) keeps the TB its
- * branch last went to (tb->vphone_ibr_tb). The branch enters that TB
+ * BR, BLR or an authenticated variant keeps up to two destinations. The
+ * first is tb->vphone_ibr_tb. An unused last side exit can hold a second
+ * prediction without touching the call's return slot. Enter a predicted TB
  * directly when it is still right for the target, checked here in the
  * generated code without the jump cache, whose entry for the target is
  * usually a cache miss (40% of helper_vphone_lookup_fast's time):
@@ -814,13 +834,18 @@ static void vphone_gen_ras_ret(DisasContext *s)
  */
 static bool vphone_ibc(DisasContext *s)
 {
-    static int mode = -1;
+    static __thread int mode = -1;
 
     if (unlikely(mode < 0)) {
         const char *e = getenv("VPHONE_IBC");
         mode = e && *e ? atoi(e) : 1;
     }
     switch (s->vphone_lookup_reason) {
+    case 3: case 6: /* RET and RETA when the RAS is disabled. */
+        if (!vphone_ibc_2way()) {
+            return false;
+        }
+        break;
     case 1: case 2: case 4: case 5: case 7: case 8:
         break;
     default:
@@ -833,7 +858,7 @@ static bool vphone_ibc(DisasContext *s)
 
 static bool vphone_ibc_stats_on(void)
 {
-    static int on = -1;
+    static __thread int on = -1;
 
     if (unlikely(on < 0)) {
         const char *e = getenv("VPHONE_IBC_STATS");
@@ -880,16 +905,29 @@ static void vphone_gen_ibc_candidate(TCGv_ptr candidate, TCGv_ptr slot)
     tcg_gen_ld_ptr(candidate, slot, offsetof(CPUJumpCache, array[0].tb));
 }
 
-/* Emit the checks in both paths. Joining them before the checks forces
+typedef enum VphoneIbcProbe {
+    VPHONE_IBC_FIRST,
+    VPHONE_IBC_SECOND,
+    VPHONE_IBC_JCACHE,
+} VphoneIbcProbe;
+
+/* Emit the checks in each path. Joining them before the checks forces
  * the common single-target case to spill and reload its TB pointer. */
 static void vphone_gen_ibc_target(TranslationBlock *tb, TCGv_ptr rtb,
-                                   uint32_t cflags, TCGLabel *miss)
+                                   uint32_t cflags, TCGLabel *miss,
+                                   VphoneIbcProbe probe)
 {
     TCGv_ptr code = tcg_temp_new_ptr();
 
     vphone_gen_check_keys(tb, rtb, cflags, miss);
     if (vphone_ibc_stats_on()) {
-        tcg_gen_vphone_ibc_hit();
+        if (probe == VPHONE_IBC_FIRST) {
+            tcg_gen_vphone_ibc_hit();
+        } else {
+            bool jcache = probe == VPHONE_IBC_JCACHE;
+
+            gen_helper_vphone_ibc_alt_hit(tcg_constant_i32(jcache));
+        }
     }
     tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
     tcg_gen_goto_ptr(code);
@@ -906,7 +944,9 @@ static void vphone_gen_ibc(DisasContext *s)
     TCGv_ptr rtb = tcg_temp_new_ptr();
     TCGv_ptr table = tcg_temp_new_ptr();
     TCGv_ptr entry = tcg_temp_new_ptr();
+    bool two_way = vphone_ibc_2way() && s->vphone_nside < TB_JMP_SIDE_SLOTS;
     TCGLabel *other = vphone_ibc_jcache() ? gen_new_label() : miss;
+    TCGLabel *second = two_way ? gen_new_label() : other;
     TCGv_i64 t = tcg_temp_new_i64();
     TCGv_i64 t2 = tcg_temp_new_i64();
     TCGv_i64 host = tcg_temp_new_i64();
@@ -929,8 +969,21 @@ static void vphone_gen_ibc(DisasContext *s)
     tcg_gen_ld_i64(t, entry, offsetof(CPUTLBEntry, addend));
     tcg_gen_add_i64(host, t, cpu_pc);
     tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
-    tcg_gen_brcond_i64(TCG_COND_NE, host, t2, other);
-    vphone_gen_ibc_target(tb, rtb, cflags, miss);
+    tcg_gen_brcond_i64(TCG_COND_NE, host, t2, second);
+    vphone_gen_ibc_target(tb, rtb, cflags, miss, VPHONE_IBC_FIRST);
+
+    if (two_way) {
+        uintptr_t *slot = &tb->vphone_jmp_host[TB_JMP_SLOTS - 1];
+
+        /* Reuse the same fetch translation. Train an empty way immediately,
+         * even when the per-CPU jump cache already knows this destination. */
+        gen_set_label(second);
+        tcg_gen_ld_ptr(rtb, tcg_constant_ptr(slot), 0);
+        tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
+        tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
+        tcg_gen_brcond_i64(TCG_COND_NE, host, t2, other);
+        vphone_gen_ibc_target(tb, rtb, cflags, miss, VPHONE_IBC_SECOND);
+    }
 
     if (other != miss) {
         TCGv_ptr jc, slot = tcg_temp_new_ptr();
@@ -940,7 +993,7 @@ static void vphone_gen_ibc(DisasContext *s)
 
         gen_set_label(other);
         /* A polymorphic site need not overwrite another vCPU's prediction.
-         * Use the per-CPU jump cache only as a second TB prediction. Never
+         * Use the per-CPU jump cache only as a fallback prediction. Never
          * take an unchecked tc_ptr from it: even a stale entry must match
          * the live code TLB translation and all keys, including CF_PCREL.
          * Two-page TBs have no vphone_host. */
@@ -953,11 +1006,18 @@ static void vphone_gen_ibc(DisasContext *s)
         tcg_gen_ld_i64(predicted, candidate,
                        offsetof(TranslationBlock, vphone_host));
         tcg_gen_brcond_i64(TCG_COND_NE, host, predicted, miss);
-        vphone_gen_ibc_target(tb, candidate, cflags, miss);
+        vphone_gen_ibc_target(tb, candidate, cflags, miss, VPHONE_IBC_JCACHE);
     }
 
     gen_set_label(miss);
-    tcg_gen_vphone_ibc_miss(cpu_pc, tb);
+    if (two_way) {
+        TCGv_ptr code = tcg_temp_new_ptr();
+
+        gen_helper_vphone_ibc_miss2(code, tcg_env, cpu_pc, tcg_constant_ptr(tb));
+        tcg_gen_goto_ptr(code);
+    } else {
+        tcg_gen_vphone_ibc_miss(cpu_pc, tb);
+    }
 }
 
 /*
@@ -968,19 +1028,15 @@ static void vphone_gen_ibc(DisasContext *s)
 static void vphone_gen_lookup_and_goto(DisasContext *s)
 {
     TranslationBlock *tb = s->base.tb;
-    TCGLabel *slow;
-    TCGv_i64 h, t;
-    TCGv_ptr jc, e;
-    TCGv_i32 w;
 
-    if (!vphone_inline_lookup() || (tb_cflags(tb) & CF_NO_GOTO_PTR)) {
+    /* BTI can change BTYPE. One-shot cflags and breakpoints must also
+     * go through the current CPU state instead of inheriting source keys. */
+    if (vphone_inline_lookup() < 1 || dc_isar_feature(aa64_bti, s) ||
+        (tb_cflags(tb) & (CF_NO_GOTO_PTR | CF_BP_PAGE | CF_NOIRQ |
+                          CF_COUNT_MASK | CF_SINGLE_STEP))) {
         tcg_gen_lookup_and_goto_ptr();
         return;
     }
-    /*
-     * vphone-linux: the jump cache's bucket generations (tb-jmp-cache.h) are
-     * checked in the helper only: the inline check (1) takes the helper too.
-     */
     if (s->vphone_ras_ret && vphone_ras(s)) {
 #ifdef SINAPIS_RAS_X64
         if (sinapis_ras_x64) {
@@ -996,56 +1052,8 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
         vphone_gen_ibc(s);
         return;
     }
-    if (vphone_inline_lookup() >= 1) {
-        tcg_gen_vphone_lookup_fast(cpu_pc, tb->cs_base, tb->flags,
-                                   tb_cflags(tb) & ~CF_INVALID);
-        return;
-    }
-    slow = gen_new_label();
-    h = tcg_temp_new_i64();
-    t = tcg_temp_new_i64();
-    vphone_gen_jc_offset(h, cpu_pc);
-    jc = tcg_temp_new_ptr();
-    tcg_gen_ld_ptr(jc, tcg_env,
-                   offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState));
-    e = tcg_temp_new_ptr();
-    tcg_gen_trunc_i64_ptr(e, h);
-    tcg_gen_add_ptr(e, e, jc);
-    tcg_gen_addi_ptr(e, e, offsetof(CPUJumpCache, array));
-
-    tcg_gen_ld_i64(t, (TCGv_ptr)e, offsetof(CPUJumpCache, array[0].tb) -
-                   offsetof(CPUJumpCache, array));
-    tcg_gen_brcondi_i64(TCG_COND_EQ, t, 0, slow);
-    tcg_gen_ld_i64(t, e, offsetof(CPUJumpCache, array[0].pc) -
-                   offsetof(CPUJumpCache, array));
-    tcg_gen_brcond_i64(TCG_COND_NE, t, cpu_pc, slow);
-    tcg_gen_ld_i64(t, e, offsetof(CPUJumpCache, array[0].cs_base) -
-                   offsetof(CPUJumpCache, array));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, slow);
-    w = tcg_temp_new_i32();
-    tcg_gen_ld_i32(w, e, offsetof(CPUJumpCache, array[0].flags) -
-                   offsetof(CPUJumpCache, array));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, slow);
-    tcg_gen_ld_i32(w, e, offsetof(CPUJumpCache, array[0].cflags) -
-                   offsetof(CPUJumpCache, array));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb_cflags(tb) & ~CF_INVALID, slow);
-    {
-        TCGv_i32 g = tcg_temp_new_i32();
-
-        tcg_gen_ld_i32(w, e, offsetof(CPUJumpCache, array[0].gen) -
-                       offsetof(CPUJumpCache, array));
-        tcg_gen_ld_i32(g, jc, offsetof(CPUJumpCache, gen));
-        tcg_gen_brcond_i32(TCG_COND_NE, w, g, slow);
-    }
-    {
-        TCGv_ptr code = tcg_temp_new_ptr();
-
-        tcg_gen_ld_ptr(code, e, offsetof(CPUJumpCache, array[0].tc_ptr) -
-                       offsetof(CPUJumpCache, array));
-        tcg_gen_goto_ptr(code);
-    }
-    gen_set_label(slow);
-    tcg_gen_lookup_and_goto_ptr();
+    tcg_gen_vphone_lookup_fast(cpu_pc, tb->cs_base, tb->flags,
+                               tb_cflags(tb) & ~CF_INVALID);
 }
 
 static inline bool use_goto_tb(DisasContext *s, uint64_t dest)
@@ -2544,12 +2552,13 @@ static bool trans_BR(DisasContext *s, arg_r *a)
     return true;
 }
 
-static bool trans_BLR(DisasContext *s, arg_r *a)
+static bool gen_blr(DisasContext *s, TCGv_i64 dst)
 {
-    s->vphone_lookup_reason = 2;
-    TCGv_i64 dst = cpu_reg(s, a->rn);
     TCGv_i64 lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
+
+    /* Authentication already returns a temporary. Only a live X30
+     * operand needs a copy before the link register is overwritten. */
+    if (dst == lr) {
         TCGv_i64 tmp = tcg_temp_new_i64();
         tcg_gen_mov_i64(tmp, dst);
         dst = tmp;
@@ -2561,6 +2570,12 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
     gen_a64_set_pc(s, dst);
     s->base.is_jmp = DISAS_JUMP;
     return true;
+}
+
+static bool trans_BLR(DisasContext *s, arg_r *a)
+{
+    s->vphone_lookup_reason = 2;
+    return gen_blr(s, cpu_reg(s, a->rn));
 }
 
 static bool trans_RET(DisasContext *s, arg_r *a)
@@ -2612,27 +2627,16 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
 
 static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
 {
+    TCGv_i64 dst;
+
     s->vphone_lookup_reason = 5;
-    TCGv_i64 dst, lr;
 
     if (!dc_isar_feature(aa64_pauth, s)) {
         return false;
     }
 
     dst = auth_branch_target(s, cpu_reg(s, a->rn), tcg_constant_i64(0), !a->m);
-    lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
-        TCGv_i64 tmp = tcg_temp_new_i64();
-        tcg_gen_mov_i64(tmp, dst);
-        dst = tmp;
-    }
-    gen_pc_plus_diff(s, lr, curr_insn_len(s));
-    vphone_gen_prefetch_ret(s, lr);
-    vphone_gen_ras_push(s, lr);
-    set_btype_for_blr(s);
-    gen_a64_set_pc(s, dst);
-    s->base.is_jmp = DISAS_JUMP;
-    return true;
+    return gen_blr(s, dst);
 }
 
 static bool trans_RETA(DisasContext *s, arg_reta *a)
@@ -2668,26 +2672,15 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
 
 static bool trans_BLRA(DisasContext *s, arg_bra *a)
 {
+    TCGv_i64 dst;
+
     s->vphone_lookup_reason = 8;
-    TCGv_i64 dst, lr;
 
     if (!dc_isar_feature(aa64_pauth, s)) {
         return false;
     }
     dst = auth_branch_target(s, cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm), !a->m);
-    lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
-        TCGv_i64 tmp = tcg_temp_new_i64();
-        tcg_gen_mov_i64(tmp, dst);
-        dst = tmp;
-    }
-    gen_pc_plus_diff(s, lr, curr_insn_len(s));
-    vphone_gen_prefetch_ret(s, lr);
-    vphone_gen_ras_push(s, lr);
-    set_btype_for_blr(s);
-    gen_a64_set_pc(s, dst);
-    s->base.is_jmp = DISAS_JUMP;
-    return true;
+    return gen_blr(s, dst);
 }
 
 static bool trans_ERET(DisasContext *s, arg_ERET *a)
@@ -3418,8 +3411,7 @@ static void gen_sysreg_undef(DisasContext *s, bool isread,
  * CNTPCTSS_EL0) are ARM_CP_IO, so each one took the BQL around its readfn and
  * ended the TB with an exit to the main loop. Outside icount neither is needed: the readfn reads
  * env and the virtual clock (a seqlock reader). VPHONE_FAST_CNT=1 reads them
- * through helper_vphone_cnt_read without the BQL and keeps the TB going;
- * 0 restores the generic path. The access check is unchanged.
+ * without the BQL and keeps the TB going. 0 restores the generic IO path.
  */
 static bool vphone_fast_cnt(DisasContext *s, const ARMCPRegInfo *ri, bool isread)
 {
@@ -3524,6 +3516,50 @@ static void vphone_gen_zva(DisasContext *s, TCGv_i64 va)
     for (int i = 0; i < len; i += 16) {
         tcg_gen_addi_i64(addr, base, i);
         tcg_gen_qemu_st_i128(z, addr, midx, MO_128 | MO_ATOM_NONE);
+    }
+}
+
+/*
+ * Called after cp_access_ok. Specialize only the architectural encodings
+ * whose remaining accessfn conditions are represented in this TB's key.
+ * Keep EL2 (including VHE), FGT and denied accesses on the exception path.
+ */
+static bool a64_sysreg_access_granted(DisasContext *s, const ARMCPRegInfo *ri,
+                                      bool isread)
+{
+    CPUARMTBFlags flags = arm_tbflags_from_tb(s->base.tb);
+    bool priv = s->current_el == 1;
+    unsigned cnt = EX_TBFLAG_A64(flags, EL0_CNT);
+
+    if (s->current_el > 1 || arm_dc_feature(s, ARM_FEATURE_EL2) ||
+        s->fgt_active || ri->orig_accessfn || ri->opaque) {
+        return false;
+    }
+    if (!isread) {
+        return (ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_DC_ZVA &&
+               (priv || EX_TBFLAG_A64(flags, EL0_DZE));
+    }
+    if (ri->opc0 != 3 || ri->opc1 != 3 || ri->crm != 0) {
+        return false;
+    }
+    if (ri->crn == 0 && ri->opc2 == 1 && (ri->type & ARM_CP_CONST)) {
+        return priv || EX_TBFLAG_A64(flags, EL0_UCT); /* CTR_EL0 */
+    }
+    if (ri->crn != 14) {
+        return false;
+    }
+    switch (ri->opc2) {
+    case 0: /* CNTFRQ_EL0 is readable if either counter is enabled. */
+        return ri->fieldoffset == offsetof(CPUARMState, cp15.c14_cntfrq) &&
+               (priv || cnt != 0);
+    case 1: case 5: /* CNTPCT_EL0, CNTPCTSS_EL0 */
+        return vphone_is_counter_read(ri) &&
+               (priv || (cnt & (1 << GTIMER_PHYS)));
+    case 2: case 6: /* CNTVCT_EL0, CNTVCTSS_EL0 */
+        return vphone_is_counter_read(ri) &&
+               (priv || (cnt & (1 << GTIMER_VIRT)));
+    default:
+        return false;
     }
 }
 
@@ -3639,9 +3675,7 @@ static void handle_sys(DisasContext *s, bool isread,
     }
 
     if ((ri->accessfn || (ri->fgt && s->fgt_active)) &&
-        !((ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_DC_ZVA && !isread &&
-          s->current_el == 1 && !arm_dc_feature(s, ARM_FEATURE_EL2) &&
-          !(ri->fgt && s->fgt_active) && vphone_inline_zva(s))) {
+        !a64_sysreg_access_granted(s, ri, isread)) {
         /* Emit code to perform further access permissions checks at
          * runtime; this may result in an exception.
          */
@@ -3819,11 +3853,29 @@ static void handle_sys(DisasContext *s, bool isread,
         tcg_debug_assert_not_reached();
     }
 
+    if (isread && ri->fgt == FGT_DCZID_EL0 && !s->fgt_active &&
+        !arm_dc_feature(s, ARM_FEATURE_EL2) && !ri->accessfn && ri->readfn &&
+        !(ri->type & ARM_CP_CONST) && s->current_el <= 1) {
+        /* DCZID.DZP reports whether DC ZVA would trap. Reading it is legal
+         * even with DZE clear. Block size is fixed by the CPU model. */
+        bool dzp = s->current_el == 0 &&
+                   !EX_TBFLAG_A64(arm_tbflags_from_tb(s->base.tb), EL0_DZE);
+
+        tcg_gen_movi_i64(cpu_reg(s, rt), s->dcz_blocksize | (dzp << 4));
+        return;
+    }
+
     if (vphone_fast_cnt(s, ri, isread)) {
         if (!tcg_ri) {
-            tcg_ri = gen_lookup_cp_reg(key);
+            /* vphone_is_counter_read accepts only gt_[virt_]cnt_read.
+             * Both ignore ri and have the vphone_cnt_read call ABI. Use
+             * the function address, never a translating CPU's cpreg entry. */
+            tcg_gen_call2(ri->readfn, &helper_info_vphone_cnt_read,
+                          tcgv_i64_temp(cpu_reg(s, rt)), tcgv_ptr_temp(tcg_env),
+                          tcgv_ptr_temp(tcg_constant_ptr(NULL)));
+        } else {
+            gen_helper_vphone_cnt_read(cpu_reg(s, rt), tcg_env, tcg_ri);
         }
-        gen_helper_vphone_cnt_read(cpu_reg(s, rt), tcg_env, tcg_ri);
         return;
     }
 
@@ -4395,33 +4447,41 @@ static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
                                  TCGv_i64 *clean_addr, TCGv_i64 *dirty_addr,
                                  uint64_t offset, bool is_store, MemOp mop)
 {
+    TCGv_i64 addr = cpu_reg_sp(s, a->rn);
+    bool tag_checked = a->w || a->rn != 31;
+
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
 
-    *dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
-    if (!a->p) {
-        tcg_gen_addi_i64(*dirty_addr, *dirty_addr, offset);
+    if (!a->p && offset) {
+        TCGv_i64 tmp = tcg_temp_new_i64();
+
+        tcg_gen_addi_i64(tmp, addr, offset);
+        addr = tmp;
+    } else if (!is_store && a->w && a->rn != 31 &&
+               (a->rn == a->rt || a->rn == a->rt2)) {
+        /* Preserve the original base for writeback over a load result. */
+        addr = read_cpu_reg_sp(s, a->rn, 1);
     }
 
-    *clean_addr = gen_mte_checkN(s, *dirty_addr, is_store,
-                                 (a->w || a->rn != 31), 2 << a->sz, mop);
+    /* Both addresses are read-only until the access has completed. */
+    *dirty_addr = addr;
+    *clean_addr = s->mte_active[0] && tag_checked
+        ? gen_mte_checkN(s, addr, is_store, true, 2 << a->sz, mop) : addr;
 }
 
 static void op_addr_ldstpair_post(DisasContext *s, arg_ldstpair *a,
                                   TCGv_i64 dirty_addr, uint64_t offset)
 {
     if (a->w) {
-        if (a->p) {
-            tcg_gen_addi_i64(dirty_addr, dirty_addr, offset);
-        }
-        tcg_gen_mov_i64(cpu_reg_sp(s, a->rn), dirty_addr);
+        tcg_gen_addi_i64(cpu_reg_sp(s, a->rn), dirty_addr, a->p ? offset : 0);
     }
 }
 
 static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
@@ -4468,7 +4528,7 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 
 static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
@@ -4522,8 +4582,8 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
 
 static bool trans_STP_v(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
-    TCGv_i64 clean_addr, dirty_addr;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
+    TCGv_i64 clean_addr, dirty_addr, next;
     MemOp mop;
 
     if (!fp_access_check(s)) {
@@ -4534,16 +4594,17 @@ static bool trans_STP_v(DisasContext *s, arg_ldstpair *a)
     mop = finalize_memop_asimd(s, a->sz);
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, true, mop);
     do_fp_st(s, a->rt, clean_addr, mop);
-    tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
-    do_fp_st(s, a->rt2, clean_addr, mop);
+    next = tcg_temp_new_i64();
+    tcg_gen_addi_i64(next, clean_addr, 1 << a->sz);
+    do_fp_st(s, a->rt2, next, mop);
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
     return true;
 }
 
 static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
-    TCGv_i64 clean_addr, dirty_addr;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
+    TCGv_i64 clean_addr, dirty_addr, next;
     MemOp mop;
 
     if (!fp_access_check(s)) {
@@ -4554,8 +4615,9 @@ static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
     mop = finalize_memop_asimd(s, a->sz);
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, false, mop);
     do_fp_ld(s, a->rt, clean_addr, mop);
-    tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
-    do_fp_ld(s, a->rt2, clean_addr, mop);
+    next = tcg_temp_new_i64();
+    tcg_gen_addi_i64(next, clean_addr, 1 << a->sz);
+    do_fp_ld(s, a->rt2, next, mop);
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
     return true;
 }
@@ -4563,7 +4625,7 @@ static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
 static bool trans_STGP(DisasContext *s, arg_ldstpair *a)
 {
     TCGv_i64 dirty_addr, tcg_rt, tcg_rt2;
-    uint64_t offset = a->imm << LOG2_TAG_GRANULE;
+    uint64_t offset = (uint64_t)a->imm << LOG2_TAG_GRANULE;
     MemOp mop;
     TCGv_i128 tmp;
 
@@ -7942,7 +8004,23 @@ TRANS(UHADD_v, do_gvec_fn3_no64, a, gen_gvec_uhadd)
 TRANS(SHSUB_v, do_gvec_fn3_no64, a, gen_gvec_shsub)
 TRANS(UHSUB_v, do_gvec_fn3_no64, a, gen_gvec_uhsub)
 TRANS(SRHADD_v, do_gvec_fn3_no64, a, gen_gvec_srhadd)
-TRANS(URHADD_v, do_gvec_fn3_no64, a, gen_gvec_urhadd)
+
+static bool trans_URHADD_v(DisasContext *s, arg_URHADD_v *a)
+{
+#ifdef SINAPIS_X64_NEON
+    if (a->esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        if (fp_access_check(s)) {
+            sinapis_neon_urhadd(vec_full_reg_offset(s, a->rd),
+                                vec_full_reg_offset(s, a->rn),
+                                vec_full_reg_offset(s, a->rm), a->esz, a->q);
+            clear_vec_high(s, a->q, a->rd);
+        }
+        return true;
+    }
+#endif
+    return do_gvec_fn3_no64(s, a, gen_gvec_urhadd);
+}
+
 TRANS(SMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smax)
 TRANS(UMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umax)
 TRANS(SMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smin)
@@ -12546,18 +12624,40 @@ static bool do_gvec_fn2(DisasContext *s, arg_qrr_e *a, GVecGen2Fn *fn)
     return true;
 }
 
+static bool do_neon_unary(DisasContext *s, arg_qrr_e *a, SinapisNeonUnary op,
+                          GVecGen2Fn *fallback)
+{
+    if (a->esz == MO_64) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if ((op != SINAPIS_NEON_CLZ || a->esz == MO_8) &&
+        sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_unary(op, vec_full_reg_offset(s, a->rd),
+                           vec_full_reg_offset(s, a->rn), a->esz, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn2(s, a->q, a->rd, a->rn, fallback, a->esz);
+    return true;
+}
+
 TRANS(ABS_v, do_gvec_fn2, a, tcg_gen_gvec_abs)
 TRANS(NEG_v, do_gvec_fn2, a, tcg_gen_gvec_neg)
 TRANS(NOT_v, do_gvec_fn2, a, tcg_gen_gvec_not)
-TRANS(CNT_v, do_gvec_fn2, a, gen_gvec_cnt)
-TRANS(RBIT_v, do_gvec_fn2, a, gen_gvec_rbit)
+TRANS(CNT_v, do_neon_unary, a, SINAPIS_NEON_CNT, gen_gvec_cnt)
+TRANS(RBIT_v, do_neon_unary, a, SINAPIS_NEON_RBIT, gen_gvec_rbit)
 TRANS(CMGT0_v, do_gvec_fn2, a, gen_gvec_cgt0)
 TRANS(CMGE0_v, do_gvec_fn2, a, gen_gvec_cge0)
 TRANS(CMLT0_v, do_gvec_fn2, a, gen_gvec_clt0)
 TRANS(CMLE0_v, do_gvec_fn2, a, gen_gvec_cle0)
 TRANS(CMEQ0_v, do_gvec_fn2, a, gen_gvec_ceq0)
-TRANS(REV16_v, do_gvec_fn2, a, gen_gvec_rev16)
-TRANS(REV32_v, do_gvec_fn2, a, gen_gvec_rev32)
+TRANS(REV16_v, do_neon_unary, a, SINAPIS_NEON_REV16, gen_gvec_rev16)
+TRANS(REV32_v, do_neon_unary, a, SINAPIS_NEON_REV32, gen_gvec_rev32)
 TRANS(URECPE_v, do_gvec_fn2, a, gen_gvec_urecpe)
 TRANS(URSQRTE_v, do_gvec_fn2, a, gen_gvec_ursqrte)
 
@@ -12573,8 +12673,8 @@ static bool do_gvec_fn2_bhs(DisasContext *s, arg_qrr_e *a, GVecGen2Fn *fn)
 }
 
 TRANS(CLS_v, do_gvec_fn2_bhs, a, gen_gvec_cls)
-TRANS(CLZ_v, do_gvec_fn2_bhs, a, gen_gvec_clz)
-TRANS(REV64_v, do_gvec_fn2_bhs, a, gen_gvec_rev64)
+TRANS(CLZ_v, do_neon_unary, a, SINAPIS_NEON_CLZ, gen_gvec_clz)
+TRANS(REV64_v, do_neon_unary, a, SINAPIS_NEON_REV64, gen_gvec_rev64)
 TRANS(SADDLP_v, do_gvec_fn2_bhs, a, gen_gvec_saddlp)
 TRANS(UADDLP_v, do_gvec_fn2_bhs, a, gen_gvec_uaddlp)
 TRANS(SADALP_v, do_gvec_fn2_bhs, a, gen_gvec_sadalp)
