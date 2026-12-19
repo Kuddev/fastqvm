@@ -28,6 +28,11 @@
 
 #include "vec-f32-fast.h"
 
+#ifdef __x86_64__
+#include "host/cpuinfo.h"
+#include <immintrin.h>
+#endif
+
 /*
  * Data for expanding active predicate bits to bytes, for byte elements.
  *
@@ -810,6 +815,49 @@ void HELPER(sve2_sqrdmulh_idx_d)(void *vd, void *vn, void *vm, uint32_t desc)
  * All elements are treated equally, no matter where they are.
  */
 
+#ifdef __x86_64__
+/*
+ * Split even and odd bytes in each halfword before PMADDWD. Its pair
+ * sums are 32 bits, avoiding the 16-bit saturation of PMADDUBSW.
+ */
+__attribute__((target("sse2")))
+static inline void dot_4b_sse2(void *vd, const void *vn, const void *vm,
+                              const void *va, intptr_t size,
+                              bool n_signed, bool m_signed)
+{
+    const __m128i mask = _mm_set1_epi16(0xff);
+
+    for (intptr_t i = 0; i < size; i += 16) {
+        __m128i n = _mm_loadu_si128(vn + i);
+        __m128i m = _mm_loadu_si128(vm + i);
+        __m128i a = _mm_loadu_si128(va + i);
+        __m128i n_even = n_signed ? _mm_srai_epi16(_mm_slli_epi16(n, 8), 8)
+                                 : _mm_and_si128(n, mask);
+        __m128i m_even = m_signed ? _mm_srai_epi16(_mm_slli_epi16(m, 8), 8)
+                                 : _mm_and_si128(m, mask);
+        __m128i n_odd = n_signed ? _mm_srai_epi16(n, 8) : _mm_srli_epi16(n, 8);
+        __m128i m_odd = m_signed ? _mm_srai_epi16(m, 8) : _mm_srli_epi16(m, 8);
+
+        a = _mm_add_epi32(a, _mm_madd_epi16(n_even, m_even));
+        a = _mm_add_epi32(a, _mm_madd_epi16(n_odd, m_odd));
+        _mm_storeu_si128(vd + i, a);
+    }
+}
+#endif
+
+static inline bool try_dot_4b(void *vd, const void *vn, const void *vm,
+                              const void *va, intptr_t size,
+                              bool n_signed, bool m_signed)
+{
+#ifdef __x86_64__
+    if (likely((size & 15) == 0 && (cpuinfo & CPUINFO_SSE2))) {
+        dot_4b_sse2(vd, vn, vm, va, size, n_signed, m_signed);
+        return true;
+    }
+#endif
+    return false;
+}
+
 #define DO_DOT(NAME, TYPED, TYPEN, TYPEM) \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
 {                                                                         \
@@ -817,6 +865,12 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
     TYPED *d = vd, *a = va;                                               \
     TYPEN *n = vn;                                                        \
     TYPEM *m = vm;                                                        \
+    if (sizeof(TYPEN) == 1 &&                                             \
+        try_dot_4b(vd, vn, vm, va, opr_sz,                                \
+                   TYPE_SIGNED(TYPEN), TYPE_SIGNED(TYPEM))) {             \
+        clear_tail(d, opr_sz, simd_maxsz(desc));                          \
+        return;                                                           \
+    }                                                                     \
     for (i = 0; i < opr_sz / sizeof(TYPED); ++i) {                        \
         d[i] = (a[i] +                                                    \
                 (TYPED)n[i * 4 + 0] * m[i * 4 + 0] +                      \
