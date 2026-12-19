@@ -905,7 +905,15 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
      * Leave both guarded returns and GL0 changes (including the shared
      * EL0 TLB flush) to the full path. Check before changing either SP.
      */
-    if (unlikely(!is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+    if (unlikely(cpu_isar_feature(aa64_rme, cpu) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 !QLIST_EMPTY(&cpu->pre_el_change_hooks) ||
+                 !QLIST_EMPTY(&cpu->el_change_hooks) ||
+                 !is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
                  (env->features & (BIT_ULL(ARM_FEATURE_M) |
                                    BIT_ULL(ARM_FEATURE_EL2) |
                                    BIT_ULL(ARM_FEATURE_EL3))) ||
@@ -914,19 +922,11 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
                   mode != PSTATE_MODE_EL1h) ||
                  ((env->gxf.gxf_status_el[0] |
                    env->gxf.gxf_status_el[1]) & 1) ||
-                 cpu_isar_feature(aa64_rme, cpu) ||
-                 cpu_isar_feature(aa64_sve, cpu) ||
-                 cpu_isar_feature(aa64_sme, cpu) ||
-                 cpu_isar_feature(aa64_mte, cpu) ||
-                 cpu_isar_feature(aa64_bti, cpu) ||
-                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
                  /* MDSCR_EL1.{SS,KDE,MDE} */
                  (env->cp15.mdscr_el1 & (BIT(0) | BIT(13) | BIT(15))) ||
                  cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
                  !QTAILQ_EMPTY(&cs->watchpoints) ||
-                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR) ||
-                 !QLIST_EMPTY(&cpu->pre_el_change_hooks) ||
-                 !QLIST_EMPTY(&cpu->el_change_hooks))) {
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR))) {
         exception_return_slow(env, new_pc);
         return;
     }
