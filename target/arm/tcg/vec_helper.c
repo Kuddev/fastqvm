@@ -3147,53 +3147,112 @@ DO_CMP0(gvec_cge0_h, int16_t, >=)
 
 #undef DO_CMP0
 
-#define DO_ABD(NAME, TYPE)                                      \
-void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)  \
-{                                                               \
-    intptr_t i, opr_sz = simd_oprsz(desc);                      \
-    TYPE *d = vd, *n = vn, *m = vm;                             \
-                                                                \
-    for (i = 0; i < opr_sz / sizeof(TYPE); ++i) {               \
-        d[i] = n[i] < m[i] ? m[i] - n[i] : n[i] - m[i];         \
-    }                                                           \
-    clear_tail(d, opr_sz, simd_maxsz(desc));                    \
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector abd_vec(HostVector n, HostVector m, HostVector a,
+                                 int bits, bool sign)
+{
+#ifdef HAVE_A64_NEON
+    switch (bits) {
+    case 8:
+        return sign ? (HostVector)vabaq_s8((int8x16_t)a, (int8x16_t)n,
+                                           (int8x16_t)m)
+                    : vabaq_u8(a, n, m);
+    case 16:
+        return sign ? (HostVector)vabaq_s16((int16x8_t)a, (int16x8_t)n,
+                                            (int16x8_t)m)
+                    : (HostVector)vabaq_u16((uint16x8_t)a, (uint16x8_t)n,
+                                            (uint16x8_t)m);
+    default:
+        return sign ? (HostVector)vabaq_s32((int32x4_t)a, (int32x4_t)n,
+                                            (int32x4_t)m)
+                    : (HostVector)vabaq_u32((uint32x4_t)a, (uint32x4_t)n,
+                                            (uint32x4_t)m);
+    }
+#else
+    __m128i diff, neg;
+
+    /* Bias both inputs into the domain of the host comparison. */
+    if (bits == 8) {
+        if (sign) {
+            n = _mm_xor_si128(n, _mm_set1_epi8(INT8_MIN));
+            m = _mm_xor_si128(m, _mm_set1_epi8(INT8_MIN));
+        }
+        diff = _mm_sub_epi8(_mm_max_epu8(n, m), _mm_min_epu8(n, m));
+        return _mm_add_epi8(a, diff);
+    }
+    if (bits == 16) {
+        if (!sign) {
+            n = _mm_xor_si128(n, _mm_set1_epi16(INT16_MIN));
+            m = _mm_xor_si128(m, _mm_set1_epi16(INT16_MIN));
+        }
+        diff = _mm_sub_epi16(_mm_max_epi16(n, m), _mm_min_epi16(n, m));
+        return _mm_add_epi16(a, diff);
+    }
+    if (!sign) {
+        n = _mm_xor_si128(n, _mm_set1_epi32(INT32_MIN));
+        m = _mm_xor_si128(m, _mm_set1_epi32(INT32_MIN));
+    }
+    neg = _mm_cmpgt_epi32(m, n);
+    diff = _mm_xor_si128(_mm_sub_epi32(n, m), neg);
+    return _mm_add_epi32(a, _mm_sub_epi32(diff, neg));
+#endif
 }
 
-DO_ABD(gvec_sabd_b, int8_t)
-DO_ABD(gvec_sabd_h, int16_t)
-DO_ABD(gvec_sabd_s, int32_t)
-DO_ABD(gvec_sabd_d, int64_t)
+static inline bool QEMU_ALWAYS_INLINE
+abd_blocks(void *vd, void *vn, void *vm, intptr_t size,
+           int bits, bool sign, bool acc)
+{
+    if (bits == 64) {
+        return false;
+    }
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        HostVector n = load_vec(vn + i, half);
+        HostVector m = load_vec(vm + i, half);
+        HostVector a = acc ? load_vec(vd + i, half) : (HostVector){ 0 };
 
-DO_ABD(gvec_uabd_b, uint8_t)
-DO_ABD(gvec_uabd_h, uint16_t)
-DO_ABD(gvec_uabd_s, uint32_t)
-DO_ABD(gvec_uabd_d, uint64_t)
+        store_vec(vd + i, abd_vec(n, m, a, bits, sign), half);
+    }
+    return true;
+}
+#else
+#define abd_blocks(...) false
+#endif
+
+#define DO_ABD(NAME, TYPE, ACC)                                            \
+void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)             \
+{                                                                          \
+    intptr_t size = simd_oprsz(desc);                                      \
+    TYPE *d = vd, *n = vn, *m = vm;                                        \
+                                                                           \
+    if (!abd_blocks(vd, vn, vm, size, sizeof(TYPE) * 8,                    \
+                    TYPE_SIGNED(TYPE), ACC)) {                             \
+        for (intptr_t i = 0; i < size / sizeof(TYPE); ++i) {               \
+            TYPE diff = n[i] < m[i] ? m[i] - n[i] : n[i] - m[i];           \
+            d[i] = ACC ? d[i] + diff : diff;                               \
+        }                                                                  \
+    }                                                                      \
+    clear_tail(d, size, simd_maxsz(desc));                                 \
+}
+
+DO_ABD(gvec_sabd_b, int8_t, false)
+DO_ABD(gvec_sabd_h, int16_t, false)
+DO_ABD(gvec_sabd_s, int32_t, false)
+DO_ABD(gvec_sabd_d, int64_t, false)
+DO_ABD(gvec_uabd_b, uint8_t, false)
+DO_ABD(gvec_uabd_h, uint16_t, false)
+DO_ABD(gvec_uabd_s, uint32_t, false)
+DO_ABD(gvec_uabd_d, uint64_t, false)
+DO_ABD(gvec_saba_b, int8_t, true)
+DO_ABD(gvec_saba_h, int16_t, true)
+DO_ABD(gvec_saba_s, int32_t, true)
+DO_ABD(gvec_saba_d, int64_t, true)
+DO_ABD(gvec_uaba_b, uint8_t, true)
+DO_ABD(gvec_uaba_h, uint16_t, true)
+DO_ABD(gvec_uaba_s, uint32_t, true)
+DO_ABD(gvec_uaba_d, uint64_t, true)
 
 #undef DO_ABD
-
-#define DO_ABA(NAME, TYPE)                                      \
-void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)  \
-{                                                               \
-    intptr_t i, opr_sz = simd_oprsz(desc);                      \
-    TYPE *d = vd, *n = vn, *m = vm;                             \
-                                                                \
-    for (i = 0; i < opr_sz / sizeof(TYPE); ++i) {               \
-        d[i] += n[i] < m[i] ? m[i] - n[i] : n[i] - m[i];        \
-    }                                                           \
-    clear_tail(d, opr_sz, simd_maxsz(desc));                    \
-}
-
-DO_ABA(gvec_saba_b, int8_t)
-DO_ABA(gvec_saba_h, int16_t)
-DO_ABA(gvec_saba_s, int32_t)
-DO_ABA(gvec_saba_d, int64_t)
-
-DO_ABA(gvec_uaba_b, uint8_t)
-DO_ABA(gvec_uaba_h, uint16_t)
-DO_ABA(gvec_uaba_s, uint32_t)
-DO_ABA(gvec_uaba_d, uint64_t)
-
-#undef DO_ABA
 
 #define DO_3OP_PAIR(NAME, FUNC, TYPE, H) \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
@@ -3247,13 +3306,135 @@ DO_3OP_PAIR(gvec_ah_fminp_d, helper_vfp_ah_mind, float64, )
 
 #undef DO_3OP_PAIR
 
-#define DO_3OP_PAIR(NAME, FUNC, TYPE, H) \
+/* Pairwise results concatenate all pairs of N, then all pairs of M. */
+#ifdef HAVE_X86_SSE2
+static inline void pair_split(__m128i n, __m128i m, int bits,
+                              __m128i *even, __m128i *odd)
+{
+    switch (bits) {
+    case 8:
+        *even = _mm_packus_epi16(_mm_and_si128(n, _mm_set1_epi16(255)),
+                                 _mm_and_si128(m, _mm_set1_epi16(255)));
+        *odd = _mm_packus_epi16(_mm_srli_epi16(n, 8), _mm_srli_epi16(m, 8));
+        break;
+    case 16:
+        *even = _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(n, 16), 16),
+                                _mm_srai_epi32(_mm_slli_epi32(m, 16), 16));
+        *odd = _mm_packs_epi32(_mm_srai_epi32(n, 16), _mm_srai_epi32(m, 16));
+        break;
+    case 32:
+        *even = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(n),
+                                                _mm_castsi128_ps(m), 0x88));
+        *odd = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(n),
+                                               _mm_castsi128_ps(m), 0xdd));
+        break;
+    default:
+        *even = _mm_unpacklo_epi64(n, m);
+        *odd = _mm_unpackhi_epi64(n, m);
+        break;
+    }
+}
+
+static inline __m128i __attribute__((target("sse4.1")))
+pair_minmax_s(__m128i x, __m128i y, bool sign, bool max)
+{
+    if (sign) {
+        return max ? _mm_max_epi32(x, y) : _mm_min_epi32(x, y);
+    }
+    return max ? _mm_max_epu32(x, y) : _mm_min_epu32(x, y);
+}
+
+enum PairOp { PAIR_ADD, PAIR_MAX, PAIR_MIN };
+
+static inline __m128i QEMU_ALWAYS_INLINE
+pair_sse2(__m128i n, __m128i m, int bits, bool sign, enum PairOp op)
+{
+    __m128i x, y, bias, r;
+    bool max = op == PAIR_MAX;
+
+    pair_split(n, m, bits, &x, &y);
+    if (op == PAIR_ADD) {
+        switch (bits) {
+        case 8:
+            return _mm_add_epi8(x, y);
+        case 16:
+            return _mm_add_epi16(x, y);
+        case 32:
+            return _mm_add_epi32(x, y);
+        default:
+            return _mm_add_epi64(x, y);
+        }
+    }
+    if (bits == 32 && (cpuinfo & CPUINFO_SSE41)) {
+        return pair_minmax_s(x, y, sign, max);
+    }
+    if (bits == 8) {
+        bias = _mm_set1_epi8(sign ? INT8_MIN : 0);
+    } else if (bits == 16) {
+        bias = _mm_set1_epi16(sign ? 0 : INT16_MIN);
+    } else {
+        bias = _mm_set1_epi32(sign ? 0 : INT32_MIN);
+    }
+    x = _mm_xor_si128(x, bias);
+    y = _mm_xor_si128(y, bias);
+    if (bits == 8) {
+        r = max ? _mm_max_epu8(x, y) : _mm_min_epu8(x, y);
+    } else if (bits == 16) {
+        r = max ? _mm_max_epi16(x, y) : _mm_min_epi16(x, y);
+    } else {
+        __m128i take_x = max ? _mm_cmpgt_epi32(x, y) : _mm_cmpgt_epi32(y, x);
+
+        r = _mm_or_si128(_mm_and_si128(take_x, x), _mm_andnot_si128(take_x, y));
+    }
+    return _mm_xor_si128(r, bias);
+}
+#define PAIR_VEC(N, M, TYPE, VTYPE, OP, SUFFIX)                            \
+    pair_sse2(N, M, sizeof(TYPE) * 8, TYPE_SIGNED(TYPE), PAIR_##OP)
+#elif defined(HAVE_A64_NEON)
+#define PAIR_ADD vpaddq
+#define PAIR_MAX vpmaxq
+#define PAIR_MIN vpminq
+#define PAIR_NEON(FN, SUFFIX) glue(FN, SUFFIX)
+#define PAIR_VEC(N, M, TYPE, VTYPE, OP, SUFFIX)                            \
+    (HostVector)PAIR_NEON(PAIR_##OP, SUFFIX)((VTYPE)N, (VTYPE)M)
+#endif
+
+#ifdef PAIR_VEC
+/* For 8 bytes, concatenate the sources before pairing the low half. */
+static inline HostVector pair_join(HostVector n, HostVector m)
+{
+#ifdef HAVE_A64_NEON
+    return vcombine_u8(vget_low_u8(n), vget_low_u8(m));
+#else
+    return _mm_unpacklo_epi64(n, m);
+#endif
+}
+
+#define PAIR_SHORT(TYPE, VTYPE, OP, SUFFIX) do {                           \
+    if (oprsz == 16 || (oprsz == 8 && sizeof(TYPE) < 8)) {                \
+        bool small = oprsz == 8;                                          \
+        HostVector x = load_vec(vn, small);                               \
+        HostVector y = load_vec(vm, small);                               \
+        if (small) {                                                      \
+            x = pair_join(x, y);                                          \
+        }                                                                 \
+        store_vec(vd, PAIR_VEC(x, y, TYPE, VTYPE, OP, SUFFIX), small);    \
+        clear_tail(vd, oprsz, simd_maxsz(desc));                           \
+        return;                                                           \
+    }                                                                     \
+} while (0)
+#else
+#define PAIR_SHORT(TYPE, VTYPE, OP, SUFFIX)
+#endif
+
+#define DO_3OP_PAIR(NAME, FUNC, TYPE, H, VTYPE, SUFFIX) \
 void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)  \
 {                                                               \
     ARMVectorReg scratch;                                       \
     intptr_t oprsz = simd_oprsz(desc);                          \
     intptr_t half = oprsz / sizeof(TYPE) / 2;                   \
     TYPE *d = vd, *n = vn, *m = vm;                             \
+    PAIR_SHORT(TYPE, VTYPE, FUNC, SUFFIX);                      \
     if (unlikely(d == m)) {                                     \
         m = memcpy(&scratch, m, oprsz);                         \
     }                                                           \
@@ -3267,28 +3448,34 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)  \
 }
 
 #define ADD(A, B) (A + B)
-DO_3OP_PAIR(gvec_addp_b, ADD, uint8_t, H1)
-DO_3OP_PAIR(gvec_addp_h, ADD, uint16_t, H2)
-DO_3OP_PAIR(gvec_addp_s, ADD, uint32_t, H4)
-DO_3OP_PAIR(gvec_addp_d, ADD, uint64_t, )
+DO_3OP_PAIR(gvec_addp_b, ADD, uint8_t, H1, uint8x16_t, _u8)
+DO_3OP_PAIR(gvec_addp_h, ADD, uint16_t, H2, uint16x8_t, _u16)
+DO_3OP_PAIR(gvec_addp_s, ADD, uint32_t, H4, uint32x4_t, _u32)
+DO_3OP_PAIR(gvec_addp_d, ADD, uint64_t, , uint64x2_t, _u64)
 #undef  ADD
 
-DO_3OP_PAIR(gvec_smaxp_b, MAX, int8_t, H1)
-DO_3OP_PAIR(gvec_smaxp_h, MAX, int16_t, H2)
-DO_3OP_PAIR(gvec_smaxp_s, MAX, int32_t, H4)
+DO_3OP_PAIR(gvec_smaxp_b, MAX, int8_t, H1, int8x16_t, _s8)
+DO_3OP_PAIR(gvec_smaxp_h, MAX, int16_t, H2, int16x8_t, _s16)
+DO_3OP_PAIR(gvec_smaxp_s, MAX, int32_t, H4, int32x4_t, _s32)
 
-DO_3OP_PAIR(gvec_umaxp_b, MAX, uint8_t, H1)
-DO_3OP_PAIR(gvec_umaxp_h, MAX, uint16_t, H2)
-DO_3OP_PAIR(gvec_umaxp_s, MAX, uint32_t, H4)
+DO_3OP_PAIR(gvec_umaxp_b, MAX, uint8_t, H1, uint8x16_t, _u8)
+DO_3OP_PAIR(gvec_umaxp_h, MAX, uint16_t, H2, uint16x8_t, _u16)
+DO_3OP_PAIR(gvec_umaxp_s, MAX, uint32_t, H4, uint32x4_t, _u32)
 
-DO_3OP_PAIR(gvec_sminp_b, MIN, int8_t, H1)
-DO_3OP_PAIR(gvec_sminp_h, MIN, int16_t, H2)
-DO_3OP_PAIR(gvec_sminp_s, MIN, int32_t, H4)
+DO_3OP_PAIR(gvec_sminp_b, MIN, int8_t, H1, int8x16_t, _s8)
+DO_3OP_PAIR(gvec_sminp_h, MIN, int16_t, H2, int16x8_t, _s16)
+DO_3OP_PAIR(gvec_sminp_s, MIN, int32_t, H4, int32x4_t, _s32)
 
-DO_3OP_PAIR(gvec_uminp_b, MIN, uint8_t, H1)
-DO_3OP_PAIR(gvec_uminp_h, MIN, uint16_t, H2)
-DO_3OP_PAIR(gvec_uminp_s, MIN, uint32_t, H4)
+DO_3OP_PAIR(gvec_uminp_b, MIN, uint8_t, H1, uint8x16_t, _u8)
+DO_3OP_PAIR(gvec_uminp_h, MIN, uint16_t, H2, uint16x8_t, _u16)
+DO_3OP_PAIR(gvec_uminp_s, MIN, uint32_t, H4, uint32x4_t, _u32)
 
+#undef PAIR_SHORT
+#undef PAIR_VEC
+#undef PAIR_NEON
+#undef PAIR_ADD
+#undef PAIR_MIN
+#undef PAIR_MAX
 #undef DO_3OP_PAIR
 
 #define DO_VCVT_FIXED_FAST(NAME, FUNC, TYPE, FAST)                          \
