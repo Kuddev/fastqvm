@@ -2690,29 +2690,68 @@ pmull_blocks(void *vd, void *vn, void *vm, uint32_t desc)
 }
 #endif
 
+#ifdef HAVE_X86_SSE2
 /*
- * 64x64->128 polynomial multiply.
- * Because of the lanes are not accessed in strict columns,
- * this probably cannot be turned into a generic helper.
+ * Without PCLMULQDQ, form the four 32x32 carry-less products in parallel.
+ * The two cross products contribute only to bits 32 through 94.
  */
-void HELPER(gvec_pmull_q)(void *vd, void *vn, void *vm, uint32_t desc)
+static inline Int128 pmull_sse2(uint64_t n, uint64_t m)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    __m128i x = _mm_cvtsi64_si128(n);
+    __m128i y = _mm_unpacklo_epi32(_mm_cvtsi64_si128(m), _mm_setzero_si128());
+    __m128i swapped = _mm_shuffle_epi32(y, _MM_SHUFFLE(1, 0, 3, 2));
+    __m128i direct = _mm_setzero_si128();
+    __m128i cross = _mm_setzero_si128();
+    union { __m128i v; Int128 i; } result;
+
+    x = _mm_unpacklo_epi32(x, x);
+#pragma GCC unroll 4
+    for (int i = 0; i < 32; i++) {
+        __m128i mask = _mm_srai_epi32(x, 31);
+
+        direct = _mm_add_epi64(direct, direct) ^ (mask & y);
+        cross = _mm_add_epi64(cross, cross) ^ (mask & swapped);
+        x = _mm_add_epi32(x, x);
+    }
+    cross ^= _mm_srli_si128(cross, 8);
+    cross = _mm_unpacklo_epi64(cross, _mm_setzero_si128());
+    result.v = direct ^ _mm_slli_si128(cross, 4);
+    return result.i;
+}
+#endif
+
+/* Keep the software loop's register saves off the accelerated path. */
+static void __attribute__((noinline))
+pmull_fallback(void *vd, void *vn, void *vm, uint32_t desc)
+{
+    intptr_t size = simd_oprsz(desc);
     intptr_t hi = simd_data(desc);
     uint64_t *d = vd, *n = vn, *m = vm;
 
+    for (intptr_t i = 0; i < size / 8; i += 2) {
+#ifdef HAVE_X86_SSE2
+        Int128 r = pmull_sse2(n[i + hi], m[i + hi]);
+#elif defined(HAVE_A64_NEON)
+        Int128 r = clmul_64_gen(n[i + hi], m[i + hi]);
+#else
+        Int128 r = clmul_64(n[i + hi], m[i + hi]);
+#endif
+        d[i] = int128_getlo(r);
+        d[i + 1] = int128_gethi(r);
+    }
+    clear_tail(d, size, simd_maxsz(desc));
+}
+
+/* 64x64->128 polynomial multiply, selecting one lane per 128-bit block. */
+void HELPER(gvec_pmull_q)(void *vd, void *vn, void *vm, uint32_t desc)
+{
 #if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
     if (HAVE_CLMUL_ACCEL) {
         pmull_blocks(vd, vn, vm, desc);
         return;
     }
 #endif
-    for (i = 0; i < opr_sz / 8; i += 2) {
-        Int128 r = clmul_64(n[i + hi], m[i + hi]);
-        d[i] = int128_getlo(r);
-        d[i + 1] = int128_gethi(r);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+    pmull_fallback(vd, vn, vm, desc);
 }
 
 void HELPER(neon_pmull_h)(void *vd, void *vn, void *vm, uint32_t desc)
