@@ -2080,93 +2080,131 @@ DO_SAT(gvec_suqadd_s, int64_t, int32_t, uint32_t, +, INT32_MIN, INT32_MAX)
 
 #undef DO_SAT
 
-void HELPER(gvec_uqadd_d)(void *vd, void *vq, void *vn,
-                          void *vm, uint32_t desc)
+/* Saturating doubleword add/sub with explicit guest overflow detection. */
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector QEMU_ALWAYS_INLINE
+sat64_vec(HostVector n, HostVector m, bool sign, bool sub, HostVector *qc)
 {
-    intptr_t i, oprsz = simd_oprsz(desc);
-    uint64_t *d = vd, *n = vn, *m = vm;
-    bool q = false;
+#ifdef HAVE_A64_NEON
+    uint64x2_t x = vreinterpretq_u64_u8(n);
+    uint64x2_t y = vreinterpretq_u64_u8(m);
+    uint64x2_t wrapped = sub ? x - y : x + y;
+    uint64x2_t d;
 
-    for (i = 0; i < oprsz / 8; i++) {
-        uint64_t nn = n[i], mm = m[i], dd = nn + mm;
-        if (dd < nn) {
-            dd = UINT64_MAX;
-            q = true;
+    if (sign) {
+        int64x2_t a = vreinterpretq_s64_u64(x);
+        int64x2_t b = vreinterpretq_s64_u64(y);
+
+        d = vreinterpretq_u64_s64(sub ? vqsubq_s64(a, b) : vqaddq_s64(a, b));
+    } else {
+        d = sub ? vqsubq_u64(x, y) : vqaddq_u64(x, y);
+    }
+    /* Saturating add/sub differs from wrapping exactly on overflow. */
+    *qc |= vreinterpretq_u8_u64(d ^ wrapped);
+    return vreinterpretq_u8_u64(d);
+#else
+    __m128i d = sub ? _mm_sub_epi64(n, m) : _mm_add_epi64(n, m);
+    __m128i ov, sat;
+
+    if (sign) {
+        ov = (n ^ d) & (sub ? n ^ m : ~(n ^ m));
+    } else if (sub) {
+        ov = (~n & m) | (~(n ^ m) & d);
+    } else {
+        ov = (n & m) | ((n | m) & ~d);
+    }
+    sat = _mm_srai_epi32(_mm_shuffle_epi32(ov, _MM_SHUFFLE(3, 3, 1, 1)), 31);
+    *qc |= sat;
+    if (sign) {
+        __m128i neg = _mm_shuffle_epi32(n, _MM_SHUFFLE(3, 3, 1, 1));
+        __m128i limit = _mm_srai_epi32(neg, 31) ^ _mm_set1_epi64x(INT64_MAX);
+
+        return (limit & sat) | _mm_andnot_si128(sat, d);
+    }
+    return sub ? _mm_andnot_si128(sat, d) : _mm_or_si128(d, sat);
+#endif
+}
+#endif
+
+static inline bool QEMU_ALWAYS_INLINE
+sat64_lane(void *vd, void *vn, void *vm, bool sign, bool sub)
+{
+    bool sat = false;
+    uint64_t n = *(uint64_t *)vn;
+    uint64_t m = *(uint64_t *)vm;
+    uint64_t d = sub ? n - m : n + m;
+
+    if (sign) {
+        if (((n ^ d) & (sub ? n ^ m : ~(n ^ m))) >> 63) {
+            d = (n >> 63) + INT64_MAX;
+            sat = true;
         }
-        d[i] = dd;
+    } else if (sub ? n < m : d < n) {
+        d = sub ? 0 : UINT64_MAX;
+        sat = true;
     }
-    if (q) {
-        uint32_t *qc = vq;
-        qc[0] = 1;
-    }
-    clear_tail(d, oprsz, simd_maxsz(desc));
+    *(uint64_t *)vd = d;
+    return sat;
 }
 
-void HELPER(gvec_uqsub_d)(void *vd, void *vq, void *vn,
-                          void *vm, uint32_t desc)
+static inline void QEMU_ALWAYS_INLINE
+sat64(void *vd, uint32_t *vq, void *vn, void *vm, uint32_t desc,
+      bool sign, bool sub)
 {
-    intptr_t i, oprsz = simd_oprsz(desc);
-    uint64_t *d = vd, *n = vn, *m = vm;
-    bool q = false;
+    intptr_t i = 0, size;
+    bool sat = false;
 
-    for (i = 0; i < oprsz / 8; i++) {
-        uint64_t nn = n[i], mm = m[i], dd = nn - mm;
-        if (nn < mm) {
-            dd = 0;
-            q = true;
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    HostVector qc = { 0 };
+
+    if (likely(desc == (2 << SIMD_OPRSZ_SHIFT) + 1)) {
+        HostVector r = sat64_vec(load_vec(vn, false), load_vec(vm, false),
+                                 sign, sub, &qc);
+
+        store_vec(vd, r, false);
+        if (any_sat(qc)) {
+            *vq = 1;
         }
-        d[i] = dd;
+        return;
     }
-    if (q) {
-        uint32_t *qc = vq;
-        qc[0] = 1;
+    if (desc == (2 << SIMD_OPRSZ_SHIFT)) {
+        if (sat64_lane(vd, vn, vm, sign, sub)) {
+            *vq = 1;
+        }
+        return;
     }
-    clear_tail(d, oprsz, simd_maxsz(desc));
+    size = simd_oprsz(desc);
+    for (; i + 16 <= size; i += 16) {
+        HostVector n = load_vec(vn + i, false);
+        HostVector m = load_vec(vm + i, false);
+
+        store_vec(vd + i, sat64_vec(n, m, sign, sub, &qc), false);
+    }
+    sat = any_sat(qc);
+#else
+    size = simd_oprsz(desc);
+#endif
+    for (; i < size; i += 8) {
+        sat |= sat64_lane(vd + i, vn + i, vm + i, sign, sub);
+    }
+    if (sat) {
+        *vq = 1;
+    }
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 
-void HELPER(gvec_sqadd_d)(void *vd, void *vq, void *vn,
-                          void *vm, uint32_t desc)
-{
-    intptr_t i, oprsz = simd_oprsz(desc);
-    int64_t *d = vd, *n = vn, *m = vm;
-    bool q = false;
-
-    for (i = 0; i < oprsz / 8; i++) {
-        int64_t nn = n[i], mm = m[i], dd = nn + mm;
-        if (((dd ^ nn) & ~(nn ^ mm)) & INT64_MIN) {
-            dd = (nn >> 63) ^ ~INT64_MIN;
-            q = true;
-        }
-        d[i] = dd;
-    }
-    if (q) {
-        uint32_t *qc = vq;
-        qc[0] = 1;
-    }
-    clear_tail(d, oprsz, simd_maxsz(desc));
+#define DO_SAT64(NAME, SIGN, SUB)                                         \
+void HELPER(NAME)(void *vd, void *vq, void *vn, void *vm, uint32_t desc)  \
+{                                                                         \
+    sat64(vd, vq, vn, vm, desc, SIGN, SUB);                               \
 }
 
-void HELPER(gvec_sqsub_d)(void *vd, void *vq, void *vn,
-                          void *vm, uint32_t desc)
-{
-    intptr_t i, oprsz = simd_oprsz(desc);
-    int64_t *d = vd, *n = vn, *m = vm;
-    bool q = false;
+DO_SAT64(gvec_uqadd_d, false, false)
+DO_SAT64(gvec_uqsub_d, false, true)
+DO_SAT64(gvec_sqadd_d, true, false)
+DO_SAT64(gvec_sqsub_d, true, true)
 
-    for (i = 0; i < oprsz / 8; i++) {
-        int64_t nn = n[i], mm = m[i], dd = nn - mm;
-        if (((dd ^ nn) & (nn ^ mm)) & INT64_MIN) {
-            dd = (nn >> 63) ^ ~INT64_MIN;
-            q = true;
-        }
-        d[i] = dd;
-    }
-    if (q) {
-        uint32_t *qc = vq;
-        qc[0] = 1;
-    }
-    clear_tail(d, oprsz, simd_maxsz(desc));
-}
+#undef DO_SAT64
 
 void HELPER(gvec_usqadd_d)(void *vd, void *vq, void *vn,
                            void *vm, uint32_t desc)
@@ -2579,16 +2617,76 @@ void HELPER(sve2_fmlal_zzxw_s)(void *vd, void *vn, void *vm, void *va,
  * TODO: expose this as a generic vector operation, as it is a common
  * crypto building block.
  */
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector pmul_bytes(HostVector n, HostVector m)
+{
+#ifdef HAVE_A64_NEON
+    return vreinterpretq_u8_p8(vmulq_p8(vreinterpretq_p8_u8(n),
+                                         vreinterpretq_p8_u8(m)));
+#else
+    /* Horner's rule in GF(2)[x] modulo x^8. PADDB isolates each byte. */
+    __m128i r = _mm_setzero_si128();
+
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; i++) {
+        __m128i top = _mm_cmpgt_epi8(_mm_setzero_si128(), n);
+
+        r = _mm_add_epi8(r, r) ^ (top & m);
+        n = _mm_add_epi8(n, n);
+    }
+    return r;
+#endif
+}
+#endif
+
 void HELPER(gvec_pmul_b)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    intptr_t size = simd_oprsz(desc);
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        HostVector n = load_vec(vn + i, half);
+        HostVector m = load_vec(vm + i, half);
+
+        store_vec(vd + i, pmul_bytes(n, m), half);
+    }
+#else
     uint64_t *d = vd, *n = vn, *m = vm;
 
-    for (i = 0; i < opr_sz / 8; ++i) {
+    for (intptr_t i = 0; i < size / 8; i++) {
         d[i] = clmul_8x8_low(n[i], m[i]);
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+#endif
+    clear_tail(vd, size, simd_maxsz(desc));
 }
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+/* Keep both halves of the product in a SIMD register through the store. */
+static void ATTR_CLMUL_ACCEL
+pmull_blocks(void *vd, void *vn, void *vm, uint32_t desc)
+{
+    intptr_t hi = simd_data(desc);
+    uint64_t *n = (uint64_t *)vn + hi;
+    uint64_t *m = (uint64_t *)vm + hi;
+    intptr_t size;
+
+    if (likely(extract32(desc, 0, SIMD_DATA_SHIFT) ==
+               (2 << SIMD_OPRSZ_SHIFT) + 1)) {
+        Int128 p = clmul_64_accel(n[0], m[0]);
+
+        memcpy(vd, &p, sizeof(p));
+        return;
+    }
+    size = simd_oprsz(desc);
+    for (intptr_t i = 0; i < size; i += 16) {
+        Int128 p = clmul_64_accel(n[i / 8], m[i / 8]);
+
+        memcpy(vd + i, &p, sizeof(p));
+    }
+    clear_tail(vd, size, simd_maxsz(desc));
+}
+#endif
 
 /*
  * 64x64->128 polynomial multiply.
@@ -2601,6 +2699,12 @@ void HELPER(gvec_pmull_q)(void *vd, void *vn, void *vm, uint32_t desc)
     intptr_t hi = simd_data(desc);
     uint64_t *d = vd, *n = vn, *m = vm;
 
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    if (HAVE_CLMUL_ACCEL) {
+        pmull_blocks(vd, vn, vm, desc);
+        return;
+    }
+#endif
     for (i = 0; i < opr_sz / 8; i += 2) {
         Int128 r = clmul_64(n[i + hi], m[i + hi]);
         d[i] = int128_getlo(r);
@@ -2959,38 +3063,121 @@ void HELPER(simd_tblx)(void *vd, void *vm, CPUARMState *env, uint32_t desc)
  * TODO: expose this as a generic vector operation.
  */
 
-void HELPER(gvec_smulh_b)(void *vd, void *vn, void *vm, uint32_t desc)
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector QEMU_ALWAYS_INLINE
+mul_high_vec(HostVector n, HostVector m, int bits, bool sign)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int8_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz; ++i) {
-        d[i] = ((int32_t)n[i] * m[i]) >> 8;
+#ifdef HAVE_A64_NEON
+    /* Select the high half of each widening product in lane order. */
+#define MUL_HIGH(N, M, SUF, WIDE, SHIFT)                                  \
+    do {                                                                  \
+        __typeof__(vdupq_n_##SUF(0)) x = (N), y = (M);                    \
+        __typeof__(vdupq_n_##WIDE(0)) lo, hi;                            \
+        lo = vmull_##SUF(vget_low_##SUF(x), vget_low_##SUF(y));           \
+        hi = vmull_high_##SUF(x, y);                                      \
+        return (HostVector)vshrn_high_n_##WIDE(                           \
+            vshrn_n_##WIDE(lo, SHIFT), hi, SHIFT);                        \
+    } while (0)
+    if (bits == 8) {
+        if (sign) {
+            MUL_HIGH((int8x16_t)n, (int8x16_t)m, s8, s16, 8);
+        }
+        MUL_HIGH(n, m, u8, u16, 8);
+    } else if (bits == 16) {
+        if (sign) {
+            MUL_HIGH((int16x8_t)n, (int16x8_t)m, s16, s32, 16);
+        }
+        MUL_HIGH((uint16x8_t)n, (uint16x8_t)m, u16, u32, 16);
+    } else {
+        if (sign) {
+            MUL_HIGH((int32x4_t)n, (int32x4_t)m, s32, s64, 32);
+        }
+        MUL_HIGH((uint32x4_t)n, (uint32x4_t)m, u32, u64, 32);
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+#undef MUL_HIGH
+#else
+    if (bits == 8) {
+        /* Align each byte pair at bit 8, so PMULHW gives the full product. */
+        __m128i mask = _mm_set1_epi16(-256);
+        __m128i x = _mm_slli_epi16(n, 8);
+        __m128i y = _mm_slli_epi16(m, 8);
+        __m128i e = sign ? _mm_mulhi_epi16(x, y) : _mm_mulhi_epu16(x, y);
+        __m128i o = sign ? _mm_mulhi_epi16(n & mask, m & mask)
+                         : _mm_mulhi_epu16(n & mask, m & mask);
+
+        return _mm_srli_epi16(e, 8) | (o & mask);
+    } else if (bits == 16) {
+        return sign ? _mm_mulhi_epi16(n, m) : _mm_mulhi_epu16(n, m);
+    } else {
+        __m128i e, o;
+
+        if (sign) {
+            widen_mul_s(n, m, false, &e, &o);
+        } else {
+            e = _mm_mul_epu32(n, m);
+            o = _mm_mul_epu32(_mm_srli_epi64(n, 32), _mm_srli_epi64(m, 32));
+        }
+        return _mm_srli_epi64(e, 32) |
+               (o & _mm_set1_epi64x(-INT64_C(4294967296)));
+    }
+#endif
 }
 
-void HELPER(gvec_smulh_h)(void *vd, void *vn, void *vm, uint32_t desc)
+static inline void QEMU_ALWAYS_INLINE
+mul_high(void *vd, void *vn, void *vm, uint32_t desc, int bits, bool sign)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm;
+    intptr_t size;
 
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = ((int32_t)n[i] * m[i]) >> 16;
+    if (likely(desc == (2 << SIMD_OPRSZ_SHIFT) + 1)) {
+        HostVector r = mul_high_vec(load_vec(vn, false), load_vec(vm, false),
+                                    bits, sign);
+        store_vec(vd, r, false);
+        return;
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+    if (desc == (2 << SIMD_OPRSZ_SHIFT)) {
+        HostVector r = mul_high_vec(load_vec(vn, true), load_vec(vm, true),
+                                    bits, sign);
+
+        store_vec(vd, r, true);
+        return;
+    }
+    size = simd_oprsz(desc);
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        HostVector n = load_vec(vn + i, half);
+        HostVector m = load_vec(vm + i, half);
+
+        store_vec(vd + i, mul_high_vec(n, m, bits, sign), half);
+    }
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 
-void HELPER(gvec_smulh_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = ((int64_t)n[i] * m[i]) >> 32;
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+#define DO_MUL_HIGH(NAME, TYPE, WIDE, BITS, SIGN)                         \
+void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)            \
+{                                                                         \
+    mul_high(vd, vn, vm, desc, BITS, SIGN);                               \
 }
+#else
+#define DO_MUL_HIGH(NAME, TYPE, WIDE, BITS, SIGN)                         \
+void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)            \
+{                                                                         \
+    intptr_t size = simd_oprsz(desc);                                     \
+    TYPE *d = vd, *n = vn, *m = vm;                                      \
+    for (intptr_t i = 0; i < size / sizeof(TYPE); i++) {                 \
+        d[i] = ((WIDE)n[i] * m[i]) >> BITS;                               \
+    }                                                                     \
+    clear_tail(vd, size, simd_maxsz(desc));                               \
+}
+#endif
+
+DO_MUL_HIGH(gvec_smulh_b, int8_t, int32_t, 8, true)
+DO_MUL_HIGH(gvec_smulh_h, int16_t, int32_t, 16, true)
+DO_MUL_HIGH(gvec_smulh_s, int32_t, int64_t, 32, true)
+DO_MUL_HIGH(gvec_umulh_b, uint8_t, uint32_t, 8, false)
+DO_MUL_HIGH(gvec_umulh_h, uint16_t, uint32_t, 16, false)
+DO_MUL_HIGH(gvec_umulh_s, uint32_t, uint64_t, 32, false)
+
+#undef DO_MUL_HIGH
 
 void HELPER(gvec_smulh_d)(void *vd, void *vn, void *vm, uint32_t desc)
 {
@@ -3000,39 +3187,6 @@ void HELPER(gvec_smulh_d)(void *vd, void *vn, void *vm, uint32_t desc)
 
     for (i = 0; i < opr_sz / 8; ++i) {
         muls64(&discard, &d[i], n[i], m[i]);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(gvec_umulh_b)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    uint8_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz; ++i) {
-        d[i] = ((uint32_t)n[i] * m[i]) >> 8;
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(gvec_umulh_h)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    uint16_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = ((uint32_t)n[i] * m[i]) >> 16;
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(gvec_umulh_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    uint32_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = ((uint64_t)n[i] * m[i]) >> 32;
     }
     clear_tail(d, opr_sz, simd_maxsz(desc));
 }
