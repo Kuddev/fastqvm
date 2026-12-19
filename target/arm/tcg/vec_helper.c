@@ -1800,57 +1800,80 @@ DO_MULADD(gvec_ah_bfmls, bfloat16_ah_mulsub_f, bfloat16)
 
 #undef DO_MULADD
 
-/* For the indexed ops, SVE applies the index per 128-bit vector segment.
- * For AdvSIMD, there is of course only one such vector segment.
+/*
+ * SVE indexes each 128-bit segment separately. AdvSIMD can select the
+ * high half of Vm even for a 64-bit result. Read mm before writing vd,
+ * which may alias vm. Unsigned vectors wrap at the element width.
  */
+#define IDX_MUL(A, P) (P)
+#define IDX_MLA(A, P) ((A) + (P))
+#define IDX_MLS(A, P) ((A) - (P))
+#define IDX_PRODUCT(N, M) ((N) * (M))
 
-#define DO_MUL_IDX(NAME, TYPE, H) \
-void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc) \
-{                                                                          \
-    intptr_t i, j, oprsz = simd_oprsz(desc);                               \
-    intptr_t segment = MIN(16, oprsz) / sizeof(TYPE);                      \
-    intptr_t idx = simd_data(desc);                                        \
-    TYPE *d = vd, *n = vn, *m = vm;                                        \
-    for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {                  \
-        TYPE mm = m[H(i + idx)];                                           \
-        for (j = 0; j < segment; j++) {                                    \
-            d[i + j] = n[i + j] * mm;                                      \
-        }                                                                  \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
+#if defined(__x86_64__) && !defined(__SSE4_1__)
+/* GCC otherwise scalarizes the two 32-bit products on SSE2. */
+typedef uint32_t Vec2S __attribute__((vector_size(8)));
+
+static inline Vec2S mul_idx_2s(Vec2S n, uint32_t m)
+{
+    __m128i x = _mm_cvtsi64_si128((uint64_t)n);
+    __m128i p = _mm_mul_epu32(_mm_unpacklo_epi32(x, x), _mm_set1_epi32(m));
+
+    return (Vec2S)_mm_cvtsi128_si64(_mm_shuffle_epi32(p, 0x08));
+}
+#else
+#define mul_idx_2s IDX_PRODUCT
+#endif
+
+#define MUL_IDX_SEGMENT(TYPE, H, SIZE, OP, MUL) do {                        \
+    typedef TYPE Vec __attribute__((vector_size(SIZE), aligned(1),          \
+                                    may_alias));                            \
+    TYPE mm = ((TYPE *)(vm + i))[H(idx)];                                   \
+    Vec product = MUL(*(Vec *)(vn + i), mm);                                \
+    *(Vec *)(vd + i) = OP(*(Vec *)(va + i), product);                       \
+} while (0)
+
+#define MUL_IDX_BODY(TYPE, H, OP, MUL8)                                     \
+    intptr_t i = 0, oprsz = simd_oprsz(desc);                               \
+    intptr_t idx = simd_data(desc);                                         \
+    if (oprsz == 8) {                                                       \
+        MUL_IDX_SEGMENT(TYPE, H, 8, OP, MUL8);                              \
+    } else {                                                                \
+        for (; i < oprsz; i += 16) {                                        \
+            MUL_IDX_SEGMENT(TYPE, H, 16, OP, IDX_PRODUCT);                  \
+        }                                                                   \
+    }                                                                       \
+    clear_tail(vd, oprsz, simd_maxsz(desc))
+
+#define DO_MUL_IDX(SUFFIX, TYPE, H, MUL8)                                   \
+void HELPER(gvec_mul_idx_##SUFFIX)(void *vd, void *vn, void *vm,            \
+                                   uint32_t desc)                           \
+{                                                                           \
+    MUL_IDX_BODY(TYPE, H, IDX_MUL, MUL8);                                   \
+}                                                                           \
+void HELPER(gvec_mla_idx_##SUFFIX)(void *vd, void *vn, void *vm, void *va,  \
+                                   uint32_t desc)                           \
+{                                                                           \
+    MUL_IDX_BODY(TYPE, H, IDX_MLA, MUL8);                                   \
+}                                                                           \
+void HELPER(gvec_mls_idx_##SUFFIX)(void *vd, void *vn, void *vm, void *va,  \
+                                   uint32_t desc)                           \
+{                                                                           \
+    MUL_IDX_BODY(TYPE, H, IDX_MLS, MUL8);                                   \
 }
 
-DO_MUL_IDX(gvec_mul_idx_h, uint16_t, H2)
-DO_MUL_IDX(gvec_mul_idx_s, uint32_t, H4)
-DO_MUL_IDX(gvec_mul_idx_d, uint64_t, H8)
+DO_MUL_IDX(h, uint16_t, H2, IDX_PRODUCT)
+DO_MUL_IDX(s, uint32_t, H4, mul_idx_2s)
+DO_MUL_IDX(d, uint64_t, H8, IDX_PRODUCT)
 
 #undef DO_MUL_IDX
-
-#define DO_MLA_IDX(NAME, TYPE, OP, H) \
-void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)   \
-{                                                                          \
-    intptr_t i, j, oprsz = simd_oprsz(desc);                               \
-    intptr_t segment = MIN(16, oprsz) / sizeof(TYPE);                      \
-    intptr_t idx = simd_data(desc);                                        \
-    TYPE *d = vd, *n = vn, *m = vm, *a = va;                               \
-    for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {                  \
-        TYPE mm = m[H(i + idx)];                                           \
-        for (j = 0; j < segment; j++) {                                    \
-            d[i + j] = a[i + j] OP n[i + j] * mm;                          \
-        }                                                                  \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-DO_MLA_IDX(gvec_mla_idx_h, uint16_t, +, H2)
-DO_MLA_IDX(gvec_mla_idx_s, uint32_t, +, H4)
-DO_MLA_IDX(gvec_mla_idx_d, uint64_t, +, H8)
-
-DO_MLA_IDX(gvec_mls_idx_h, uint16_t, -, H2)
-DO_MLA_IDX(gvec_mls_idx_s, uint32_t, -, H4)
-DO_MLA_IDX(gvec_mls_idx_d, uint64_t, -, H8)
-
-#undef DO_MLA_IDX
+#undef MUL_IDX_BODY
+#undef MUL_IDX_SEGMENT
+#undef mul_idx_2s
+#undef IDX_PRODUCT
+#undef IDX_MUL
+#undef IDX_MLA
+#undef IDX_MLS
 
 #define DO_FMUL_IDX(NAME, ADD, MUL, TYPE, H)                               \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
