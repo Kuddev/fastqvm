@@ -252,9 +252,8 @@ static int max_priority;
 static int glib_pollfds_idx;
 static int glib_n_poll_fds;
 
-static void glib_pollfds_fill(int64_t *cur_timeout)
+static void glib_pollfds_fill(GMainContext *context, int64_t *cur_timeout)
 {
-    GMainContext *context = g_main_context_default();
     int timeout = 0;
     int64_t timeout_ns;
     int n;
@@ -281,9 +280,8 @@ static void glib_pollfds_fill(int64_t *cur_timeout)
     *cur_timeout = qemu_soonest_timeout(timeout_ns, *cur_timeout);
 }
 
-static void glib_pollfds_poll(void)
+static void glib_pollfds_poll(GMainContext *context)
 {
-    GMainContext *context = g_main_context_default();
     GPollFD *pfds = &g_array_index(gpollfds, GPollFD, glib_pollfds_idx);
 
     if (g_main_context_check(context, max_priority, pfds, glib_n_poll_fds)) {
@@ -300,7 +298,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     g_main_context_acquire(context);
 
-    glib_pollfds_fill(&timeout);
+    glib_pollfds_fill(context, &timeout);
 
     bql_unlock();
     replay_mutex_unlock();
@@ -310,7 +308,7 @@ static int os_host_main_loop_wait(int64_t timeout)
     replay_mutex_lock();
     bql_lock();
 
-    glib_pollfds_poll();
+    glib_pollfds_poll(context);
 
     g_main_context_release(context);
 
@@ -585,9 +583,11 @@ void main_loop_wait(int nonblocking)
         timeout_ns = (uint64_t)mlpoll.timeout * (int64_t)(SCALE_MS);
     }
 
-    timeout_ns = qemu_soonest_timeout(timeout_ns,
-                                      timerlistgroup_deadline_ns(
-                                          &main_loop_tlg));
+    /* Clock reads can be recorded or replayed under icount. */
+    if (timeout_ns || icount_enabled()) {
+        timeout_ns = qemu_soonest_timeout(
+            timeout_ns, timerlistgroup_deadline_ns(&main_loop_tlg));
+    }
 
     ret = os_host_main_loop_wait(timeout_ns);
     mlpoll.state = ret < 0 ? MAIN_LOOP_POLL_ERR : MAIN_LOOP_POLL_OK;
