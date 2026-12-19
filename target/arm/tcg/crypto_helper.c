@@ -19,24 +19,18 @@
 #ifdef __x86_64__
 #include "host/cpuinfo.h"
 #include <immintrin.h>
+#elif defined(__aarch64__) && !HOST_BIG_ENDIAN && defined(CONFIG_LINUX)
+#include <asm/hwcap.h>
+#include <elf.h>
+#include <arm_neon.h>
+#define HAVE_ARM_SHA
+#ifndef HWCAP_SHA512
+#define HWCAP_SHA512 (1UL << 21)
+#endif
 #endif
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
-
-union CRYPTO_STATE {
-    uint8_t    bytes[16];
-    uint32_t   words[4];
-    uint64_t   l[2];
-};
-
-#if HOST_BIG_ENDIAN
-#define CR_ST_BYTE(state, i)   ((state).bytes[(15 - (i)) ^ 8])
-#define CR_ST_WORD(state, i)   ((state).words[(3 - (i)) ^ 2])
-#else
-#define CR_ST_BYTE(state, i)   ((state).bytes[i])
-#define CR_ST_WORD(state, i)   ((state).words[i])
-#endif
 
 /* simd_desc(16, 16, 0) encodes oprsz == maxsz as 2 and maxsz / 8 - 1 as 1. */
 static inline bool crypto_single_block(uint32_t desc)
@@ -45,7 +39,7 @@ static inline bool crypto_single_block(uint32_t desc)
 }
 
 /* These instructions only modify the low 16 bytes of the register. */
-static void clear_tail_16(void *vd, uint32_t desc)
+static inline void clear_tail_16(void *vd, uint32_t desc)
 {
     if (unlikely(!crypto_single_block(desc))) {
         assert(simd_oprsz(desc) == 16);
@@ -155,6 +149,48 @@ void HELPER(crypto_aesimc)(void *vd, void *vm, uint32_t desc)
     do_aes_mix(vd, vm, desc, aesdec_IMC);
 }
 
+#ifdef HAVE_ARM_SHA
+/* cpuinfo on AArch64 does not expose the three independent SHA bits. */
+static unsigned long sha_hwcap;
+
+static void __attribute__((constructor)) init_sha_hwcap(void)
+{
+    sha_hwcap = qemu_getauxval(AT_HWCAP);
+}
+
+/*
+ * On little-endian hosts the register image is already in Arm lane order.
+ * Load the complete inputs before the store, including for D == N or M.
+ * SHA512 uses the SHA3 assembler extension but its own Linux HWCAP bit.
+ */
+#define ARM_SHA_3(CAP, EXT, INSN) do {                                      \
+    if (sha_hwcap & HWCAP_##CAP) {                                          \
+        uint8x16_t d = vld1q_u8(vd);                                        \
+        uint8x16_t n = vld1q_u8(vn);                                        \
+        uint8x16_t m = vld1q_u8(vm);                                        \
+        asm(".arch_extension " EXT "\n\t" INSN                              \
+            : "+w"(d) : "w"(n), "w"(m));                                    \
+        vst1q_u8(vd, d);                                                    \
+        clear_tail_16(vd, desc);                                            \
+        return;                                                             \
+    }                                                                       \
+} while (0)
+
+#define ARM_SHA_2(CAP, EXT, INSN, SRC) do {                                 \
+    if (sha_hwcap & HWCAP_##CAP) {                                          \
+        uint8x16_t d = vld1q_u8(vd);                                        \
+        uint8x16_t m = vld1q_u8(SRC);                                       \
+        asm(".arch_extension " EXT "\n\t" INSN : "+w"(d) : "w"(m));         \
+        vst1q_u8(vd, d);                                                    \
+        clear_tail_16(vd, desc);                                            \
+        return;                                                             \
+    }                                                                       \
+} while (0)
+#else
+#define ARM_SHA_3(CAP, EXT, INSN) ((void)0)
+#define ARM_SHA_2(CAP, EXT, INSN, SRC) ((void)0)
+#endif
+
 /*
  * SHA-1 logical functions
  */
@@ -228,6 +264,7 @@ static void sha1su1_x86(void *vd, const void *vm, uint32_t desc)
 
 void HELPER(crypto_sha1su0)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA1, "sha2", "sha1su0 %0.4s, %1.4s, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha1su0_x86(vd, vn, vm, desc);
@@ -245,116 +282,98 @@ void HELPER(crypto_sha1su0)(void *vd, void *vn, void *vm, uint32_t desc)
     clear_tail_16(vd, desc);
 }
 
-static inline void crypto_sha1_3reg(uint64_t *rd, uint64_t *rn,
-                                    uint64_t *rm, uint32_t desc,
-                                    uint32_t (*fn)(union CRYPTO_STATE *d))
+static inline void QEMU_ALWAYS_INLINE
+crypto_sha1_3reg(uint32_t *d, const uint32_t *n, const uint32_t *m,
+                 uint32_t desc, uint32_t (*fn)(uint32_t, uint32_t, uint32_t))
 {
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    int i;
+    uint32_t a = d[H4(0)], b = d[H4(1)], c = d[H4(2)], t = d[H4(3)];
+    uint32_t e = n[H4(0)];
 
-    for (i = 0; i < 4; i++) {
-        uint32_t t = fn(&d);
+    /* Rotate the role of the five registers, writing only E and B. */
+#define SHA1_STEP(A, B, C, D, E, I) do {                                    \
+    E += rol32(A, 5) + fn(B, C, D) + m[H4(I)];                              \
+    B = ror32(B, 2);                                                        \
+} while (0)
+    SHA1_STEP(a, b, c, t, e, 0);
+    SHA1_STEP(e, a, b, c, t, 1);
+    SHA1_STEP(t, e, a, b, c, 2);
+    SHA1_STEP(c, t, e, a, b, 3);
+#undef SHA1_STEP
 
-        t += rol32(CR_ST_WORD(d, 0), 5) + CR_ST_WORD(n, 0)
-             + CR_ST_WORD(m, i);
-
-        CR_ST_WORD(n, 0) = CR_ST_WORD(d, 3);
-        CR_ST_WORD(d, 3) = CR_ST_WORD(d, 2);
-        CR_ST_WORD(d, 2) = ror32(CR_ST_WORD(d, 1), 2);
-        CR_ST_WORD(d, 1) = CR_ST_WORD(d, 0);
-        CR_ST_WORD(d, 0) = t;
-    }
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
-    clear_tail_16(rd, desc);
-}
-
-static uint32_t do_sha1c(union CRYPTO_STATE *d)
-{
-    return cho(CR_ST_WORD(*d, 1), CR_ST_WORD(*d, 2), CR_ST_WORD(*d, 3));
+    d[H4(0)] = b;
+    d[H4(1)] = c;
+    d[H4(2)] = t;
+    d[H4(3)] = e;
+    clear_tail_16(d, desc);
 }
 
 void HELPER(crypto_sha1c)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA1, "sha2", "sha1c %q0, %s1, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha1c_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    crypto_sha1_3reg(vd, vn, vm, desc, do_sha1c);
-}
-
-static uint32_t do_sha1p(union CRYPTO_STATE *d)
-{
-    return par(CR_ST_WORD(*d, 1), CR_ST_WORD(*d, 2), CR_ST_WORD(*d, 3));
+    crypto_sha1_3reg(vd, vn, vm, desc, cho);
 }
 
 void HELPER(crypto_sha1p)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA1, "sha2", "sha1p %q0, %s1, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha1p_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    crypto_sha1_3reg(vd, vn, vm, desc, do_sha1p);
-}
-
-static uint32_t do_sha1m(union CRYPTO_STATE *d)
-{
-    return maj(CR_ST_WORD(*d, 1), CR_ST_WORD(*d, 2), CR_ST_WORD(*d, 3));
+    crypto_sha1_3reg(vd, vn, vm, desc, par);
 }
 
 void HELPER(crypto_sha1m)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA1, "sha2", "sha1m %q0, %s1, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha1m_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    crypto_sha1_3reg(vd, vn, vm, desc, do_sha1m);
+    crypto_sha1_3reg(vd, vn, vm, desc, maj);
 }
 
 void HELPER(crypto_sha1h)(void *vd, void *vm, uint32_t desc)
 {
     uint64_t *rd = vd;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+    const uint32_t *m = vm;
 
-    CR_ST_WORD(m, 0) = ror32(CR_ST_WORD(m, 0), 2);
-    CR_ST_WORD(m, 1) = CR_ST_WORD(m, 2) = CR_ST_WORD(m, 3) = 0;
-
-    rd[0] = m.l[0];
-    rd[1] = m.l[1];
+    rd[0] = ror32(m[H4(0)], 2);
+    rd[1] = 0;
 
     clear_tail_16(vd, desc);
 }
 
 void HELPER(crypto_sha1su1)(void *vd, void *vm, uint32_t desc)
 {
+    ARM_SHA_2(SHA1, "sha2", "sha1su1 %0.4s, %1.4s", vm);
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha1su1_x86(vd, vm, desc);
         return;
     }
 #endif
-    uint64_t *rd = vd;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+    uint32_t *d = vd;
+    const uint32_t *m = vm;
+    uint32_t d0 = rol32(d[H4(0)] ^ m[H4(1)], 1);
+    uint32_t d1 = rol32(d[H4(1)] ^ m[H4(2)], 1);
+    uint32_t d2 = rol32(d[H4(2)] ^ m[H4(3)], 1);
+    uint32_t d3 = rol32(d[H4(3)] ^ d0, 1);
 
-    CR_ST_WORD(d, 0) = rol32(CR_ST_WORD(d, 0) ^ CR_ST_WORD(m, 1), 1);
-    CR_ST_WORD(d, 1) = rol32(CR_ST_WORD(d, 1) ^ CR_ST_WORD(m, 2), 1);
-    CR_ST_WORD(d, 2) = rol32(CR_ST_WORD(d, 2) ^ CR_ST_WORD(m, 3), 1);
-    CR_ST_WORD(d, 3) = rol32(CR_ST_WORD(d, 3) ^ CR_ST_WORD(d, 0), 1);
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
+    d[H4(0)] = d0;
+    d[H4(1)] = d1;
+    d[H4(2)] = d2;
+    d[H4(3)] = d3;
 
     clear_tail_16(vd, desc);
 }
@@ -395,8 +414,12 @@ sha256_rounds_x86(void *vd, const void *vn, const void *vm, bool h2)
     __m128i abcd = _mm_loadu_si128(h2 ? vn : vd);
     __m128i efgh = _mm_loadu_si128(h2 ? vd : vn);
     __m128i wk = _mm_loadu_si128(vm);
-    __m128i abef = _mm_shuffle_epi32(_mm_unpacklo_epi64(abcd, efgh), 0x1b);
-    __m128i cdgh = _mm_shuffle_epi32(_mm_unpackhi_epi64(abcd, efgh), 0x1b);
+    __m128 lo = _mm_shuffle_ps(_mm_castsi128_ps(efgh), _mm_castsi128_ps(abcd),
+                               _MM_SHUFFLE(0, 1, 0, 1));
+    __m128 hi = _mm_shuffle_ps(_mm_castsi128_ps(efgh), _mm_castsi128_ps(abcd),
+                               _MM_SHUFFLE(2, 3, 2, 3));
+    __m128i abef = _mm_castps_si128(lo);
+    __m128i cdgh = _mm_castps_si128(hi);
     __m128 result;
 
     cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
@@ -452,124 +475,105 @@ static void sha256su1_x86(void *vd, const void *vn, const void *vm,
 
 void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA2, "sha2", "sha256h %q0, %q1, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha256h_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    uint64_t *rd = vd;
-    uint64_t *rn = vn;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    int i;
+    uint32_t *out = vd;
+    const uint32_t *n = vn, *m = vm;
+    uint32_t a = out[H4(0)], b = out[H4(1)], c = out[H4(2)], d = out[H4(3)];
+    uint32_t e = n[H4(0)], f = n[H4(1)], g = n[H4(2)], h = n[H4(3)];
 
-    for (i = 0; i < 4; i++) {
-        uint32_t t = cho(CR_ST_WORD(n, 0), CR_ST_WORD(n, 1), CR_ST_WORD(n, 2))
-                     + CR_ST_WORD(n, 3) + S1(CR_ST_WORD(n, 0))
-                     + CR_ST_WORD(m, i);
+#define SHA256_STEP(A, B, C, D, E, F, G, H, I) do {                         \
+    uint32_t t = H + S1(E) + cho(E, F, G) + m[H4(I)];                       \
+    D += t;                                                                 \
+    H = t + S0(A) + maj(A, B, C);                                           \
+} while (0)
+    SHA256_STEP(a, b, c, d, e, f, g, h, 0);
+    SHA256_STEP(h, a, b, c, d, e, f, g, 1);
+    SHA256_STEP(g, h, a, b, c, d, e, f, 2);
+    SHA256_STEP(f, g, h, a, b, c, d, e, 3);
+#undef SHA256_STEP
 
-        CR_ST_WORD(n, 3) = CR_ST_WORD(n, 2);
-        CR_ST_WORD(n, 2) = CR_ST_WORD(n, 1);
-        CR_ST_WORD(n, 1) = CR_ST_WORD(n, 0);
-        CR_ST_WORD(n, 0) = CR_ST_WORD(d, 3) + t;
-
-        t += maj(CR_ST_WORD(d, 0), CR_ST_WORD(d, 1), CR_ST_WORD(d, 2))
-             + S0(CR_ST_WORD(d, 0));
-
-        CR_ST_WORD(d, 3) = CR_ST_WORD(d, 2);
-        CR_ST_WORD(d, 2) = CR_ST_WORD(d, 1);
-        CR_ST_WORD(d, 1) = CR_ST_WORD(d, 0);
-        CR_ST_WORD(d, 0) = t;
-    }
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
+    out[H4(0)] = e;
+    out[H4(1)] = f;
+    out[H4(2)] = g;
+    out[H4(3)] = h;
     clear_tail_16(vd, desc);
 }
 
 void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA2, "sha2", "sha256h2 %q0, %q1, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha256h2_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    uint64_t *rd = vd;
-    uint64_t *rn = vn;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    int i;
+    uint32_t *out = vd;
+    const uint32_t *n = vn, *m = vm;
+    uint32_t e = out[H4(0)], f = out[H4(1)], g = out[H4(2)], h = out[H4(3)];
 
-    for (i = 0; i < 4; i++) {
-        uint32_t t = cho(CR_ST_WORD(d, 0), CR_ST_WORD(d, 1), CR_ST_WORD(d, 2))
-                     + CR_ST_WORD(d, 3) + S1(CR_ST_WORD(d, 0))
-                     + CR_ST_WORD(m, i);
+    /* H2 needs only E..H and consumes D..A from the original state. */
+    h += S1(e) + cho(e, f, g) + m[H4(0)] + n[H4(3)];
+    g += S1(h) + cho(h, e, f) + m[H4(1)] + n[H4(2)];
+    f += S1(g) + cho(g, h, e) + m[H4(2)] + n[H4(1)];
+    e += S1(f) + cho(f, g, h) + m[H4(3)] + n[H4(0)];
 
-        CR_ST_WORD(d, 3) = CR_ST_WORD(d, 2);
-        CR_ST_WORD(d, 2) = CR_ST_WORD(d, 1);
-        CR_ST_WORD(d, 1) = CR_ST_WORD(d, 0);
-        CR_ST_WORD(d, 0) = CR_ST_WORD(n, 3 - i) + t;
-    }
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
+    out[H4(0)] = e;
+    out[H4(1)] = f;
+    out[H4(2)] = g;
+    out[H4(3)] = h;
     clear_tail_16(vd, desc);
 }
 
 void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 {
+    ARM_SHA_2(SHA2, "sha2", "sha256su0 %0.4s, %1.4s", vm);
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha256su0_x86(vd, vm, desc);
         return;
     }
 #endif
-    uint64_t *rd = vd;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+    uint32_t *d = vd;
+    const uint32_t *m = vm;
+    uint32_t d0 = d[H4(0)] + s0(d[H4(1)]);
+    uint32_t d1 = d[H4(1)] + s0(d[H4(2)]);
+    uint32_t d2 = d[H4(2)] + s0(d[H4(3)]);
+    uint32_t d3 = d[H4(3)] + s0(m[H4(0)]);
 
-    CR_ST_WORD(d, 0) += s0(CR_ST_WORD(d, 1));
-    CR_ST_WORD(d, 1) += s0(CR_ST_WORD(d, 2));
-    CR_ST_WORD(d, 2) += s0(CR_ST_WORD(d, 3));
-    CR_ST_WORD(d, 3) += s0(CR_ST_WORD(m, 0));
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
+    d[H4(0)] = d0;
+    d[H4(1)] = d1;
+    d[H4(2)] = d2;
+    d[H4(3)] = d3;
 
     clear_tail_16(vd, desc);
 }
 
 void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA2, "sha2", "sha256su1 %0.4s, %1.4s, %2.4s");
 #ifdef __x86_64__
     if (likely(cpuinfo & CPUINFO_SHA256)) {
         sha256su1_x86(vd, vn, vm, desc);
         return;
     }
 #endif
-    uint64_t *rd = vd;
-    uint64_t *rn = vn;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+    uint32_t *d = vd;
+    const uint32_t *n = vn, *m = vm;
+    uint32_t m0 = m[H4(0)];
+    uint32_t d0 = d[H4(0)] + s1(m[H4(2)]) + n[H4(1)];
+    uint32_t d1 = d[H4(1)] + s1(m[H4(3)]) + n[H4(2)];
 
-    CR_ST_WORD(d, 0) += s1(CR_ST_WORD(m, 2)) + CR_ST_WORD(n, 1);
-    CR_ST_WORD(d, 1) += s1(CR_ST_WORD(m, 3)) + CR_ST_WORD(n, 2);
-    CR_ST_WORD(d, 2) += s1(CR_ST_WORD(d, 0)) + CR_ST_WORD(n, 3);
-    CR_ST_WORD(d, 3) += s1(CR_ST_WORD(d, 1)) + CR_ST_WORD(m, 0);
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
+    d[H4(0)] = d0;
+    d[H4(1)] = d1;
+    d[H4(2)] += s1(d0) + n[H4(3)];
+    d[H4(3)] += s1(d1) + m0;
 
     clear_tail_16(vd, desc);
 }
@@ -581,11 +585,6 @@ void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
 static uint64_t cho512(uint64_t x, uint64_t y, uint64_t z)
 {
     return (x & (y ^ z)) ^ z;
-}
-
-static uint64_t maj512(uint64_t x, uint64_t y, uint64_t z)
-{
-    return (x & y) | ((x | y) & z);
 }
 
 static uint64_t S0_512(uint64_t x)
@@ -610,6 +609,7 @@ static uint64_t s1_512(uint64_t x)
 
 void HELPER(crypto_sha512h)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA512, "sha3", "sha512h %q0, %q1, %2.2d");
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
@@ -627,14 +627,19 @@ void HELPER(crypto_sha512h)(void *vd, void *vn, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha512h2)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA512, "sha3", "sha512h2 %q0, %q1, %2.2d");
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
     uint64_t d0 = rd[0];
     uint64_t d1 = rd[1];
 
-    d1 += S0_512(rm[0]) + maj512(rn[0], rm[1], rm[0]);
-    d0 += S0_512(d1) + maj512(d1, rm[0], rm[1]);
+    /* Both majorities share two operands. */
+    uint64_t both = rm[0] & rm[1];
+    uint64_t either = rm[0] | rm[1];
+
+    d1 += S0_512(rm[0]) + (both | (either & rn[0]));
+    d0 += S0_512(d1) + (both | (either & d1));
 
     rd[0] = d0;
     rd[1] = d1;
@@ -644,6 +649,7 @@ void HELPER(crypto_sha512h2)(void *vd, void *vn, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha512su0)(void *vd, void *vn, uint32_t desc)
 {
+    ARM_SHA_2(SHA512, "sha3", "sha512su0 %0.2d, %1.2d", vn);
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t d0 = rd[0];
@@ -660,6 +666,7 @@ void HELPER(crypto_sha512su0)(void *vd, void *vn, uint32_t desc)
 
 void HELPER(crypto_sha512su1)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+    ARM_SHA_3(SHA512, "sha3", "sha512su1 %0.2d, %1.2d, %2.2d");
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
@@ -670,63 +677,51 @@ void HELPER(crypto_sha512su1)(void *vd, void *vn, void *vm, uint32_t desc)
     clear_tail_16(vd, desc);
 }
 
+#undef ARM_SHA_2
+#undef ARM_SHA_3
+
+static inline uint32_t sm3_p1(uint32_t t)
+{
+    return t ^ rol32(t, 15) ^ rol32(t, 23);
+}
+
 void HELPER(crypto_sm3partw1)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    uint64_t *rd = vd;
-    uint64_t *rn = vn;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    uint32_t t;
+    uint32_t *d = vd;
+    const uint32_t *n = vn, *m = vm;
+    uint32_t d0 = sm3_p1(d[H4(0)] ^ n[H4(0)] ^ rol32(m[H4(1)], 15));
 
-    t = CR_ST_WORD(d, 0) ^ CR_ST_WORD(n, 0) ^ ror32(CR_ST_WORD(m, 1), 17);
-    CR_ST_WORD(d, 0) = t ^ ror32(t, 17) ^ ror32(t, 9);
-
-    t = CR_ST_WORD(d, 1) ^ CR_ST_WORD(n, 1) ^ ror32(CR_ST_WORD(m, 2), 17);
-    CR_ST_WORD(d, 1) = t ^ ror32(t, 17) ^ ror32(t, 9);
-
-    t = CR_ST_WORD(d, 2) ^ CR_ST_WORD(n, 2) ^ ror32(CR_ST_WORD(m, 3), 17);
-    CR_ST_WORD(d, 2) = t ^ ror32(t, 17) ^ ror32(t, 9);
-
-    t = CR_ST_WORD(d, 3) ^ CR_ST_WORD(n, 3) ^ ror32(CR_ST_WORD(d, 0), 17);
-    CR_ST_WORD(d, 3) = t ^ ror32(t, 17) ^ ror32(t, 9);
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
+    /* Each subsequent step reads only higher lanes of the inputs. */
+    d[H4(0)] = d0;
+    d[H4(1)] = sm3_p1(d[H4(1)] ^ n[H4(1)] ^ rol32(m[H4(2)], 15));
+    d[H4(2)] = sm3_p1(d[H4(2)] ^ n[H4(2)] ^ rol32(m[H4(3)], 15));
+    d[H4(3)] = sm3_p1(d[H4(3)] ^ n[H4(3)] ^ rol32(d0, 15));
     clear_tail_16(vd, desc);
 }
 
 void HELPER(crypto_sm3partw2)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    uint64_t *rd = vd;
-    uint64_t *rn = vn;
-    uint64_t *rm = vm;
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    uint32_t t = CR_ST_WORD(n, 0) ^ ror32(CR_ST_WORD(m, 0), 25);
+    uint32_t *d = vd;
+    const uint32_t *n = vn, *m = vm;
+    uint32_t t = n[H4(0)] ^ rol32(m[H4(0)], 7);
+    uint32_t d0 = d[H4(0)] ^ t;
+    uint32_t d1 = d[H4(1)] ^ n[H4(1)] ^ rol32(m[H4(1)], 7);
+    uint32_t d2 = d[H4(2)] ^ n[H4(2)] ^ rol32(m[H4(2)], 7);
+    uint32_t d3 = d[H4(3)] ^ n[H4(3)] ^ rol32(m[H4(3)], 7) ^
+                  rol32(sm3_p1(t), 15);
 
-    CR_ST_WORD(d, 0) ^= t;
-    CR_ST_WORD(d, 1) ^= CR_ST_WORD(n, 1) ^ ror32(CR_ST_WORD(m, 1), 25);
-    CR_ST_WORD(d, 2) ^= CR_ST_WORD(n, 2) ^ ror32(CR_ST_WORD(m, 2), 25);
-    CR_ST_WORD(d, 3) ^= CR_ST_WORD(n, 3) ^ ror32(CR_ST_WORD(m, 3), 25) ^
-                        ror32(t, 17) ^ ror32(t, 2) ^ ror32(t, 26);
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
+    d[H4(0)] = d0;
+    d[H4(1)] = d1;
+    d[H4(2)] = d2;
+    d[H4(3)] = d3;
     clear_tail_16(vd, desc);
 }
 
 static inline void QEMU_ALWAYS_INLINE
-crypto_sm3tt(uint64_t *rd, uint64_t *rn, uint64_t *rm,
+crypto_sm3tt(uint32_t *rd, const uint32_t *rn, const uint32_t *rm,
              uint32_t desc, uint32_t opcode)
 {
-    union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+    uint32_t a = rd[H4(3)], b = rd[H4(2)], c = rd[H4(1)];
     uint32_t imm2 = simd_data(desc);
     uint32_t t;
 
@@ -734,40 +729,33 @@ crypto_sm3tt(uint64_t *rd, uint64_t *rn, uint64_t *rm,
 
     if (opcode == 0 || opcode == 2) {
         /* SM3TT1A, SM3TT2A */
-        t = par(CR_ST_WORD(d, 3), CR_ST_WORD(d, 2), CR_ST_WORD(d, 1));
+        t = par(a, b, c);
     } else if (opcode == 1) {
         /* SM3TT1B */
-        t = maj(CR_ST_WORD(d, 3), CR_ST_WORD(d, 2), CR_ST_WORD(d, 1));
+        t = maj(a, b, c);
     } else if (opcode == 3) {
         /* SM3TT2B */
-        t = cho(CR_ST_WORD(d, 3), CR_ST_WORD(d, 2), CR_ST_WORD(d, 1));
+        t = cho(a, b, c);
     } else {
         qemu_build_not_reached();
     }
 
-    t += CR_ST_WORD(d, 0) + CR_ST_WORD(m, imm2);
-
-    CR_ST_WORD(d, 0) = CR_ST_WORD(d, 1);
+    t += rd[H4(0)] + rm[H4(imm2)];
 
     if (opcode < 2) {
         /* SM3TT1A, SM3TT1B */
-        t += CR_ST_WORD(n, 3) ^ ror32(CR_ST_WORD(d, 3), 20);
-
-        CR_ST_WORD(d, 1) = ror32(CR_ST_WORD(d, 2), 23);
+        t += rn[H4(3)] ^ ror32(a, 20);
+        rd[H4(1)] = ror32(b, 23);
     } else {
         /* SM3TT2A, SM3TT2B */
-        t += CR_ST_WORD(n, 3);
+        t += rn[H4(3)];
         t ^= rol32(t, 9) ^ rol32(t, 17);
-
-        CR_ST_WORD(d, 1) = ror32(CR_ST_WORD(d, 2), 13);
+        rd[H4(1)] = ror32(b, 13);
     }
 
-    CR_ST_WORD(d, 2) = CR_ST_WORD(d, 3);
-    CR_ST_WORD(d, 3) = t;
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-
+    rd[H4(0)] = c;
+    rd[H4(2)] = a;
+    rd[H4(3)] = t;
     clear_tail_16(rd, desc);
 }
 
@@ -782,69 +770,50 @@ DO_SM3TT(crypto_sm3tt2b, 3)
 
 #undef DO_SM3TT
 
-static void do_crypto_sm4e(uint64_t *rd, uint64_t *rn, uint64_t *rm)
+static inline void QEMU_ALWAYS_INLINE
+sm4_rounds(uint32_t *out, const uint32_t *n, const uint32_t *m, bool key)
 {
-    union CRYPTO_STATE d = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE n = { .l = { rm[0], rm[1] } };
-    uint32_t t, i;
+    uint32_t a = n[H4(0)], b = n[H4(1)], c = n[H4(2)], d = n[H4(3)];
 
-    for (i = 0; i < 4; i++) {
-        t = CR_ST_WORD(d, (i + 1) % 4) ^
-            CR_ST_WORD(d, (i + 2) % 4) ^
-            CR_ST_WORD(d, (i + 3) % 4) ^
-            CR_ST_WORD(n, i);
+#define SM4_STEP(A, B, C, D, I) do {                                        \
+    uint32_t t = sm4_subword(B ^ C ^ D ^ m[H4(I)]);                         \
+    if (key) {                                                              \
+        A ^= t ^ rol32(t, 13) ^ rol32(t, 23);                               \
+    } else {                                                                \
+        A ^= t ^ rol32(t, 2) ^ rol32(t, 10) ^ rol32(t, 18) ^ rol32(t, 24);  \
+    }                                                                       \
+} while (0)
+    SM4_STEP(a, b, c, d, 0);
+    SM4_STEP(b, c, d, a, 1);
+    SM4_STEP(c, d, a, b, 2);
+    SM4_STEP(d, a, b, c, 3);
+#undef SM4_STEP
 
-        t = sm4_subword(t);
+    out[H4(0)] = a;
+    out[H4(1)] = b;
+    out[H4(2)] = c;
+    out[H4(3)] = d;
+}
 
-        CR_ST_WORD(d, i) ^= t ^ rol32(t, 2) ^ rol32(t, 10) ^ rol32(t, 18) ^
-                            rol32(t, 24);
+static inline void QEMU_ALWAYS_INLINE
+do_sm4(void *vd, void *vn, void *vm, uint32_t desc, bool key)
+{
+    intptr_t opr_sz = simd_oprsz(desc);
+
+    for (intptr_t i = 0; i < opr_sz; i += 16) {
+        sm4_rounds(vd + i, vn + i, vm + i, key);
     }
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
+    clear_tail(vd, opr_sz, simd_maxsz(desc));
 }
 
 void HELPER(crypto_sm4e)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-
-    for (i = 0; i < opr_sz; i += 16) {
-        do_crypto_sm4e(vd + i, vn + i, vm + i);
-    }
-    clear_tail(vd, opr_sz, simd_maxsz(desc));
+    do_sm4(vd, vn, vm, desc, false);
 }
 
-static void do_crypto_sm4ekey(uint64_t *rd, uint64_t *rn, uint64_t *rm)
+void HELPER(crypto_sm4ekey)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    union CRYPTO_STATE d;
-    union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
-    union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
-    uint32_t t, i;
-
-    d = n;
-    for (i = 0; i < 4; i++) {
-        t = CR_ST_WORD(d, (i + 1) % 4) ^
-            CR_ST_WORD(d, (i + 2) % 4) ^
-            CR_ST_WORD(d, (i + 3) % 4) ^
-            CR_ST_WORD(m, i);
-
-        t = sm4_subword(t);
-
-        CR_ST_WORD(d, i) ^= t ^ rol32(t, 13) ^ rol32(t, 23);
-    }
-
-    rd[0] = d.l[0];
-    rd[1] = d.l[1];
-}
-
-void HELPER(crypto_sm4ekey)(void *vd, void *vn, void* vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-
-    for (i = 0; i < opr_sz; i += 16) {
-        do_crypto_sm4ekey(vd + i, vn + i, vm + i);
-    }
-    clear_tail(vd, opr_sz, simd_maxsz(desc));
+    do_sm4(vd, vn, vm, desc, true);
 }
 
 void HELPER(crypto_rax1)(void *vd, void *vn, void *vm, uint32_t desc)
