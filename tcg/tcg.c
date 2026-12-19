@@ -1823,6 +1823,25 @@ static void init_call_layout(TCGHelperInfo *info)
 }
 
 static int indirect_reg_alloc_order[ARRAY_SIZE(tcg_target_reg_alloc_order)];
+
+/*
+ * Split each allocation order into increasing runs. Within a run the
+ * lowest set bit is the first eligible register in the backend's order.
+ */
+static TCGRegSet alloc_runs[2][ARRAY_SIZE(tcg_target_reg_alloc_order) + 1];
+
+static void init_alloc_runs(TCGRegSet *runs, const int *order)
+{
+    int n = 0;
+
+    for (int i = 0; i < ARRAY_SIZE(tcg_target_reg_alloc_order); i++) {
+        if (i && order[i] < order[i - 1]) {
+            n++;
+        }
+        tcg_regset_set_reg(runs[n], order[i]);
+    }
+}
+
 static void process_constraint_sets(void);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
@@ -1860,6 +1879,10 @@ static void tcg_context_init(unsigned max_threads)
     for (; i < ARRAY_SIZE(tcg_target_reg_alloc_order); ++i) {
         indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[i];
     }
+
+    memset(alloc_runs, 0, sizeof(alloc_runs));
+    init_alloc_runs(alloc_runs[0], tcg_target_reg_alloc_order);
+    init_alloc_runs(alloc_runs[1], indirect_reg_alloc_order);
 
     tcg_ctx = s;
     tcg_max_ctxs = max_threads;
@@ -2933,6 +2956,9 @@ void tcg_gen_call7(void *func, TCGHelperInfo *info, TCGTemp *ret, TCGTemp *t1,
     tcg_gen_callN(func, info, ret, args);
 }
 
+/* Mirror the non-NULL entries of the translating thread's reg_to_temp. */
+static __thread TCGRegSet occupied_regs;
+
 static void tcg_reg_alloc_start(TCGContext *s)
 {
     int i, n;
@@ -2964,6 +2990,7 @@ static void tcg_reg_alloc_start(TCGContext *s)
         ts->val_type = val;
     }
 
+    occupied_regs = 0;
     memset(s->reg_to_temp, 0, sizeof(s->reg_to_temp));
 }
 
@@ -4826,9 +4853,11 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
             return;
         }
         s->reg_to_temp[old] = NULL;
+        tcg_regset_reset_reg(occupied_regs, old);
     }
     tcg_debug_assert(s->reg_to_temp[reg] == NULL);
     s->reg_to_temp[reg] = ts;
+    tcg_regset_set_reg(occupied_regs, reg);
     ts->val_type = TEMP_VAL_REG;
     ts->reg = reg;
 }
@@ -4841,6 +4870,7 @@ static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type)
         TCGReg reg = ts->reg;
         tcg_debug_assert(s->reg_to_temp[reg] == ts);
         s->reg_to_temp[reg] = NULL;
+        tcg_regset_reset_reg(occupied_regs, reg);
     }
     ts->val_type = type;
 }
@@ -4931,6 +4961,42 @@ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
     }
 }
 
+static void tcg_reg_free_call_clobbered(TCGContext *s, TCGRegSet allocated_regs)
+{
+    TCGRegSet regs = occupied_regs & tcg_target_call_clobber_regs;
+
+#ifdef CONFIG_DEBUG_TCG
+    for (int i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        assert(tcg_regset_test_reg(occupied_regs, i) ==
+               (s->reg_to_temp[i] != NULL));
+    }
+#endif
+    /* A register spill cannot need another register to store a constant. */
+    while (regs) {
+        tcg_reg_free(s, tcg_regset_first(regs), allocated_regs);
+        regs &= regs - 1;
+    }
+}
+
+/* Single-register constraints can name a register outside the order. */
+static inline int tcg_reg_pick(const TCGRegSet *runs, TCGRegSet set,
+                               TCGRegSet candidates)
+{
+    TCGRegSet avail = set & candidates;
+
+    if (avail) {
+        if (tcg_regset_single(set)) {
+            return tcg_regset_first(avail);
+        }
+        for (int i = 0; runs[i]; i++) {
+            if (avail & runs[i]) {
+                return tcg_regset_first(avail & runs[i]);
+            }
+        }
+    }
+    return -1;
+}
+
 /**
  * tcg_reg_alloc:
  * @required_regs: Set of registers in which we must allocate.
@@ -4945,55 +5011,30 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
                             TCGRegSet allocated_regs,
                             TCGRegSet preferred_regs, bool rev)
 {
-    const int *order = rev ? indirect_reg_alloc_order
-                           : tcg_target_reg_alloc_order;
-    const int n = ARRAY_SIZE(tcg_target_reg_alloc_order);
+    const TCGRegSet *runs = alloc_runs[rev];
     TCGRegSet regs = required_regs & ~allocated_regs;
     TCGRegSet pref = regs & preferred_regs;
     TCGRegSet set = pref ? pref : regs;
+    int reg;
 
     tcg_debug_assert(regs != 0);
 
-    /* Retry with all candidates only if the preference narrowed the set. */
-    for (;;) {
-        if (tcg_regset_single(set)) {
-            TCGReg reg = tcg_regset_first(set);
-            if (!s->reg_to_temp[reg]) {
-                return reg;
-            }
-        } else {
-            for (int i = 0; i < n; i++) {
-                TCGReg reg = order[i];
-                if (!s->reg_to_temp[reg] && tcg_regset_test_reg(set, reg)) {
-                    return reg;
-                }
-            }
-        }
-        if (set == regs) {
-            break;
-        }
-        set = regs;
+    /* Prefer a free register, even outside the preferred set, to a spill. */
+    reg = tcg_reg_pick(runs, set, ~occupied_regs);
+    if (reg < 0 && set != regs) {
+        reg = tcg_reg_pick(runs, regs, ~occupied_regs);
+    }
+    if (reg >= 0) {
+        return reg;
     }
 
-    /* No register is free. Spill in the same order. */
-    set = pref ? pref : regs;
-    for (;;) {
-        if (tcg_regset_single(set)) {
-            TCGReg reg = tcg_regset_first(set);
-            tcg_reg_free(s, reg, allocated_regs);
-            return reg;
-        }
-        for (int i = 0; i < n; i++) {
-            TCGReg reg = order[i];
-            if (tcg_regset_test_reg(set, reg)) {
-                tcg_reg_free(s, reg, allocated_regs);
-                return reg;
-            }
-        }
-        if (set == regs) {
-            break;
-        }
-        set = regs;
+    reg = tcg_reg_pick(runs, set, occupied_regs);
+    if (reg < 0 && set != regs) {
+        reg = tcg_reg_pick(runs, regs, occupied_regs);
+    }
+    if (reg >= 0) {
+        tcg_reg_free(s, reg, allocated_regs);
+        return reg;
     }
     assert_not_reached();
 }
@@ -5451,6 +5492,40 @@ static bool tcg_reg_alloc_addi_global(TCGContext *s, const TCGOp *op)
 }
 #endif
 
+/* Drop the sync bits and output deaths, then visit inputs in operand order. */
+static inline void release_dead_inputs(TCGContext *s, const TCGOp *op,
+                                       int nb_oargs)
+{
+    unsigned dead = (op->life / DEAD_ARG) >> nb_oargs;
+
+    while (dead) {
+        int i = nb_oargs + ctz32(dead);
+        temp_dead(s, arg_temp(op->args[i]));
+        dead &= dead - 1;
+    }
+}
+
+static inline TCGCond tcg_op_cond(const TCGOp *op)
+{
+    switch (op->opc) {
+    case INDEX_op_brcond:
+        return op->args[2];
+    case INDEX_op_setcond:
+    case INDEX_op_negsetcond:
+    case INDEX_op_cmp_vec:
+        return op->args[3];
+    case INDEX_op_brcond2_i32:
+        return op->args[4];
+    case INDEX_op_movcond:
+    case INDEX_op_setcond2_i32:
+    case INDEX_op_cmpsel_vec:
+        return op->args[5];
+    default:
+        /* No condition within opcode. */
+        return TCG_COND_ALWAYS;
+    }
+}
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
@@ -5465,7 +5540,6 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     TCGTemp *ts;
     TCGArg new_args[TCG_MAX_OP_ARGS];
     int const_args[TCG_MAX_OP_ARGS];
-    TCGCond op_cond;
 
     if (def->flags & TCG_OPF_CARRY_IN) {
         tcg_debug_assert(s->carry_live);
@@ -5492,29 +5566,6 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     i_allocated_regs = s->reserved_regs;
     o_allocated_regs = s->reserved_regs;
-
-    switch (op->opc) {
-    case INDEX_op_brcond:
-        op_cond = op->args[2];
-        break;
-    case INDEX_op_setcond:
-    case INDEX_op_negsetcond:
-    case INDEX_op_cmp_vec:
-        op_cond = op->args[3];
-        break;
-    case INDEX_op_brcond2_i32:
-        op_cond = op->args[4];
-        break;
-    case INDEX_op_movcond:
-    case INDEX_op_setcond2_i32:
-    case INDEX_op_cmpsel_vec:
-        op_cond = op->args[5];
-        break;
-    default:
-        /* No condition within opcode. */
-        op_cond = TCG_COND_ALWAYS;
-        break;
-    }
 
     args_ct = opcode_args_ct(op);
 
@@ -5549,7 +5600,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 #endif
 
             if (tcg_target_const_match(ts->val, arg_ct->ct, ts->type,
-                                       op_cond, TCGOP_VECE(op))) {
+                                       tcg_op_cond(op), TCGOP_VECE(op))) {
                 /* constant is OK for instruction */
                 const_args[i] = 1;
                 new_args[i] = ts->val;
@@ -5739,12 +5790,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         tcg_regset_set_reg(i_allocated_regs, reg);
     }
 
-    /* mark dead temporaries and free the associated registers */
-    for (i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
-        if (IS_DEAD_ARG(i)) {
-            temp_dead(s, arg_temp(op->args[i]));
-        }
-    }
+    release_dead_inputs(s, op, nb_oargs);
 
     if (def->flags & TCG_OPF_COND_BRANCH) {
         tcg_reg_alloc_cbranch(s, i_allocated_regs);
@@ -5753,12 +5799,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     } else {
         if (def->flags & TCG_OPF_CALL_CLOBBER) {
             assert_carry_dead(s);
-            /* XXX: permit generic clobber register list ? */
-            for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
-                if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
-                    tcg_reg_free(s, i, i_allocated_regs);
-                }
-            }
+            tcg_reg_free_call_clobbered(s, i_allocated_regs);
         }
         if (def->flags & TCG_OPF_SIDE_EFFECTS) {
             /* sync globals if the op has side effects and might trigger
@@ -6415,19 +6456,8 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         }
     }
 
-    /* Mark dead temporaries and free the associated registers.  */
-    for (i = nb_oargs; i < nb_iargs + nb_oargs; i++) {
-        if (IS_DEAD_ARG(i)) {
-            temp_dead(s, arg_temp(op->args[i]));
-        }
-    }
-
-    /* Clobber call registers.  */
-    for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
-        if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
-            tcg_reg_free(s, i, allocated_regs);
-        }
-    }
+    release_dead_inputs(s, op, nb_oargs);
+    tcg_reg_free_call_clobbered(s, allocated_regs);
 
     /*
      * Save globals if they might be written by the helper,
