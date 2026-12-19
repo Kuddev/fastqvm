@@ -46,6 +46,20 @@ typedef union CPUTLBEntry {
 
 QEMU_BUILD_BUG_ON(sizeof(CPUTLBEntry) != (1 << CPU_TLB_ENTRY_BITS));
 
+/* Input-only bit in CPUTLBEntryFull.tlb_fill_flags, consumed on refill. */
+#define TLB_FILL_TTBR1_GLOBAL (1u << 5)
+
+/* Guest VA and host address are both 64 bits on supported hosts.
+ * A zero length disables the corresponding access. */
+typedef struct CPUTLBLinearPhysmap {
+    uintptr_t va_base;
+    uintptr_t r_limit;
+    uintptr_t w_limit;
+    uintptr_t addend;
+} CPUTLBLinearPhysmap;
+
+QEMU_BUILD_BUG_ON(sizeof(CPUTLBLinearPhysmap) != 4 * sizeof(uintptr_t));
+
 /*
  * Data elements that are per MMU mode, accessed by the fast path.
  * The structure is aligned to aid loading the pair with one insn.
@@ -81,8 +95,16 @@ typedef struct CPUTLBDescFast {
     CPUTLBEntry *table;
     /* One owner-local cache shared across this CPU's modes. */
     struct CPUTLBRamCache *ram_cache;
-    uintptr_t reserved;
+    bool linear_enabled, linear_seed, seed_write;
+    CPUTLBLinearPhysmap linear QEMU_ALIGNED(2 * sizeof(void *));
 } CPUTLBDescFast QEMU_ALIGNED(2 * sizeof(void *));
+
+#ifndef SINAPIS_SHADOW_INLINE
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
+#endif
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) !=
+                  offsetof(CPUTLBDescFast, mask) + sizeof(void *));
+QEMU_BUILD_BUG_ON(__alignof__(CPUTLBDescFast) < 2 * sizeof(void *));
 
 /* Grants run on the owner under the TLB lock, excluding both local
  * invalidation and remote dirty reset. Two revokers may overlap. Clear

@@ -359,6 +359,15 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
         if (cpu->env.sprr_cfg.unified_perms && !res.ttbr1_global) {
             qatomic_set(&cs->tlb_ng_dirty, cs->tlb_ng_dirty | (1u << mmu_idx));
         }
+        /* Only the main APs use unified SPRR. ttbr1_global also requires
+         * a final A64 EL1 leaf (including PAN and guarded regimes). */
+        if (res.ttbr1_global && cpu->env.sprr_cfg.unified_perms &&
+            cpu_tlb_fast(cs, mmu_idx)->linear_enabled &&
+            !arm_feature(&cpu->env, ARM_FEATURE_EL2) &&
+            !arm_feature(&cpu->env, ARM_FEATURE_EL3) &&
+            !res.f.attrs.secure && !res.f.tlb_fill_flags) {
+            res.f.tlb_fill_flags = TLB_FILL_TTBR1_GLOBAL;
+        }
         res.f.extra.arm.pte_attrs = res.cacheattrs.attrs;
         res.f.extra.arm.shareability = res.cacheattrs.shareability;
         if (unlikely(qemu_loglevel_mask(LOG_GUEST_ERROR)) &&
