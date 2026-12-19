@@ -2840,79 +2840,123 @@ void HELPER(gvec_suqadd_d)(void *vd, void *vq, void *vn,
     clear_tail(d, oprsz, simd_maxsz(desc));
 }
 
-#define DO_SRA(NAME, TYPE)                              \
-void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
-{                                                       \
-    intptr_t i, oprsz = simd_oprsz(desc);               \
-    int shift = simd_data(desc);                        \
-    TYPE *d = vd, *n = vn;                              \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {        \
-        d[i] += n[i] >> shift;                          \
-    }                                                   \
-    clear_tail(d, oprsz, simd_maxsz(desc));             \
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector QEMU_ALWAYS_INLINE
+shr_vec(HostVector n, HostVector a, int shift, int bits, bool sign, bool round)
+{
+#ifdef HAVE_A64_NEON
+#define SHR_CASE(B, N)                                                      \
+    case B: {                                                               \
+        int##B##x##N##_t s = vdupq_n_s##B(-shift);                          \
+        uint##B##x##N##_t x = (uint##B##x##N##_t)n;                         \
+        int##B##x##N##_t y = (int##B##x##N##_t)n;                           \
+        if (sign) {                                                         \
+            y = round ? vrshlq_s##B(y, s) : vshlq_s##B(y, s);              \
+            x = (uint##B##x##N##_t)y;                                       \
+        } else {                                                            \
+            x = round ? vrshlq_u##B(x, s) : vshlq_u##B(x, s);              \
+        }                                                                   \
+        return (HostVector)(x + (uint##B##x##N##_t)a);                      \
+    }
+    switch (bits) {
+    SHR_CASE(8, 16)
+    SHR_CASE(16, 8)
+    SHR_CASE(32, 4)
+    SHR_CASE(64, 2)
+    default:
+        g_assert_not_reached();
+    }
+#undef SHR_CASE
+#else
+    __m128i s = _mm_cvtsi32_si128(shift);
+    __m128i t = _mm_cvtsi32_si128(shift - 1);
+    __m128i r;
+
+    /* Take the rounding bit from the original value, even at full width. */
+    switch (bits) {
+    case 8: {
+        __m128i mask = _mm_set1_epi8(255 >> shift);
+
+        r = _mm_srl_epi16(n, s) & mask;
+        if (sign) {
+            r |= _mm_andnot_si128(mask, _mm_cmpgt_epi8(_mm_setzero_si128(), n));
+        }
+        if (round) {
+            a = _mm_add_epi8(a, _mm_srl_epi16(n, t) & _mm_set1_epi8(1));
+        }
+        return _mm_add_epi8(a, r);
+    }
+    case 16:
+        r = sign ? _mm_sra_epi16(n, s) : _mm_srl_epi16(n, s);
+        if (round) {
+            a = _mm_add_epi16(a, _mm_srl_epi16(n, t) & _mm_set1_epi16(1));
+        }
+        return _mm_add_epi16(a, r);
+    case 32:
+        r = sign ? _mm_sra_epi32(n, s) : _mm_srl_epi32(n, s);
+        if (round) {
+            a = _mm_add_epi32(a, _mm_srl_epi32(n, t) & _mm_set1_epi32(1));
+        }
+        return _mm_add_epi32(a, r);
+    default:
+        r = _mm_srl_epi64(n, s);
+        if (sign) {
+            __m128i hi = _mm_shuffle_epi32(n, _MM_SHUFFLE(3, 3, 1, 1));
+            __m128i mask = _mm_srl_epi64(_mm_set1_epi32(-1), s);
+
+            r |= _mm_andnot_si128(mask, _mm_srai_epi32(hi, 31));
+        }
+        if (round) {
+            a = _mm_add_epi64(a, _mm_srl_epi64(n, t) & _mm_set1_epi64x(1));
+        }
+        return _mm_add_epi64(a, r);
+    }
+#endif
 }
 
-DO_SRA(gvec_ssra_b, int8_t)
-DO_SRA(gvec_ssra_h, int16_t)
-DO_SRA(gvec_ssra_s, int32_t)
-DO_SRA(gvec_ssra_d, int64_t)
+#define SHR_LOOP(TYPE, SIGN, ROUND, ACC)                                   \
+    for (intptr_t i = 0; i < size; i += 16) {                               \
+        bool half = size == 8;                                             \
+        HostVector a = ACC ? load_vec(vd + i, half) : (HostVector){ 0 };   \
+        HostVector n = load_vec(vn + i, half);                             \
+        HostVector r = shr_vec(n, a, shift, sizeof(TYPE) * 8, SIGN, ROUND);\
+        store_vec(vd + i, r, half);                                        \
+    }
+#else
+#define SHR_LOOP(TYPE, SIGN, ROUND, ACC)                                   \
+    TYPE *d = vd, *n = vn;                                                 \
+    for (intptr_t i = 0; i < size / sizeof(TYPE); i++) {                    \
+        TYPE t = n[i] >> (shift - ROUND);                                  \
+        TYPE r = ROUND ? (t >> 1) + (t & 1) : t;                           \
+        d[i] = ACC ? d[i] + r : r;                                         \
+    }
+#endif
 
-DO_SRA(gvec_usra_b, uint8_t)
-DO_SRA(gvec_usra_h, uint16_t)
-DO_SRA(gvec_usra_s, uint32_t)
-DO_SRA(gvec_usra_d, uint64_t)
-
-#undef DO_SRA
-
-#define DO_RSHR(NAME, TYPE)                             \
-void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
-{                                                       \
-    intptr_t i, oprsz = simd_oprsz(desc);               \
-    int shift = simd_data(desc);                        \
-    TYPE *d = vd, *n = vn;                              \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {        \
-        TYPE tmp = n[i] >> (shift - 1);                 \
-        d[i] = (tmp >> 1) + (tmp & 1);                  \
-    }                                                   \
-    clear_tail(d, oprsz, simd_maxsz(desc));             \
+#define DO_SHR(NAME, TYPE, SIGN, ROUND, ACC)                               \
+void HELPER(NAME)(void *vd, void *vn, uint32_t desc)                       \
+{                                                                          \
+    intptr_t size = simd_oprsz(desc);                                      \
+    int shift = simd_data(desc);                                           \
+    SHR_LOOP(TYPE, SIGN, ROUND, ACC)                                       \
+    clear_tail(vd, size, simd_maxsz(desc));                                \
 }
 
-DO_RSHR(gvec_srshr_b, int8_t)
-DO_RSHR(gvec_srshr_h, int16_t)
-DO_RSHR(gvec_srshr_s, int32_t)
-DO_RSHR(gvec_srshr_d, int64_t)
+#define DO_SHR_ALL(SUFFIX, BITS)                                           \
+    DO_SHR(gvec_ssra_##SUFFIX, int##BITS##_t, true, false, true)           \
+    DO_SHR(gvec_usra_##SUFFIX, uint##BITS##_t, false, false, true)         \
+    DO_SHR(gvec_srshr_##SUFFIX, int##BITS##_t, true, true, false)          \
+    DO_SHR(gvec_urshr_##SUFFIX, uint##BITS##_t, false, true, false)        \
+    DO_SHR(gvec_srsra_##SUFFIX, int##BITS##_t, true, true, true)           \
+    DO_SHR(gvec_ursra_##SUFFIX, uint##BITS##_t, false, true, true)
 
-DO_RSHR(gvec_urshr_b, uint8_t)
-DO_RSHR(gvec_urshr_h, uint16_t)
-DO_RSHR(gvec_urshr_s, uint32_t)
-DO_RSHR(gvec_urshr_d, uint64_t)
+DO_SHR_ALL(b, 8)
+DO_SHR_ALL(h, 16)
+DO_SHR_ALL(s, 32)
+DO_SHR_ALL(d, 64)
 
-#undef DO_RSHR
-
-#define DO_RSRA(NAME, TYPE)                             \
-void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
-{                                                       \
-    intptr_t i, oprsz = simd_oprsz(desc);               \
-    int shift = simd_data(desc);                        \
-    TYPE *d = vd, *n = vn;                              \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {        \
-        TYPE tmp = n[i] >> (shift - 1);                 \
-        d[i] += (tmp >> 1) + (tmp & 1);                 \
-    }                                                   \
-    clear_tail(d, oprsz, simd_maxsz(desc));             \
-}
-
-DO_RSRA(gvec_srsra_b, int8_t)
-DO_RSRA(gvec_srsra_h, int16_t)
-DO_RSRA(gvec_srsra_s, int32_t)
-DO_RSRA(gvec_srsra_d, int64_t)
-
-DO_RSRA(gvec_ursra_b, uint8_t)
-DO_RSRA(gvec_ursra_h, uint16_t)
-DO_RSRA(gvec_ursra_s, uint32_t)
-DO_RSRA(gvec_ursra_d, uint64_t)
-
-#undef DO_RSRA
+#undef DO_SHR_ALL
+#undef DO_SHR
+#undef SHR_LOOP
 
 #define DO_SRI(NAME, TYPE)                              \
 void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
@@ -4640,16 +4684,82 @@ void HELPER(gvec_cnt_b)(void *vd, void *vn, uint32_t desc)
     clear_tail(vd, size, simd_maxsz(desc));
 }
 
+#ifdef HAVE_X86_SSE2
+static void __attribute__((target("ssse3")))
+rbit_ssse3(void *vd, const void *vn, intptr_t size)
+{
+    const __m128i rev = _mm_setr_epi8(0, 8, 4, 12, 2, 10, 6, 14,
+                                      1, 9, 5, 13, 3, 11, 7, 15);
+    const __m128i mask = _mm_set1_epi8(15);
+    intptr_t i = 0;
+
+#ifdef __AVX2__
+    for (; i + 32 <= size; i += 32) {
+        __m256i v = _mm256_loadu_si256(vn + i);
+        __m256i tab = _mm256_broadcastsi128_si256(rev);
+        __m256i lo = v & _mm256_set1_epi8(15);
+        __m256i hi = _mm256_srli_epi16(v, 4) & _mm256_set1_epi8(15);
+
+        _mm256_storeu_si256(vd + i, _mm256_shuffle_epi8(tab, hi) |
+                            _mm256_shuffle_epi8(_mm256_slli_epi16(tab, 4), lo));
+    }
+#endif
+    for (; i < size; i += 16) {
+        bool half = size == 8;
+        __m128i v = load_vec(vn + i, half);
+        __m128i lo = v & mask;
+        __m128i hi = _mm_srli_epi16(v, 4) & mask;
+
+        store_vec(vd + i, _mm_shuffle_epi8(rev, hi) |
+                  _mm_shuffle_epi8(_mm_slli_epi16(rev, 4), lo), half);
+    }
+}
+
+static inline __m128i rbit_sse2(__m128i v)
+{
+#define SWAP_BITS(N, M)                                                     \
+    v = _mm_slli_epi16(v & _mm_set1_epi8(M), N) |                         \
+        (_mm_srli_epi16(v, N) & _mm_set1_epi8(M))
+    SWAP_BITS(1, 0x55);
+    SWAP_BITS(2, 0x33);
+    SWAP_BITS(4, 0x0f);
+#undef SWAP_BITS
+    return v;
+}
+#endif
+
 /* Reverse bits in each 8 bit word */
 void HELPER(gvec_rbit_b)(void *vd, void *vn, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    intptr_t size = simd_oprsz(desc);
+
+#ifdef HAVE_X86_SSE2
+    if (__builtin_cpu_supports("ssse3")) {
+        rbit_ssse3(vd, vn, size);
+        clear_tail(vd, size, simd_maxsz(desc));
+        return;
+    }
+#endif
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size == 8;
+        HostVector v = load_vec(vn + i, half);
+
+#ifdef HAVE_A64_NEON
+        v = vrbitq_u8(v);
+#else
+        v = rbit_sse2(v);
+#endif
+        store_vec(vd + i, v, half);
+    }
+#else
     uint64_t *d = vd, *n = vn;
 
-    for (i = 0; i < opr_sz / 8; ++i) {
+    for (intptr_t i = 0; i < size / 8; ++i) {
         d[i] = revbit64(bswap64(n[i]));
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+#endif
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 
 void HELPER(gvec_urecpe_s)(void *vd, void *vn, uint32_t desc)
