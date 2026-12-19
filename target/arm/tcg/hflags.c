@@ -235,114 +235,70 @@ static int zt0_exception_el(CPUARMState *env, int el)
     return 0;
 }
 
-/* In the two-range EL1 regime without EL2, HCR is zero and both
- * control registers come from EL1. Keep extensions on the general path. */
-static inline bool hflags_a64_el10(CPUARMState *env, int el, ARMMMUIdx idx)
+/*
+ * With neither EL2 nor EL3, the only FP trap controls for A-profile
+ * EL0/1 are CPACR_EL1.FPEN and the final TFP test in fp_exception_el().
+ * Keep that test even though CPTR_EL3 normally reads as zero here.
+ */
+static inline int fp_exception_el10(CPUARMState *env, int el)
 {
-    ARMCPU *cpu = env_archcpu(env);
+    unsigned int fpen = REG_FIELD_EX64(env->cp15.cpacr_el1, CPACR_EL1, FPEN);
 
-    if (el == 0 ? idx != ARMMMUIdx_E10_0 :
-        el != 1 || (idx != ARMMMUIdx_E10_1 && idx != ARMMMUIdx_E10_1_PAN &&
-                    idx != ARMMMUIdx_GE10_1 && idx != ARMMMUIdx_GE10_1_PAN)) {
-        return false;
+    if (!(fpen & 1) || (el == 0 && fpen == 1)) {
+        return 1;
     }
-    return !(env->features & (BIT_ULL(ARM_FEATURE_EL2) |
-                              BIT_ULL(ARM_FEATURE_EL3) |
-                              BIT_ULL(ARM_FEATURE_PMSA))) &&
-           !cpu_isar_feature(aa64_sve, cpu) &&
-           !cpu_isar_feature(aa64_sme, cpu) &&
-           !cpu_isar_feature(aa64_bti, cpu) &&
-           !cpu_isar_feature(aa64_mte, cpu) &&
-           !FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS);
+    return REG_FIELD_EX64(env->cp15.cptr_el[3], CPTR_EL3, TFP) ? 3 : 0;
 }
 
-static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
-                                        ARMMMUIdx mmu_idx)
+static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el)
 {
     CPUARMTBFlags flags = {};
     uint64_t tcr, hcr, sctlr;
-    int tbii, tbid;
+    ARMMMUIdx mmu_idx;
+    int tbii, tbid, fp_el;
 
     DP_TBFLAG_ANY(flags, AARCH64_STATE, 1);
 
-    if (likely(hflags_a64_el10(env, el, mmu_idx))) {
+    /*
+     * HCR is ineffective, both address ranges use EL1, and GL0 shares
+     * the EL0 MMU index. Only EL1 needs to distinguish PAN and GL1.
+     */
+    if (likely((unsigned)el <= 1 && is_a64(env) &&
+               arm_feature(env, ARM_FEATURE_V6) &&
+               !(env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                  BIT_ULL(ARM_FEATURE_EL2) |
+                                  BIT_ULL(ARM_FEATURE_EL3) |
+                                  BIT_ULL(ARM_FEATURE_PMSA))))) {
+        fp_el = fp_exception_el10(env, el);
+        mmu_idx = ARMMMUIdx_E10_0;
+        if (el == 1) {
+            mmu_idx = env->pstate & PSTATE_PAN ?
+                ARMMMUIdx_E10_1_PAN : ARMMMUIdx_E10_1;
+            if (arm_is_guarded(env)) {
+                mmu_idx |= ARM_MMU_IDX_A_GXF;
+            }
+        }
         tcr = env->cp15.tcr_el[1];
         sctlr = env->cp15.sctlr_el[1];
         tbid = extract64(tcr, 37, 2);
         tbii = tbid & ~extract64(tcr, 51, 2);
-        DP_TBFLAG_A64(flags, TBII, tbii);
-        DP_TBFLAG_A64(flags, TBID, tbid);
         DP_TBFLAG_A64(flags, UNPRIV, el == 1 && !(env->pstate & PSTATE_UAO));
         DP_TBFLAG_ANY(flags, ALIGN_MEM, (sctlr & (SCTLR_M | SCTLR_A)) != SCTLR_M);
-        goto scalar;
+        goto extensions;
     }
 
+    fp_el = fp_exception_el(env, el);
+    mmu_idx = arm_mmu_idx_el(env, el);
     tcr = regime_tcr(env, mmu_idx);
     hcr = arm_hcr_el2_eff(env);
     /* Get control bits for tagged addresses.  */
     tbid = aa64_va_parameter_tbi(tcr, mmu_idx);
     tbii = tbid & ~aa64_va_parameter_tbid(tcr, mmu_idx);
 
-    DP_TBFLAG_A64(flags, TBII, tbii);
-    DP_TBFLAG_A64(flags, TBID, tbid);
-
-    if (cpu_isar_feature(aa64_sve, env_archcpu(env))) {
-        int sve_el = sve_exception_el(env, el);
-
-        /*
-         * If either FP or SVE are disabled, translator does not need len.
-         * If SVE EL > FP EL, FP exception has precedence, and translator
-         * does not need SVE EL.  Save potential re-translations by forcing
-         * the unneeded data to zero.
-         */
-        if (fp_el != 0) {
-            if (sve_el > fp_el) {
-                sve_el = 0;
-            }
-        } else if (sve_el == 0) {
-            DP_TBFLAG_A64(flags, VL, sve_vqm1_for_el(env, el));
-        }
-        DP_TBFLAG_A64(flags, SVEEXC_EL, sve_el);
-    }
-    if (cpu_isar_feature(aa64_sme, env_archcpu(env))) {
-        int sme_el = sme_exception_el(env, el);
-        bool sm = REG_FIELD_EX64(env->svcr, SVCR, SM);
-
-        DP_TBFLAG_A64(flags, SMEEXC_EL, sme_el);
-        if (sme_el == 0) {
-            /* Similarly, do not compute SVL if SME is disabled. */
-            int svl = sve_vqm1_for_el_sm(env, el, true);
-            DP_TBFLAG_A64(flags, SVL, svl);
-            if (sm) {
-                /* If SVE is disabled, we will not have set VL above. */
-                DP_TBFLAG_A64(flags, VL, svl);
-            }
-        }
-        if (sm) {
-            DP_TBFLAG_A64(flags, PSTATE_SM, 1);
-            DP_TBFLAG_A64(flags, SME_TRAP_NONSTREAMING, !sme_fa64(env, el));
-        }
-
-        if (REG_FIELD_EX64(env->svcr, SVCR, ZA)) {
-            DP_TBFLAG_A64(flags, PSTATE_ZA, 1);
-            if (cpu_isar_feature(aa64_sme2, env_archcpu(env))) {
-                int zt0_el = zt0_exception_el(env, el);
-                DP_TBFLAG_A64(flags, ZT0EXC_EL, zt0_el);
-            }
-        }
-    }
-
     sctlr = regime_sctlr(env, stage_1_mmu_idx(mmu_idx));
 
     if (aprofile_require_alignment(env, el, sctlr)) {
         DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);
-    }
-
-    if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
-        /* Note that SCTLR_EL[23].BT == SCTLR_BT1.  */
-        if (sctlr & (el == 0 ? SCTLR_BT0 : SCTLR_BT1)) {
-            DP_TBFLAG_A64(flags, BT, 1);
-        }
     }
 
     /* Compute the condition for using AccType_UNPRIV for LDTR et al. */
@@ -405,6 +361,63 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         }
     }
 
+ extensions:
+    DP_TBFLAG_A64(flags, TBII, tbii);
+    DP_TBFLAG_A64(flags, TBID, tbid);
+
+    if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+        /* Note that SCTLR_EL[23].BT == SCTLR_BT1.  */
+        if (sctlr & (el == 0 ? SCTLR_BT0 : SCTLR_BT1)) {
+            DP_TBFLAG_A64(flags, BT, 1);
+        }
+    }
+
+    if (cpu_isar_feature(aa64_sve, env_archcpu(env))) {
+        int sve_el = sve_exception_el(env, el);
+
+        /*
+         * If either FP or SVE are disabled, translator does not need len.
+         * If SVE EL > FP EL, FP exception has precedence, and translator
+         * does not need SVE EL.  Save potential re-translations by forcing
+         * the unneeded data to zero.
+         */
+        if (fp_el != 0) {
+            if (sve_el > fp_el) {
+                sve_el = 0;
+            }
+        } else if (sve_el == 0) {
+            DP_TBFLAG_A64(flags, VL, sve_vqm1_for_el(env, el));
+        }
+        DP_TBFLAG_A64(flags, SVEEXC_EL, sve_el);
+    }
+    if (cpu_isar_feature(aa64_sme, env_archcpu(env))) {
+        int sme_el = sme_exception_el(env, el);
+        bool sm = REG_FIELD_EX64(env->svcr, SVCR, SM);
+
+        DP_TBFLAG_A64(flags, SMEEXC_EL, sme_el);
+        if (sme_el == 0) {
+            /* Similarly, do not compute SVL if SME is disabled. */
+            int svl = sve_vqm1_for_el_sm(env, el, true);
+            DP_TBFLAG_A64(flags, SVL, svl);
+            if (sm) {
+                /* If SVE is disabled, we will not have set VL above. */
+                DP_TBFLAG_A64(flags, VL, svl);
+            }
+        }
+        if (sm) {
+            DP_TBFLAG_A64(flags, PSTATE_SM, 1);
+            DP_TBFLAG_A64(flags, SME_TRAP_NONSTREAMING, !sme_fa64(env, el));
+        }
+
+        if (REG_FIELD_EX64(env->svcr, SVCR, ZA)) {
+            DP_TBFLAG_A64(flags, PSTATE_ZA, 1);
+            if (cpu_isar_feature(aa64_sme2, env_archcpu(env))) {
+                int zt0_el = zt0_exception_el(env, el);
+                DP_TBFLAG_A64(flags, ZT0EXC_EL, zt0_el);
+            }
+        }
+    }
+
     if (cpu_isar_feature(aa64_mte, env_archcpu(env))) {
         /*
          * Set MTE_ACTIVE if any access may be Checked, and leave clear
@@ -455,7 +468,6 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         DP_TBFLAG_A64(flags, TCMA, aa64_va_parameter_tcma(tcr, mmu_idx));
     }
 
- scalar:
     if (el == 0 && !arm_feature(env, ARM_FEATURE_EL2)) {
         /* Match gt_counter_access, aa64_zva_access and ctr_el0_access.
          * With no EL2 the controlling registers are always EL1's. */
@@ -524,12 +536,15 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
 static CPUARMTBFlags rebuild_hflags_internal(CPUARMState *env)
 {
     int el = arm_current_el(env);
-    int fp_el = fp_exception_el(env, el);
-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+    int fp_el;
+    ARMMMUIdx mmu_idx;
 
     if (is_a64(env)) {
-        return rebuild_hflags_a64(env, el, fp_el, mmu_idx);
-    } else if (arm_feature(env, ARM_FEATURE_M)) {
+        return rebuild_hflags_a64(env, el);
+    }
+    fp_el = fp_exception_el(env, el);
+    mmu_idx = arm_mmu_idx_el(env, el);
+    if (arm_feature(env, ARM_FEATURE_M)) {
         return rebuild_hflags_m32(env, fp_el, mmu_idx);
     } else {
         return rebuild_hflags_a32(env, fp_el, mmu_idx);
@@ -584,10 +599,7 @@ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
 
 void HELPER(rebuild_hflags_a64)(CPUARMState *env, int el)
 {
-    int fp_el = fp_exception_el(env, el);
-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
-
-    env->hflags = rebuild_hflags_a64(env, el, fp_el, mmu_idx);
+    env->hflags = rebuild_hflags_a64(env, el);
 }
 
 static void assert_hflags_rebuild_correctly(CPUARMState *env)
