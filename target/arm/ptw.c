@@ -102,7 +102,7 @@ static bool get_phys_addr_gpc(CPUARMState *env, S1Translate *ptw,
                               ARMMMUFaultInfo *fi);
 
 static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
-                      int user_rw, int prot_rw, int xn, int pxn,
+                      bool sprr, int user_rw, int prot_rw, int xn, int pxn,
                       ARMSecuritySpace in_pa, ARMSecuritySpace out_pa);
 
 /* This mapping is common between ID_AA64MMFR0.PARANGE and TCR_ELx.{I}PS. */
@@ -1156,69 +1156,22 @@ static int simple_ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx, int ap)
 static inline int
 pte_to_sprr_prot_is_guarded(CPUARMState *env, int ap, int xn, int pxn, bool guarded)
 {
-    int el;
-    int sprr_idx;
-    uint64_t sprr_perm;
-    int attr;
-    int prot;
+    /* The caller has checked SPRR_CONFIG. Re-read the current table on
+     * every leaf, including PWC hits. Bits 3:2 select guarded permissions.
+     * In normal mode 0x7 denies RW and 0x9 grants execute only. */
+    enum { R = PAGE_READ, X = PAGE_EXEC, RX = R | X, RW = R | PAGE_WRITE };
+    static const uint8_t normal[16] = {
+        0, RX, R, RW,  0, RX, R, 0,  0, X, R, RW,  0, RX, R, RW,
+    };
+    static const uint8_t gxf[4] = { 0, RX, R, RW };
+    int el = arm_current_el(env);
+    int idx = ((ap << 2) | (xn << 1) | pxn) & 0xf;
 
-    if (!arm_is_sprr_enabled(env)) {
-        return PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-    }
-
-    el = arm_current_el(env);
     assert(el < 2);
+    unsigned attr = SPRR_EXTRACT_IDX_ATTR(env->sprr.sprr_el_br_el1[el][el],
+                                          idx);
 
-    sprr_idx = ((ap << 2) | (xn << 1) | pxn) & 0xf;
-    sprr_perm = env->sprr.sprr_el_br_el1[el][el];
-
-    attr = SPRR_EXTRACT_IDX_ATTR(sprr_perm, sprr_idx);
-    prot = 0;
-
-    if (guarded) {
-        switch (attr >> 2) {
-        case 0:
-            prot = 0;
-            break;
-        case 1:
-            prot = PAGE_READ | PAGE_EXEC;
-            break;
-        case 2:
-            prot = PAGE_READ;
-            break;
-        case 3:
-            prot = PAGE_READ | PAGE_WRITE;
-            break;
-        default:
-            assert_not_reached();
-        }
-    } else {
-        switch (attr & 3) {
-        case 0:
-            prot = 0;
-            break;
-        case 1:
-            prot = PAGE_READ | PAGE_EXEC;
-            if ((attr >> 2) == 2) {
-                prot = PAGE_EXEC;
-            }
-            break;
-        case 2:
-            prot = PAGE_READ;
-            break;
-        case 3:
-            prot = PAGE_READ | PAGE_WRITE;
-            if ((attr >> 2) == 1) {
-                /* No R/W in EL if RX in GXF */
-                prot = 0;
-            }
-            break;
-        default:
-            assert_not_reached();
-        }
-    }
-
-    return prot;
+    return guarded ? gxf[attr >> 2] : normal[attr];
 }
 
 
@@ -1505,7 +1458,8 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
         }
 #endif
 
-        result->f.prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw,
+        result->f.prot = get_S1prot(env, mmu_idx, false,
+                                    arm_is_sprr_enabled(env), user_rw, prot_rw,
                                     xn, pxn, result->f.attrs.space, out_space);
         if (ptw->in_prot_check & ~result->f.prot) {
             /* Access permission fault.  */
@@ -1582,6 +1536,7 @@ static int get_S2prot(CPUARMState *env, int s2ap, int xn, bool s1_is_el0)
  * @env:     CPUARMState
  * @mmu_idx: MMU index indicating required translation regime
  * @is_aa64: TRUE if AArch64
+ * @sprr: whether SPRR is enabled for this leaf
  * @user_rw: Translated AP for user access
  * @prot_rw: Translated AP for privileged access
  * @xn:      XN (execute-never) bit
@@ -1590,7 +1545,7 @@ static int get_S2prot(CPUARMState *env, int s2ap, int xn, bool s1_is_el0)
  * @out_pa:  The output pa space, modified by NSTable, NS, and NSE
  */
 static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
-                      int user_rw, int prot_rw, int xn, int pxn,
+                      bool sprr, int user_rw, int prot_rw, int xn, int pxn,
                       ARMSecuritySpace in_pa, ARMSecuritySpace out_pa)
 {
     ARMCPU *cpu = env_archcpu(env);
@@ -1601,7 +1556,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
     assert(!regime_is_stage2(mmu_idx));
 
     if (is_user) {
-        if (!arm_is_sprr_enabled(env)) {
+        if (!sprr) {
             prot_rw = user_rw;
         }
     } else {
@@ -1613,7 +1568,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
          * We make the IMPDEF choices that SCR_EL3.SIF and Realm EL2&0
          * do not affect EPAN.
          */
-        if (env->sprr_cfg.unified_perms && arm_is_sprr_enabled(env)) {
+        if (env->sprr_cfg.unified_perms && sprr) {
             /*
              * M1-style SPRR: the AP/XN bits index the permission tables;
              * what EL0 may do with a page is not known from them, so the
@@ -1678,7 +1633,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
         wxn = regime_sctlr(env, mmu_idx) & SCTLR_WXN;
     }
 
-    if (arm_is_sprr_enabled(env)) {
+    if (sprr) {
         xn = pxn;
     }
 
@@ -1690,7 +1645,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
          * not apply.
          */
         if (regime_has_2_ranges(mmu_idx) && !is_user) {
-            if (env->sprr_cfg.unified_perms && arm_is_sprr_enabled(env)) {
+            if (env->sprr_cfg.unified_perms && sprr) {
                 xn = pxn;
             } else {
                 xn = pxn || (user_rw & PAGE_WRITE);
@@ -1993,22 +1948,15 @@ static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
     }
     hash = prefix ^ (prefix >> 8) ^ (ttbr >> 12) ^ asid ^ idx;
     entry = &cache->pwc[hash % ARRAY_SIZE(cache->pwc)];
-    key->local_gen = cache->pwc_local_gen;
-    key->global_gen = qatomic_load_acquire(&arm_pwc_global_gen);
-    key->mmu_idx = idx;
-    key->prefix = prefix;
-    key->ttbr = ttbr;
-    key->tcr = tcr;
-    key->asid = asid;
-    key->stride = stride;
-    key->start_level = level;
-    key->be = regime_translation_big_endian(env, idx);
+    uint64_t local_gen = cache->pwc_local_gen;
+    uint64_t global_gen = qatomic_load_acquire(&arm_pwc_global_gen);
+    bool be = regime_translation_big_endian(env, idx);
 
-    if (entry->local_gen == key->local_gen &&
-        entry->global_gen == key->global_gen && entry->mmu_idx == idx &&
+    if (entry->local_gen == local_gen &&
+        entry->global_gen == global_gen && entry->mmu_idx == idx &&
         entry->prefix == prefix && entry->ttbr == ttbr && entry->tcr == tcr &&
         entry->asid == asid && entry->stride == stride &&
-        entry->start_level == level && entry->be == key->be) {
+        entry->start_level == level && entry->be == be) {
         hwaddr off = (va >> stride) & MAKE_64BIT_MASK(3, stride);
 
         ptw->out_virt = ptw->out_phys = entry->table + off;
@@ -2019,6 +1967,17 @@ static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
         key->tableattrs = entry->tableattrs;
         return NULL;
     }
+    /* Only a miss needs a key for the later pwc_fill. */
+    key->local_gen = local_gen;
+    key->global_gen = global_gen;
+    key->mmu_idx = idx;
+    key->prefix = prefix;
+    key->ttbr = ttbr;
+    key->tcr = tcr;
+    key->asid = asid;
+    key->stride = stride;
+    key->start_level = level;
+    key->be = be;
     return entry;
 }
 
@@ -2051,6 +2010,9 @@ static void pwc_fill(S1Translate *ptw, ARMPWCEntry *entry,
 
 static bool nv_nv1_enabled(CPUARMState *env, S1Translate *ptw)
 {
+    if (!arm_feature(env, ARM_FEATURE_EL2)) {
+        return false;
+    }
     uint64_t hcr = arm_hcr_el2_eff_secstate(env, ptw->in_space);
     return (hcr & (HCR_NV | HCR_NV1)) == (HCR_NV | HCR_NV1);
 }
@@ -2093,6 +2055,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     uint32_t el = regime_el(env, mmu_idx);
     uint64_t descaddrmask;
     bool aarch64 = arm_el_is_aa64(env, el);
+    bool stage2 = regime_is_stage2(mmu_idx);
     uint64_t descriptor, new_descriptor;
     ARMSecuritySpace out_space;
     bool device;
@@ -2108,11 +2071,11 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
 #ifdef ARM_PTW_FAST
         param = ptw_va_parameters(env, ptw, address, tcr,
                                   access_type != MMU_INST_FETCH,
-                                  !arm_el_is_aa64(env, 1));
+                                  el != 1 && !arm_el_is_aa64(env, 1));
 #else
         param = aa64_va_parameters(env, address, mmu_idx,
                                    access_type != MMU_INST_FETCH,
-                                   !arm_el_is_aa64(env, 1));
+                                   el != 1 && !arm_el_is_aa64(env, 1));
 #endif
         level = 0;
 
@@ -2199,7 +2162,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         goto do_translation_fault;
     }
 
-    if (!regime_is_stage2(mmu_idx)) {
+    if (!stage2) {
         /*
          * The starting level depends on the virtual address size (which can
          * be up to 48 bits) and the translation granule size. It indicates
@@ -2295,7 +2258,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
      * from Root to NonSecure.
      */
     if (ptw->in_space == ARMSS_Secure
-        && !regime_is_stage2(mmu_idx)
+        && !stage2
         && extract32(tableattrs, 4, 1)) {
         /*
          * Stage2_S -> Stage2 or Phys_S -> Phys_NS
@@ -2403,7 +2366,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         if (param.hd
             && extract64(descriptor, 51, 1)  /* DBM */
             && access_type == MMU_DATA_STORE) {
-            if (regime_is_stage2(mmu_idx)) {
+            if (stage2) {
                 new_descriptor |= 1ull << 7;    /* set S2AP[1] */
             } else {
                 new_descriptor &= ~(1ull << 7); /* clear AP[2] */
@@ -2418,7 +2381,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
      * except NSTable (which we have already handled).
      */
     attrs = new_descriptor & (MAKE_64BIT_MASK(2, 10) | MAKE_64BIT_MASK(50, 14));
-    if (!regime_is_stage2(mmu_idx)) {
+    if (!stage2) {
         if (!param.hpd) {
             attrs |= extract64(tableattrs, 0, 2) << 53;     /* XN, PXN */
             /*
@@ -2432,7 +2395,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
 
     ap = extract32(attrs, 6, 2);
     out_space = ptw->in_space;
-    if (regime_is_stage2(mmu_idx)) {
+    if (stage2) {
         /*
          * R_GYNXY: For stage2 in Realm security state, bit 55 is NS.
          * The bit remains ignored for other security states.
@@ -2460,6 +2423,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         uint8_t attrindx;
         uint64_t mair;
         int user_rw, prot_rw;
+        bool sprr = arm_is_sprr_enabled(env);
 
         switch (out_space) {
         case ARMSS_Root:
@@ -2534,7 +2498,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         }
 
         user_rw = simple_ap_to_rw_prot_is_user(ap, true);
-        if (arm_is_sprr_enabled(env) && extract64(attrs, 55, 1) &&
+        if (sprr && extract64(attrs, 55, 1) &&
             env->sprr.mprr_s3_6_c15_c3_5 != 0) {
             /*
              * Apple GPU coprocessor (UAT) page tables: descriptor bit 55 marks
@@ -2554,7 +2518,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
             prot_rw = ((os_perm & 2) ? PAGE_READ : 0) |
                       ((os_perm & 1) ? PAGE_WRITE : 0);
             xn = pxn = 1;
-        } else if (arm_is_sprr_enabled(env) && env->sprr_cfg.unified_perms) {
+        } else if (sprr && env->sprr_cfg.unified_perms) {
             /*
              * M1-style SPRR: the permission index comes from the leaf
              * descriptor's own AP/UXN/PXN. Table-level XN/PXN (folded into
@@ -2569,9 +2533,11 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
             prot_rw = sprr_prot & (PAGE_READ | PAGE_WRITE);
             xn = pxn = !(sprr_prot & PAGE_EXEC) || table_xn;
             ap = leaf_ap;
-        } else if (arm_is_sprr_enabled(env)) {
-            prot_rw = pte_to_sprr_prot(env, ap, xn, pxn) & (PAGE_READ | PAGE_WRITE);
-            xn = pxn = !(pte_to_sprr_prot(env, ap, xn, pxn) & PAGE_EXEC);
+        } else if (sprr) {
+            int sprr_prot = pte_to_sprr_prot(env, ap, xn, pxn);
+
+            prot_rw = sprr_prot & (PAGE_READ | PAGE_WRITE);
+            xn = pxn = !(sprr_prot & PAGE_EXEC);
             if (!arm_is_guarded(env) &&
                 (((ap << 2) | (xn << 1) | pxn) & 0xf) == 0xb) {
                 prot_rw |= PAGE_WRITE;
@@ -2584,11 +2550,12 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
          * Note that we modified ptw->in_space earlier for NSTable, but
          * result->f.attrs retains a copy of the original security space.
          */
-        result->f.prot = get_S1prot(env, mmu_idx, aarch64, user_rw, prot_rw,
-                                    xn, pxn, result->f.attrs.space, out_space);
+        result->f.prot = get_S1prot(env, mmu_idx, aarch64, sprr,
+                                    user_rw, prot_rw, xn, pxn,
+                                    result->f.attrs.space, out_space);
 
         if (access_type == MMU_INST_FETCH) {
-            if (arm_is_sprr_enabled(env) && !arm_is_guarded(env)) {
+            if (sprr && !arm_is_guarded(env)) {
                 if (!(result->f.prot & (1 << access_type))) {
                     int gl_prot = pte_to_sprr_prot_is_guarded(env, ap, xn,
                                                                  pxn, true);
@@ -2602,7 +2569,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
 
         /* Index into MAIR registers for cache attributes */
         attrindx = extract32(attrs, 2, 3);
-        mair = env->cp15.mair_el[regime_el(env, mmu_idx)];
+        mair = env->cp15.mair_el[el];
         assert(attrindx <= 7);
         result->cacheattrs.is_s2_format = false;
         result->cacheattrs.attrs = extract64(mair, attrindx * 8, 8);
@@ -4004,6 +3971,26 @@ static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
          * Otherwise, a stage1+stage2 translation is just stage 1.
          */
         ptw->in_mmu_idx = mmu_idx = s1_mmu_idx;
+#ifdef ARM_PTW_FAST
+        /* EL1 is the highest EL. HCR is ineffective, FCSE is absent,
+         * and SCTLR_EL1.M selects A64 LPAE directly for all five E10
+         * indices. Retain the normal leaf and fault handling below. */
+        const uint64_t required = BIT_ULL(ARM_FEATURE_V8) |
+                                  BIT_ULL(ARM_FEATURE_AARCH64);
+        const uint64_t excluded = BIT_ULL(ARM_FEATURE_EL2) |
+                                  BIT_ULL(ARM_FEATURE_EL3) |
+                                  BIT_ULL(ARM_FEATURE_M) |
+                                  BIT_ULL(ARM_FEATURE_PMSA);
+        if (likely((env->features & (required | excluded)) == required &&
+                   ptw->in_space == ARMSS_NonSecure &&
+                   (env->cp15.sctlr_el[1] & SCTLR_M) &&
+                   env_archcpu(env)->ptw_cache && !ptw->in_debug && !ptw->in_at)) {
+            ptw->in_ptw_idx = ARMMMUIdx_Phys_NS;
+            result->f.attrs.user = mmu_idx == ARMMMUIdx_Stage1_E0;
+            return get_phys_addr_lpae(env, ptw, address, access_type,
+                                      memop, result, fi);
+        }
+#endif
         if (arm_feature(env, ARM_FEATURE_EL2) &&
             !regime_translation_disabled(env, ARMMMUIdx_Stage2, ptw->in_space)) {
             return get_phys_addr_twostage(env, ptw, address, access_type,

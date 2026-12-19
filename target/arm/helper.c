@@ -2951,6 +2951,12 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     if (el1 && ri->opc2 == 1 && changed) {
         /* A new TTBR1 base need not change the ASID. */
         env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
+        if (!asid_changed && env->sprr_cfg.unified_perms) {
+            /* ASID changes already invalidate these modes below. */
+            tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_1 |
+                                ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_GE10_1 |
+                                ARMMMUIdxBit_GE10_1_PAN);
+        }
     }
     if (el1 && ri->opc2 == 0 && asid_changed) {
         vphone_asid_trace(env, value);
