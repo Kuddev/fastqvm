@@ -8177,11 +8177,33 @@ static bool do_neon_binary(DisasContext *s, arg_qrrr_e *a,
     return true;
 }
 
-TRANS(ADDP_v, do_gvec_fn3, a, gen_gvec_addp)
-TRANS(SMAXP_v, do_gvec_fn3_no64, a, gen_gvec_smaxp)
-TRANS(SMINP_v, do_gvec_fn3_no64, a, gen_gvec_sminp)
-TRANS(UMAXP_v, do_gvec_fn3_no64, a, gen_gvec_umaxp)
-TRANS(UMINP_v, do_gvec_fn3_no64, a, gen_gvec_uminp)
+static bool do_neon_pairwise(DisasContext *s, arg_qrrr_e *a,
+                             SinapisNeonBinaryFn *fn, GVecGen3Fn *fallback)
+{
+    if (a->esz == MO_64 && (!a->q || fn != tcg_gen_add_vec)) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_pairwise(fn, vec_full_reg_offset(s, a->rd),
+                              vec_full_reg_offset(s, a->rn),
+                              vec_full_reg_offset(s, a->rm), a->esz, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn3(s, a->q, a->rd, a->rn, a->rm, fallback, a->esz);
+    return true;
+}
+
+TRANS(ADDP_v, do_neon_pairwise, a, tcg_gen_add_vec, gen_gvec_addp)
+TRANS(SMAXP_v, do_neon_pairwise, a, tcg_gen_smax_vec, gen_gvec_smaxp)
+TRANS(SMINP_v, do_neon_pairwise, a, tcg_gen_smin_vec, gen_gvec_sminp)
+TRANS(UMAXP_v, do_neon_pairwise, a, tcg_gen_umax_vec, gen_gvec_umaxp)
+TRANS(UMINP_v, do_neon_pairwise, a, tcg_gen_umin_vec, gen_gvec_uminp)
 
 TRANS(AND_v, do_gvec_fn3, a, tcg_gen_gvec_and)
 TRANS(BIC_v, do_gvec_fn3, a, tcg_gen_gvec_andc)

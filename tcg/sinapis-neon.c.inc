@@ -372,12 +372,62 @@ static void neon_zip(TCGv_vec a, TCGv_vec b, unsigned esz, bool high, bool q)
     }
 }
 
+static void neon_uzp_s(TCGv_vec d, TCGv_vec a, TCGv_vec b, bool odd)
+{
+    vec_gen_4(INDEX_op_x86_shufps_vec, TCG_TYPE_V128, MO_32,
+              tcgv_vec_arg(d), tcgv_vec_arg(a), tcgv_vec_arg(b),
+              odd ? 0xdd : 0x88);
+}
+
+void sinapis_neon_pairwise(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                           TCGArg rm, unsigned esz, bool q)
+{
+    /* One shuffle per source places even lanes below odd lanes. */
+    static const uint8_t masks[2][16] QEMU_ALIGNED(16) = {
+        { 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 },
+        { 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15 },
+    };
+    TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec b = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec odd = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_debug_assert(esz <= MO_32 || (q && esz == MO_64 &&
+                                      fn == tcg_gen_add_vec));
+    tcg_gen_ld_vec(a, tcg_env, rn);
+    tcg_gen_ld_vec(b, tcg_env, rm);
+    if (!q) {
+        /* Join only the low halves. For 2S the unpack also splits parity. */
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, esz == MO_32 ? MO_32 : MO_64,
+                    a, a, b);
+    }
+    if (esz < MO_32) {
+        tcg_gen_ld_vec(odd, tcg_constant_ptr(masks[esz]), 0);
+        vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, a, a, odd);
+        if (q) {
+            vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, b, b, odd);
+        }
+    }
+    if (!q) {
+        vec_gen_3(INDEX_op_x86_psrldq_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(odd), tcgv_vec_arg(a), 8);
+    } else if (esz == MO_32) {
+        neon_uzp_s(odd, a, b, true);
+        neon_uzp_s(a, a, b, false);
+    } else {
+        vec_gen_op3(INDEX_op_x86_punpckh_vec, MO_64, odd, a, b);
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, MO_64, a, a, b);
+    }
+    fn(esz, a, a, odd);
+    tcg_gen_stl_vec(a, tcg_env, rd, q ? TCG_TYPE_V128 : TCG_TYPE_V64);
+    tcg_temp_free_vec(odd);
+    tcg_temp_free_vec(b);
+    tcg_temp_free_vec(a);
+}
+
 static void neon_uzp(TCGv_vec a, TCGv_vec b, unsigned esz, bool odd, bool q)
 {
     if (esz == MO_32) {
-        vec_gen_4(INDEX_op_x86_shufps_vec, TCG_TYPE_V128, esz,
-                  tcgv_vec_arg(a), tcgv_vec_arg(a), tcgv_vec_arg(b),
-                  odd ? 0xdd : 0x88);
+        neon_uzp_s(a, a, b, odd);
         return;
     }
 

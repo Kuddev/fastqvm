@@ -64,6 +64,8 @@ typedef enum SinapisNeonLevel {
 
 void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
                          unsigned esz, bool sign, bool q);
+void sinapis_neon_pairwise(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                           TCGArg rm, unsigned esz, bool q);
 void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
                          unsigned esz, bool q, bool widen, bool sign);
 void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q);
