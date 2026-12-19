@@ -1052,6 +1052,7 @@ static inline bool use_goto_tb(DisasContext *s, uint64_t dest)
 
 static void gen_goto_tb(DisasContext *s, int n, int64_t diff)
 {
+    tcg_debug_assert(s->nzcv.kind == A64_NZCV_NONE);
     if (use_goto_tb(s, s->pc_curr + diff)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
@@ -1847,7 +1848,9 @@ static bool a64_can_defer_nzcv(uint32_t insn)
 {
     return (insn & 0x1f000000) == 0x10000000 || /* ADR/ADRP */
            (insn & 0x1f800000) == 0x11000000 || /* ADD/SUB immediate */
-           (insn & 0x1e000000) == 0x12000000 || /* logical/move/bitfield/EXTR */
+           (insn & 0x1f000000) == 0x12000000 || /* logical/move wide */
+           (insn & 0x1f800000) == 0x13000000 || /* bitfield */
+           (insn & 0x7fa00000) == 0x13800000 || /* EXTR, exclude AUT*SPPC */
            (insn & 0x1e000000) == 0x0a000000 || /* logical/ADD/SUB register */
            (insn & 0x7fe0f000) == 0x1ac02000 || /* variable shifts */
            (insn & 0x7fe00000) == 0x1b000000 || /* MADD/MSUB */
@@ -2657,6 +2660,7 @@ static void sinapis_side_exit(DisasContext *s, DisasLabel l, int64_t diff)
 {
     int i = s->vphone_nside++;
 
+    tcg_debug_assert(s->nzcv.kind == A64_NZCV_NONE);
     s->vphone_side[i].l = l;
     s->vphone_side[i].pc_curr = s->pc_curr;
     s->vphone_side[i].diff = diff;
