@@ -2539,12 +2539,13 @@ static bool trans_BR(DisasContext *s, arg_r *a)
     return true;
 }
 
-static bool trans_BLR(DisasContext *s, arg_r *a)
+static bool gen_blr(DisasContext *s, TCGv_i64 dst)
 {
-    s->vphone_lookup_reason = 2;
-    TCGv_i64 dst = cpu_reg(s, a->rn);
     TCGv_i64 lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
+
+    /* Authentication already returns a temporary. Only a live X30
+     * operand needs a copy before the link register is overwritten. */
+    if (dst == lr) {
         TCGv_i64 tmp = tcg_temp_new_i64();
         tcg_gen_mov_i64(tmp, dst);
         dst = tmp;
@@ -2556,6 +2557,12 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
     gen_a64_set_pc(s, dst);
     s->base.is_jmp = DISAS_JUMP;
     return true;
+}
+
+static bool trans_BLR(DisasContext *s, arg_r *a)
+{
+    s->vphone_lookup_reason = 2;
+    return gen_blr(s, cpu_reg(s, a->rn));
 }
 
 static bool trans_RET(DisasContext *s, arg_r *a)
@@ -2607,27 +2614,16 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
 
 static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
 {
+    TCGv_i64 dst;
+
     s->vphone_lookup_reason = 5;
-    TCGv_i64 dst, lr;
 
     if (!dc_isar_feature(aa64_pauth, s)) {
         return false;
     }
 
     dst = auth_branch_target(s, cpu_reg(s, a->rn), tcg_constant_i64(0), !a->m);
-    lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
-        TCGv_i64 tmp = tcg_temp_new_i64();
-        tcg_gen_mov_i64(tmp, dst);
-        dst = tmp;
-    }
-    gen_pc_plus_diff(s, lr, curr_insn_len(s));
-    vphone_gen_prefetch_ret(s, lr);
-    vphone_gen_ras_push(s, lr);
-    set_btype_for_blr(s);
-    gen_a64_set_pc(s, dst);
-    s->base.is_jmp = DISAS_JUMP;
-    return true;
+    return gen_blr(s, dst);
 }
 
 static bool trans_RETA(DisasContext *s, arg_reta *a)
@@ -2663,26 +2659,15 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
 
 static bool trans_BLRA(DisasContext *s, arg_bra *a)
 {
+    TCGv_i64 dst;
+
     s->vphone_lookup_reason = 8;
-    TCGv_i64 dst, lr;
 
     if (!dc_isar_feature(aa64_pauth, s)) {
         return false;
     }
     dst = auth_branch_target(s, cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm), !a->m);
-    lr = cpu_reg(s, 30);
-    if (a->rn == 30) {
-        TCGv_i64 tmp = tcg_temp_new_i64();
-        tcg_gen_mov_i64(tmp, dst);
-        dst = tmp;
-    }
-    gen_pc_plus_diff(s, lr, curr_insn_len(s));
-    vphone_gen_prefetch_ret(s, lr);
-    vphone_gen_ras_push(s, lr);
-    set_btype_for_blr(s);
-    gen_a64_set_pc(s, dst);
-    s->base.is_jmp = DISAS_JUMP;
-    return true;
+    return gen_blr(s, dst);
 }
 
 static bool trans_ERET(DisasContext *s, arg_ERET *a)
