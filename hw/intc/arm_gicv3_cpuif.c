@@ -1706,8 +1706,8 @@ static void icc_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     icc_drop_prio(cs, grp);
 
-    if (!icc_eoi_split(env, cs)) {
-        /* Priority drop and deactivate not split: deactivate irq now */
+    /* LPIs have no active bit in the distributor. */
+    if (irq < GICV3_LPI_INTID_START && !icc_eoi_split(env, cs)) {
         icc_deactivate_irq(cs, irq);
     }
 }
