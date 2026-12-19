@@ -179,7 +179,7 @@ static bool gicv3_get_priority(GICv3CPUState *cs, bool is_redist, int irq,
     return false;
 }
 
-/* Consider an eligible SGI, PPI or SPI. Resolve the group once per winner. */
+/* Consider an eligible SGI, PPI or SPI. */
 static bool gicv3_update_hppi(GICv3CPUState *cs, int irq)
 {
     uint8_t prio;
@@ -191,6 +191,7 @@ static bool gicv3_update_hppi(GICv3CPUState *cs, int irq)
     cs->hppi.irq = irq;
     cs->hppi.prio = prio;
     cs->hppi.nmi = nmi;
+    cs->hppi.grp = gicv3_irq_group(cs->gic, cs, irq);
     return true;
 }
 
@@ -203,10 +204,6 @@ static bool gicv3_scan_redist(GICv3CPUState *cs)
     while (pend) {
         seenbetter |= gicv3_update_hppi(cs, ctz32(pend));
         pend &= pend - 1;
-    }
-
-    if (seenbetter) {
-        cs->hppi.grp = gicv3_irq_group(cs->gic, cs, cs->hppi.irq);
     }
 
     if ((cs->gicr_ctlr & GICR_CTLR_ENABLE_LPIS) && cs->gic->lpi_enable &&
@@ -240,8 +237,8 @@ static void gicv3_scan_spis(GICv3State *s, int start, int end,
             GICv3CPUState *cs = s->gicd_irouter_target[irq];
 
             pend &= pend - 1;
-            if (cs && (!only || cs == only) && gicv3_update_hppi(cs, irq)) {
-                cs->seenbetter = true;
+            if (cs && (!only || cs == only)) {
+                gicv3_update_hppi(cs, irq);
             }
         }
     }
@@ -253,11 +250,7 @@ static void gicv3_full_update_cpu_noirqset(GICv3CPUState *cs)
 
     cs->hppi.prio = 0xff;
     cs->hppi.nmi = false;
-    cs->seenbetter = false;
     gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, cs);
-    if (cs->seenbetter) {
-        cs->hppi.grp = gicv3_irq_group(s, cs, cs->hppi.irq);
-    }
     gicv3_scan_redist(cs);
 }
 
@@ -270,22 +263,24 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
         GICv3State *s = cs->gic;
 
         gicv3_full_update_cpu_noirqset(cs);
+        cs->seenbetter = false;
+        for (int i = 0; i < s->num_cpu; i++) {
+            GICv3CPUState *other = &s->cpu[i];
 
-        /*
-         * A CPU without EL3 maps G1S to G0 in gicv3_cpuif_update().
-         * The old global rescan restored the distributor group on other
-         * CPUs without driving their lines. Preserve that until their
-         * next CPU interface update, without searching for new winners.
-         */
-        if (!(s->gicd_ctlr & GICD_CTLR_DS)) {
-            for (int i = 0; i < s->num_cpu; i++) {
-                GICv3CPUState *other = &s->cpu[i];
-
-                if (other != cs && other->hppi.prio != 0xff &&
-                    other->hppi.grp == GICV3_G0) {
-                    other->hppi.grp = gicv3_irq_group(s, other,
-                                                      other->hppi.irq);
-                }
+            if (other == cs) {
+                continue;
+            }
+            if (other->seenbetter) {
+                /* Keep the flag until we also refresh this CPU's lines. */
+                gicv3_full_update_cpu_noirqset(other);
+            } else if (!(s->gicd_ctlr & GICD_CTLR_DS) &&
+                       other->hppi.prio != 0xff &&
+                       other->hppi.grp == GICV3_G0) {
+                /*
+                 * A CPU without EL3 maps G1S to G0 in gicv3_cpuif_update().
+                 * Restore the distributor group as a global rescan would.
+                 */
+                other->hppi.grp = gicv3_irq_group(s, other, other->hppi.irq);
             }
         }
     }
@@ -301,77 +296,98 @@ void gicv3_redist_update(GICv3CPUState *cs)
     gicv3_cpuif_update(cs);
 }
 
-/* Update the GIC status after state in the distributor has
- * changed affecting @len interrupts starting at @start,
- * but don't tell the CPU i/f.
+/* Revalidate one SPI against the cached HPPI, including its routing. */
+static bool gicv3_update_spi(GICv3State *s, GICv3CPUState *cs, int irq)
+{
+    return s->gicd_irouter_target[irq] == cs &&
+           (gicd_int_pending(s, irq & ~31) & BIT32_MASK(irq)) &&
+           gicv3_update_hppi(cs, irq);
+}
+
+/*
+ * seenbetter marks CPUs which need a rescan and line refresh. This includes
+ * deferred ICFGR changes, which take effect when an HPPI is invalidated.
  */
-static void gicv3_update_noirqset(GICv3State *s, int start, int len)
+static bool gicv3_update_noirqset(GICv3State *s, int start, int len)
 {
     int end = MIN(start + len, s->num_irq);
     GICv3CPUState *winner = NULL;
+    bool invalidated = false;
 
     assert(start >= GIC_INTERNAL);
     assert(len > 0);
 
     if (start >= end) {
-        return;
+        return false;
     }
     if (len == 1) {
         GICv3CPUState *cs = s->gicd_irouter_target[start];
 
-        if (cs && (gicd_int_pending(s, start & ~31) & BIT32_MASK(start)) &&
-            gicv3_update_hppi(cs, start)) {
+        if (cs && gicv3_update_spi(s, cs, start)) {
             winner = cs;
         }
     } else {
-        for (int i = 0; i < s->num_cpu; i++) {
-            s->cpu[i].seenbetter = false;
-        }
         gicv3_scan_spis(s, start, end, NULL);
     }
 
     for (int i = 0; i < s->num_cpu; i++) {
         GICv3CPUState *cs = &s->cpu[i];
+        int irq = cs->hppi.irq;
 
-        if (len == 1 ? cs == winner : cs->seenbetter) {
-            cs->hppi.grp = gicv3_irq_group(s, cs, cs->hppi.irq);
-        } else if (cs->hppi.prio != 0xff &&
-                   cs->hppi.irq >= start && cs->hppi.irq < end) {
-            /*
-             * The previous winner lost priority or moved to another CPU.
-             * A single IROUTER write can affect both old and new targets.
-             */
-            gicv3_full_update_cpu_noirqset(cs);
+        if (cs->hppi.prio == 0xff || irq < start || irq >= end) {
+            continue;
+        }
+        /* An IRQ which still wins against itself is up to date. */
+        if (len == 1 ? cs != winner : !gicv3_update_spi(s, cs, irq)) {
+            cs->seenbetter = true;
+            invalidated = true;
         }
     }
+
+    if (invalidated) {
+        for (int i = 0; i < s->num_cpu; i++) {
+            GICv3CPUState *cs = &s->cpu[i];
+
+            if (cs->seenbetter) {
+                gicv3_full_update_cpu_noirqset(cs);
+            }
+        }
+    }
+    return invalidated;
 }
 
 void gicv3_update(GICv3State *s, int start, int len)
 {
-    int i;
+    bool rescanned = gicv3_update_noirqset(s, start, len);
 
-    gicv3_update_noirqset(s, start, len);
-    for (i = 0; i < s->num_cpu; i++) {
-        gicv3_cpuif_update(&s->cpu[i]);
+    for (int i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *cs = &s->cpu[i];
+
+        /*
+         * Include the previous target on reroute, even if it now has no
+         * HPPI. G1S may still need mapping to G0 on a CPU without EL3.
+         */
+        if (cs->seenbetter || cs->hppi.grp == GICV3_G1 ||
+            (cs->hppi.irq >= start && cs->hppi.irq < start + len)) {
+            if (rescanned) {
+                cs->seenbetter = false;
+            }
+            gicv3_cpuif_update(cs);
+        }
     }
 }
 
 void gicv3_full_update_noirqset(GICv3State *s)
 {
-    /* Completely recalculate the GIC status from scratch, but
-     * don't update any outbound IRQ lines.
-     */
-    int i;
-
-    for (i = 0; i < s->num_cpu; i++) {
+    /* A global change needs just one distributor scan across all CPUs. */
+    for (int i = 0; i < s->num_cpu; i++) {
         s->cpu[i].hppi.prio = 0xff;
         s->cpu[i].hppi.nmi = false;
+        /* An incoming migration also refreshes the routing cache later. */
+        s->cpu[i].seenbetter = true;
     }
-
-    if (s->num_irq > GIC_INTERNAL) {
-        gicv3_update_noirqset(s, GIC_INTERNAL, s->num_irq - GIC_INTERNAL);
-    }
-    for (i = 0; i < s->num_cpu; i++) {
+    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, NULL);
+    for (int i = 0; i < s->num_cpu; i++) {
         gicv3_scan_redist(&s->cpu[i]);
     }
 }
@@ -385,6 +401,7 @@ void gicv3_full_update(GICv3State *s)
 
     gicv3_full_update_noirqset(s);
     for (i = 0; i < s->num_cpu; i++) {
+        s->cpu[i].seenbetter = false;
         gicv3_cpuif_update(&s->cpu[i]);
     }
 }
