@@ -306,7 +306,8 @@ static TCGOp *available_def(OptContext *ctx, TCGArg arg)
         TCGOP_TYPE(def) != type || ts->type != type || ts->base_type != type ||
         ts->indirect_reg || ts->kind == TEMP_FIXED ||
         !unchanged_input(def->args[1], type, ts->state) ||
-        !unchanged_input(def->args[2], type, ts->state)) {
+        (tcg_op_defs[def->opc].nb_iargs == 2 &&
+         !unchanged_input(def->args[2], type, ts->state))) {
         return NULL;
     }
     return def;
@@ -1148,6 +1149,48 @@ static bool fold_const2_commutative(OptContext *ctx, TCGOp *op)
     return fold_const2(ctx, op);
 }
 
+/* Combine (base OP imm1) OP imm2 before computing the new result masks. */
+static bool reassociate(OptContext *ctx, TCGOp *op, TCGOpcode opc,
+                        uint64_t imm2)
+{
+    TCGOp *def = available_def(ctx, op->args[1]);
+    uint64_t imm1, val;
+
+    if (!def || arg_temp(op->args[0])->type != ctx->type ||
+        ctx->tcg->nb_temps >= TCG_MAX_TEMPS) {
+        return false;
+    }
+    if (def->opc == opc && arg_is_const(def->args[2])) {
+        imm1 = arg_const_val(def->args[2]);
+    } else if (opc == INDEX_op_and && def->opc == INDEX_op_extract &&
+               def->args[2] == 0) {
+        imm1 = MAKE_64BIT_MASK(0, def->args[3]);
+    } else if (opc == INDEX_op_xor && def->opc == INDEX_op_not) {
+        imm1 = UINT64_MAX;
+    } else {
+        return false;
+    }
+
+    /* Unsigned arithmetic, with the usual I32 truncation and sign extension. */
+    val = do_constant_folding(opc, ctx->type, imm1, imm2);
+    op->opc = opc;
+    op->args[1] = def->args[1];
+    op->args[2] = arg_new_constant(ctx, val);
+    return true;
+}
+
+static bool fold_associative(OptContext *ctx, TCGOp *op)
+{
+    if (fold_const2_commutative(ctx, op)) {
+        return true;
+    }
+    if (ctx->extra && arg_is_const(op->args[2]) &&
+        arg_temp(op->args[2])->type == ctx->type) {
+        reassociate(ctx, op, op->opc, arg_const_val(op->args[2]));
+    }
+    return false;
+}
+
 /*
  * Record "zero" and "sign" masks for the single output of @op.
  * See TempOptInfo definition of z_mask and s_mask.
@@ -1214,6 +1257,16 @@ static bool fold_masks_zosa(OptContext *ctx, TCGOp *op, uint64_t z_mask,
                             uint64_t o_mask, int64_t s_mask, uint64_t a_mask)
 {
     fold_masks_zosa_int(ctx, op, z_mask, o_mask, s_mask, a_mask);
+    return true;
+}
+
+static bool fold_chain_masks(OptContext *ctx, TCGOp *op, uint64_t z_mask,
+                             uint64_t o_mask, uint64_t s_mask, uint64_t a_mask)
+{
+    if (!fold_masks_zosa_int(ctx, op, z_mask, o_mask, s_mask, a_mask) &&
+        (ctx->type == TCG_TYPE_I32 || ctx->type == TCG_TYPE_I64)) {
+        arg_info(op->args[0])->def = op;
+    }
     return true;
 }
 
@@ -1357,13 +1410,33 @@ static bool fold_orc(OptContext *ctx, TCGOp *op);
 static bool fold_subbo(OptContext *ctx, TCGOp *op);
 static bool fold_xor(OptContext *ctx, TCGOp *op);
 
-static bool fold_add(OptContext *ctx, TCGOp *op)
+static bool finish_add(OptContext *ctx, TCGOp *op)
 {
-    if (fold_const2_commutative(ctx, op) ||
-        fold_xi_to_x(ctx, op, 0)) {
+    if (arg_is_const(op->args[2])) {
+        bool sub = op->opc == INDEX_op_sub;
+        uint64_t val = arg_const_val(op->args[2]);
+
+        /* Combine the signed offsets before interning a new constant. */
+        if (ctx->extra && arg_temp(op->args[2])->type == ctx->type &&
+            reassociate(ctx, op, INDEX_op_add, sub ? -val : val)) {
+            val = arg_const_val(op->args[2]);
+        } else if (sub) {
+            op->opc = INDEX_op_add;
+            op->args[2] = arg_new_constant(ctx, -val);
+        }
+        if (val == 0) {
+            return tcg_opt_gen_mov(ctx, op, op->args[0], op->args[1]);
+        }
+        reset_temp(ctx, op->args[0]);
+        arg_info(op->args[0])->def = op;
         return true;
     }
     return finish_folding(ctx, op);
+}
+
+static bool fold_add(OptContext *ctx, TCGOp *op)
+{
+    return fold_const2_commutative(ctx, op) || finish_add(ctx, op);
 }
 
 /* We cannot as yet do_constant_folding with vectors. */
@@ -1545,7 +1618,7 @@ static bool fold_and(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask, a_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op)) {
+    if (fold_associative(ctx, op)) {
         return true;
     }
 
@@ -1581,6 +1654,7 @@ static bool fold_and(OptContext *ctx, TCGOp *op)
                     op->args[3] = len;
                 }
             }
+            arg_info(op->args[0])->def = op;
         } else if (!fold_xx_to_x(ctx, op) && op->opc == INDEX_op_and) {
             arg_info(op->args[0])->def = op;
         }
@@ -2111,11 +2185,15 @@ static bool fold_extract(OptContext *ctx, TCGOp *op)
                                 extract64(ti_const_val(t1), pos, len));
     }
 
+    if (ctx->extra && pos == 0 &&
+        reassociate(ctx, op, INDEX_op_and, MAKE_64BIT_MASK(0, len))) {
+        return fold_and(ctx, op);
+    }
     z_mask = extract64(t1->z_mask, pos, len);
     o_mask = extract64(t1->o_mask, pos, len);
     a_mask = pos ? -1 : t1->z_mask ^ z_mask;
 
-    return fold_masks_zosa(ctx, op, z_mask, o_mask, 0, a_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, 0, a_mask);
 }
 
 static bool fold_extract2(OptContext *ctx, TCGOp *op)
@@ -2462,8 +2540,12 @@ static bool fold_not(OptContext *ctx, TCGOp *op)
         return true;
     }
 
+    if (ctx->extra && op->opc == INDEX_op_not &&
+        reassociate(ctx, op, INDEX_op_xor, UINT64_MAX)) {
+        return fold_xor(ctx, op);
+    }
     t1 = arg_info(op->args[1]);
-    return fold_masks_zos(ctx, op, ~t1->o_mask, ~t1->z_mask, t1->s_mask);
+    return fold_chain_masks(ctx, op, ~t1->o_mask, ~t1->z_mask, t1->s_mask, -1);
 }
 
 static bool fold_or(OptContext *ctx, TCGOp *op)
@@ -2471,7 +2553,7 @@ static bool fold_or(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask, a_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op) ||
+    if (fold_associative(ctx, op) ||
         fold_xi_to_x(ctx, op, 0) ||
         fold_xx_to_x(ctx, op)) {
         return true;
@@ -2487,7 +2569,7 @@ static bool fold_or(OptContext *ctx, TCGOp *op)
     /* Affected bits are those not known one, masked by those known zero. */
     a_mask = ~t1->o_mask & t2->z_mask;
 
-    return fold_masks_zosa(ctx, op, z_mask, o_mask, s_mask, a_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, s_mask, a_mask);
 }
 
 static bool fold_orc(OptContext *ctx, TCGOp *op)
@@ -2977,14 +3059,7 @@ static bool fold_sub(OptContext *ctx, TCGOp *op)
         return true;
     }
 
-    /* Fold sub r,x,i to add r,x,-i */
-    if (arg_is_const(op->args[2])) {
-        uint64_t val = arg_const_val(op->args[2]);
-
-        op->opc = INDEX_op_add;
-        op->args[2] = arg_new_constant(ctx, -val);
-    }
-    return finish_folding(ctx, op);
+    return finish_add(ctx, op);
 }
 
 static void squash_prev_borrowout(OptContext *ctx, TCGOp *op)
@@ -3247,7 +3322,7 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
     uint64_t z_mask, o_mask, s_mask;
     TempOptInfo *t1, *t2;
 
-    if (fold_const2_commutative(ctx, op) ||
+    if (fold_associative(ctx, op) ||
         fold_xx_to_i(ctx, op, 0) ||
         fold_xi_to_x(ctx, op, 0) ||
         fold_xi_to_not(ctx, op, -1)) {
@@ -3261,7 +3336,7 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
     o_mask = (t1->o_mask & ~t2->z_mask) | (t2->o_mask & ~t1->z_mask);
     s_mask = t1->s_mask & t2->s_mask;
 
-    return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
+    return fold_chain_masks(ctx, op, z_mask, o_mask, s_mask, -1);
 }
 
 /* Propagate constants and copies, fold constant expressions. */
