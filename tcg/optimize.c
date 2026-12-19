@@ -2226,13 +2226,16 @@ static bool fold_extract(OptContext *ctx, TCGOp *op)
                                 extract64(ti_const_val(t1), pos, len));
     }
 
-    if (ctx->extra && pos == 0 &&
+    z_mask = extract64(t1->z_mask, pos, len);
+    a_mask = pos ? -1 : t1->z_mask ^ z_mask;
+
+    /* Reassociating a redundant low extract can repeat a live AND,
+     * e.g. when both a W register and NZCV need the masked value. */
+    if (ctx->extra && pos == 0 && (!ctx->ir_opt || a_mask) &&
         reassociate(ctx, op, INDEX_op_and, MAKE_64BIT_MASK(0, len))) {
         return fold_and(ctx, op);
     }
-    z_mask = extract64(t1->z_mask, pos, len);
     o_mask = extract64(t1->o_mask, pos, len);
-    a_mask = pos ? -1 : t1->z_mask ^ z_mask;
 
     return fold_chain_masks(ctx, op, z_mask, o_mask, 0, a_mask);
 }
