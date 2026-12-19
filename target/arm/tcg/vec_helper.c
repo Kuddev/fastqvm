@@ -35,6 +35,8 @@
 #endif
 #elif defined(__x86_64__)
 #include "host/cpuinfo.h"
+#include "internals.h"
+#include "host-fpcr.h"
 #include <immintrin.h>
 #endif
 
@@ -1362,6 +1364,181 @@ DO_MMLA_B(gvec_usmmla_b, do_usmmla_b)
 #undef DO_MMLA_B
 #endif
 
+#ifdef HAVE_A64_NEON
+static bool native_vec_fp;
+
+static void __attribute__((constructor)) init_native_vec_fp(void)
+{
+    const char *native = getenv("VPHONE_NATIVE_FP");
+    const char *fast = getenv("VPHONE_FAST_F32");
+
+    native_vec_fp = !(native && *native == '0') && !(fast && *fast == '0');
+}
+
+/*
+ * Admit zero and magnitudes in [2^-32, 2^32) for binary32, or
+ * [2^-256, 2^256) for binary64. Products are multiples of 2^-110
+ * or 2^-616 respectively. Even cancellation in a fused add cannot
+ * produce a nonzero subnormal. Sums fit below 2^65 or 2^513.
+ */
+static inline HostVector fp_in_range(HostVector x, bool wide)
+{
+    if (wide) {
+        uint64x2_t mag = vandq_u64((uint64x2_t)x, vdupq_n_u64(INT64_MAX));
+        uint64x2_t low = vdupq_n_u64(UINT64_C(767) << 52);
+        uint64x2_t span = vdupq_n_u64(UINT64_C(512) << 52);
+
+        return (HostVector)vorrq_u64(vceqzq_u64(mag),
+                                     vcltq_u64(vsubq_u64(mag, low), span));
+    } else {
+        uint32x4_t mag = vandq_u32((uint32x4_t)x, vdupq_n_u32(INT32_MAX));
+        uint32x4_t low = vdupq_n_u32(95 << 23);
+        uint32x4_t span = vdupq_n_u32(64 << 23);
+
+        return (HostVector)vorrq_u32(vceqzq_u32(mag),
+                                     vcltq_u32(vsubq_u32(mag, low), span));
+    }
+}
+#endif
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline bool fp_short_ok(float_status *s, intptr_t size, bool wide, int op)
+{
+    if (size != 16 && (wide || size != 8)) {
+        return false;
+    }
+#ifdef HAVE_X86_SSE2
+    return arm_native_fp_enabled;
+#else
+    uint64_t fpcr;
+
+    if (!native_vec_fp || softfloat_hardfloat_disabled ||
+        ((op == VF32_ADD || op == VF32_FMA) &&
+         (!(s->float_exception_flags & float_flag_inexact) ||
+          s->float_rounding_mode != float_round_nearest_even))) {
+        return false;
+    }
+    /* Require nearest-even, masked exceptions and ordinary IEEE handling. */
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr) :: "memory");
+    return fpcr == 0;
+#endif
+}
+
+static inline bool QEMU_ALWAYS_INLINE
+fp_short(void *vd, HostVector x, HostVector y, void *va, float_status *s,
+         intptr_t size, bool wide, int op)
+{
+#ifdef HAVE_X86_SSE2
+    if (op == VF_MAX || op == VF_MIN) {
+        return vf_compare(vd, &x, &y, size, op, wide);
+    }
+    return wide ? vf64_fast(vd, &x, &y, va, s, size, op, -1)
+                : vf32_fast(vd, &x, &y, va, s, size, op, -1);
+#else
+    HostVector ok = vandq_u8(fp_in_range(x, wide), fp_in_range(y, wide));
+    HostVector a = { 0 }, r;
+
+    if (op == VF32_FMA) {
+        a = load_vec(va, size == 8);
+        ok = vandq_u8(ok, fp_in_range(a, wide));
+    }
+    if (unlikely(vminvq_u8(ok) != 255)) {
+        return false;
+    }
+    /* Keep speculative FP operations on rejected lanes out of FPSR. */
+    asm volatile("" : "+w"(x));
+    if (wide) {
+        float64x2_t n = (float64x2_t)x, m = (float64x2_t)y;
+
+        switch (op) {
+        case VF_MAX:
+            r = (HostVector)vmaxq_f64(n, m);
+            break;
+        case VF_MIN:
+            r = (HostVector)vminq_f64(n, m);
+            break;
+        case VF32_FMA:
+            r = (HostVector)vfmaq_f64((float64x2_t)a, n, m);
+            break;
+        default:
+            r = (HostVector)vaddq_f64(n, m);
+            break;
+        }
+    } else {
+        float32x4_t n = (float32x4_t)x, m = (float32x4_t)y;
+
+        switch (op) {
+        case VF_MAX:
+            r = (HostVector)vmaxq_f32(n, m);
+            break;
+        case VF_MIN:
+            r = (HostVector)vminq_f32(n, m);
+            break;
+        case VF32_FMA:
+            r = (HostVector)vfmaq_f32((float32x4_t)a, n, m);
+            break;
+        default:
+            r = (HostVector)vaddq_f32(n, m);
+            break;
+        }
+    }
+    store_vec(vd, r, size == 8);
+    return true;
+#endif
+}
+
+static inline bool QEMU_ALWAYS_INLINE
+complex_fast(void *vd, void *vn, void *vm, void *va, float_status *s,
+             intptr_t size, bool wide, bool flip, bool neg_real, bool neg_imag,
+             int idx)
+{
+    int op = va ? VF32_FMA : VF32_ADD;
+    HostVector n, m, signs;
+    uint64_t re = (uint64_t)neg_real << (wide ? 63 : 31);
+    uint64_t im = (uint64_t)neg_imag << 63;
+
+    if (!fp_short_ok(s, size, wide, op)) {
+        return false;
+    }
+    n = load_vec(vn, size == 8);
+    m = idx < 0 ? load_vec(vm, size == 8) : dot_index(vm, true, idx);
+#ifdef HAVE_A64_NEON
+    if (va) {
+        if (wide) {
+            n = flip ? (HostVector)vdupq_laneq_u64((uint64x2_t)n, 1)
+                     : (HostVector)vdupq_laneq_u64((uint64x2_t)n, 0);
+        } else {
+            uint32x4_t x = (uint32x4_t)n;
+
+            n = (HostVector)(flip ? vtrn2q_u32(x, x) : vtrn1q_u32(x, x));
+        }
+    }
+    if (flip) {
+        m = wide ? vextq_u8(m, m, 8) : (HostVector)vrev64q_u32((uint32x4_t)m);
+    }
+    signs = wide ? (HostVector)(uint64x2_t){ re, im }
+                 : (HostVector)vdupq_n_u64(re | im);
+    m = veorq_u8(m, signs);
+#else
+    if (va) {
+        if (wide) {
+            n = flip ? _mm_unpackhi_epi64(n, n) : _mm_unpacklo_epi64(n, n);
+        } else {
+            n = flip ? _mm_shuffle_epi32(n, 0xf5) : _mm_shuffle_epi32(n, 0xa0);
+        }
+    }
+    if (flip) {
+        m = wide ? _mm_shuffle_epi32(m, 0x4e) : _mm_shuffle_epi32(m, 0xb1);
+    }
+    signs = wide ? _mm_set_epi64x(im, re) : _mm_set1_epi64x(re | im);
+    m = _mm_xor_si128(m, signs);
+#endif
+    return fp_short(vd, n, m, va, s, size, wide, op);
+}
+#else
+#define complex_fast(...) false
+#endif
+
 void HELPER(gvec_fcaddh)(void *vd, void *vn, void *vm,
                          float_status *fpst, uint32_t desc)
 {
@@ -1402,6 +1579,12 @@ void HELPER(gvec_fcadds)(void *vd, void *vn, void *vm,
     bool fpcr_ah = extract64(desc, SIMD_DATA_SHIFT + 1, 1);
     uintptr_t i;
 
+    if (!fpcr_ah && complex_fast(vd, vn, vm, NULL, fpst, opr_sz, false,
+                                 true, !rot, rot, -1)) {
+        clear_tail(vd, opr_sz, simd_maxsz(desc));
+        return;
+    }
+
     for (i = 0; i < opr_sz / 4; i += 2) {
         float32 e0 = n[H4(i)];
         float32 e1 = m[H4(i + 1)];
@@ -1430,6 +1613,12 @@ void HELPER(gvec_fcaddd)(void *vd, void *vn, void *vm,
     bool rot = extract32(desc, SIMD_DATA_SHIFT, 1);
     bool fpcr_ah = extract64(desc, SIMD_DATA_SHIFT + 1, 1);
     uintptr_t i;
+
+    if (!fpcr_ah && complex_fast(vd, vn, vm, NULL, fpst, opr_sz, true,
+                                 true, !rot, rot, -1)) {
+        clear_tail(vd, opr_sz, simd_maxsz(desc));
+        return;
+    }
 
     for (i = 0; i < opr_sz / 8; i += 2) {
         float64 e0 = n[i];
@@ -1529,6 +1718,12 @@ void HELPER(gvec_fcmlas)(void *vd, void *vn, void *vm, void *va,
     float32 negx_imag, negx_real;
     uintptr_t i;
 
+    if (!fpcr_ah && complex_fast(vd, vn, vm, va, fpst, opr_sz, false,
+                                 flip, negf_real, negf_imag, -1)) {
+        clear_tail(vd, opr_sz, simd_maxsz(desc));
+        return;
+    }
+
     /* With AH=0, use negx; with AH=1 use negf. */
     negx_real = (negf_real & ~fpcr_ah) << 31;
     negx_imag = (negf_imag & ~fpcr_ah) << 31;
@@ -1561,6 +1756,12 @@ void HELPER(gvec_fcmlas_idx)(void *vd, void *vn, void *vm, void *va,
     intptr_t eltspersegment = MIN(16 / sizeof(float32), elements);
     float32 negx_imag, negx_real;
     intptr_t i, j;
+
+    if (!fpcr_ah && complex_fast(vd, vn, vm, va, fpst, opr_sz, false,
+                                 flip, negf_real, negf_imag, index)) {
+        clear_tail(vd, opr_sz, simd_maxsz(desc));
+        return;
+    }
 
     /* With AH=0, use negx; with AH=1 use negf. */
     negx_real = (negf_real & ~fpcr_ah) << 31;
@@ -1596,6 +1797,12 @@ void HELPER(gvec_fcmlad)(void *vd, void *vn, void *vm, void *va,
     uint32_t negf_real = flip ^ negf_imag;
     float64 negx_real, negx_imag;
     uintptr_t i;
+
+    if (!fpcr_ah && complex_fast(vd, vn, vm, va, fpst, opr_sz, true,
+                                 flip, negf_real, negf_imag, -1)) {
+        clear_tail(vd, opr_sz, simd_maxsz(desc));
+        return;
+    }
 
     /* With AH=0, use negx; with AH=1 use negf. */
     negx_real = (uint64_t)(negf_real & ~fpcr_ah) << 63;
@@ -3254,58 +3461,6 @@ DO_ABD(gvec_uaba_d, uint64_t, true)
 
 #undef DO_ABD
 
-#define DO_3OP_PAIR(NAME, FUNC, TYPE, H) \
-void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
-                  float_status *stat, uint32_t desc)                       \
-{                                                                          \
-    ARMVectorReg scratch;                                                  \
-    intptr_t oprsz = simd_oprsz(desc);                                     \
-    intptr_t half = oprsz / sizeof(TYPE) / 2;                              \
-    TYPE *d = vd, *n = vn, *m = vm;                                        \
-    if (unlikely(d == m)) {                                                \
-        m = memcpy(&scratch, m, oprsz);                                    \
-    }                                                                      \
-    for (intptr_t i = 0; i < half; ++i) {                                  \
-        d[H(i)] = FUNC(n[H(i * 2)], n[H(i * 2 + 1)], stat);                \
-    }                                                                      \
-    for (intptr_t i = 0; i < half; ++i) {                                  \
-        d[H(i + half)] = FUNC(m[H(i * 2)], m[H(i * 2 + 1)], stat);         \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-DO_3OP_PAIR(gvec_faddp_h, float16_add, float16, H2)
-DO_3OP_PAIR(gvec_faddp_s, float32_add, float32, H4)
-DO_3OP_PAIR(gvec_faddp_d, float64_add, float64, )
-
-DO_3OP_PAIR(gvec_fmaxp_h, float16_max, float16, H2)
-DO_3OP_PAIR(gvec_fmaxp_s, float32_max, float32, H4)
-DO_3OP_PAIR(gvec_fmaxp_d, float64_max, float64, )
-
-DO_3OP_PAIR(gvec_fminp_h, float16_min, float16, H2)
-DO_3OP_PAIR(gvec_fminp_s, float32_min, float32, H4)
-DO_3OP_PAIR(gvec_fminp_d, float64_min, float64, )
-
-DO_3OP_PAIR(gvec_fmaxnump_h, float16_maxnum, float16, H2)
-DO_3OP_PAIR(gvec_fmaxnump_s, float32_maxnum, float32, H4)
-DO_3OP_PAIR(gvec_fmaxnump_d, float64_maxnum, float64, )
-
-DO_3OP_PAIR(gvec_fminnump_h, float16_minnum, float16, H2)
-DO_3OP_PAIR(gvec_fminnump_s, float32_minnum, float32, H4)
-DO_3OP_PAIR(gvec_fminnump_d, float64_minnum, float64, )
-
-#ifdef TARGET_AARCH64
-DO_3OP_PAIR(gvec_ah_fmaxp_h, helper_vfp_ah_maxh, float16, H2)
-DO_3OP_PAIR(gvec_ah_fmaxp_s, helper_vfp_ah_maxs, float32, H4)
-DO_3OP_PAIR(gvec_ah_fmaxp_d, helper_vfp_ah_maxd, float64, )
-
-DO_3OP_PAIR(gvec_ah_fminp_h, helper_vfp_ah_minh, float16, H2)
-DO_3OP_PAIR(gvec_ah_fminp_s, helper_vfp_ah_mins, float32, H4)
-DO_3OP_PAIR(gvec_ah_fminp_d, helper_vfp_ah_mind, float64, )
-#endif
-
-#undef DO_3OP_PAIR
-
 /* Pairwise results concatenate all pairs of N, then all pairs of M. */
 #ifdef HAVE_X86_SSE2
 static inline void pair_split(__m128i n, __m128i m, int bits,
@@ -3410,6 +3565,102 @@ static inline HostVector pair_join(HostVector n, HostVector m)
 #endif
 }
 
+#endif
+
+static inline bool QEMU_ALWAYS_INLINE
+fp_pair_fast(void *vd, void *vn, void *vm, float_status *s,
+             intptr_t size, bool wide, int op)
+{
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    HostVector n, m, x, y;
+
+    if (!fp_short_ok(s, size, wide, op)) {
+        return false;
+    }
+    n = load_vec(vn, size == 8);
+    m = load_vec(vm, size == 8);
+    if (size == 8) {
+        n = pair_join(n, m);
+    }
+#ifdef HAVE_A64_NEON
+    if (wide) {
+        x = (HostVector)vuzp1q_u64((uint64x2_t)n, (uint64x2_t)m);
+        y = (HostVector)vuzp2q_u64((uint64x2_t)n, (uint64x2_t)m);
+    } else {
+        x = (HostVector)vuzp1q_u32((uint32x4_t)n, (uint32x4_t)m);
+        y = (HostVector)vuzp2q_u32((uint32x4_t)n, (uint32x4_t)m);
+    }
+#else
+    pair_split(n, m, wide ? 64 : 32, &x, &y);
+#endif
+    return fp_short(vd, x, y, NULL, s, size, wide, op);
+#else
+    return false;
+#endif
+}
+
+#define DO_3OP_PAIR_FAST(NAME, FUNC, TYPE, H, OP)                           \
+void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
+                  float_status *stat, uint32_t desc)                       \
+{                                                                          \
+    ARMVectorReg scratch;                                                  \
+    intptr_t oprsz = simd_oprsz(desc);                                     \
+    intptr_t half = oprsz / sizeof(TYPE) / 2;                              \
+    TYPE *d = vd, *n = vn, *m = vm;                                        \
+    if ((OP) >= 0 && fp_pair_fast(vd, vn, vm, stat, oprsz,                \
+                                  sizeof(TYPE) == 8, OP)) {                \
+        clear_tail(vd, oprsz, simd_maxsz(desc));                           \
+        return;                                                            \
+    }                                                                      \
+    if (unlikely(d == m)) {                                                \
+        m = memcpy(&scratch, m, oprsz);                                    \
+    }                                                                      \
+    for (intptr_t i = 0; i < half; ++i) {                                  \
+        d[H(i)] = FUNC(n[H(i * 2)], n[H(i * 2 + 1)], stat);                \
+    }                                                                      \
+    for (intptr_t i = 0; i < half; ++i) {                                  \
+        d[H(i + half)] = FUNC(m[H(i * 2)], m[H(i * 2 + 1)], stat);         \
+    }                                                                      \
+    clear_tail(d, oprsz, simd_maxsz(desc));                                \
+}
+
+#define DO_3OP_PAIR(NAME, FUNC, TYPE, H) \
+    DO_3OP_PAIR_FAST(NAME, FUNC, TYPE, H, -1)
+
+DO_3OP_PAIR(gvec_faddp_h, float16_add, float16, H2)
+DO_3OP_PAIR_FAST(gvec_faddp_s, float32_add, float32, H4, VF32_ADD)
+DO_3OP_PAIR_FAST(gvec_faddp_d, float64_add, float64, , VF32_ADD)
+
+DO_3OP_PAIR(gvec_fmaxp_h, float16_max, float16, H2)
+DO_3OP_PAIR_FAST(gvec_fmaxp_s, float32_max, float32, H4, VF_MAX)
+DO_3OP_PAIR_FAST(gvec_fmaxp_d, float64_max, float64, , VF_MAX)
+
+DO_3OP_PAIR(gvec_fminp_h, float16_min, float16, H2)
+DO_3OP_PAIR_FAST(gvec_fminp_s, float32_min, float32, H4, VF_MIN)
+DO_3OP_PAIR_FAST(gvec_fminp_d, float64_min, float64, , VF_MIN)
+
+DO_3OP_PAIR(gvec_fmaxnump_h, float16_maxnum, float16, H2)
+DO_3OP_PAIR_FAST(gvec_fmaxnump_s, float32_maxnum, float32, H4, VF_MAX)
+DO_3OP_PAIR_FAST(gvec_fmaxnump_d, float64_maxnum, float64, , VF_MAX)
+
+DO_3OP_PAIR(gvec_fminnump_h, float16_minnum, float16, H2)
+DO_3OP_PAIR_FAST(gvec_fminnump_s, float32_minnum, float32, H4, VF_MIN)
+DO_3OP_PAIR_FAST(gvec_fminnump_d, float64_minnum, float64, , VF_MIN)
+
+#ifdef TARGET_AARCH64
+DO_3OP_PAIR(gvec_ah_fmaxp_h, helper_vfp_ah_maxh, float16, H2)
+DO_3OP_PAIR(gvec_ah_fmaxp_s, helper_vfp_ah_maxs, float32, H4)
+DO_3OP_PAIR(gvec_ah_fmaxp_d, helper_vfp_ah_maxd, float64, )
+
+DO_3OP_PAIR(gvec_ah_fminp_h, helper_vfp_ah_minh, float16, H2)
+DO_3OP_PAIR(gvec_ah_fminp_s, helper_vfp_ah_mins, float32, H4)
+DO_3OP_PAIR(gvec_ah_fminp_d, helper_vfp_ah_mind, float64, )
+#endif
+
+#undef DO_3OP_PAIR_FAST
+#undef DO_3OP_PAIR
+
+#ifdef PAIR_VEC
 #define PAIR_SHORT(TYPE, VTYPE, OP, SUFFIX) do {                           \
     if (oprsz == 16 || (oprsz == 8 && sizeof(TYPE) < 8)) {                \
         bool small = oprsz == 8;                                          \
