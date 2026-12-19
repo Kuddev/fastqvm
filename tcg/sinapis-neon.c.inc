@@ -6,10 +6,14 @@
 bool sinapis_neon_available(SinapisNeonLevel required)
 {
     static __thread SinapisNeonLevel mode;
+    static __thread bool pixels;
 
     if (!mode) {
         const char *opt = g_getenv("SINAPIS_TCG_NEON");
 
+        /* The structure helper needs only SSE2, independently of the
+         * AVX2 vector emitter. Explicit feature levels still isolate it. */
+        pixels = !opt || !g_strcmp0(opt, "pixels") || !g_strcmp0(opt, "narrow");
         if (!g_strcmp0(opt, "0")) {
             mode = SINAPIS_NEON_OFF;
         } else if (!have_avx1 || !have_avx2) {
@@ -27,7 +31,7 @@ bool sinapis_neon_available(SinapisNeonLevel required)
             mode = SINAPIS_NEON_PERMUTE;
         }
     }
-    return mode >= required;
+    return required == SINAPIS_NEON_PIXELS ? pixels : mode >= required;
 }
 
 static void neon_abd(unsigned esz, TCGv_vec d, TCGv_vec a, TCGv_vec b,

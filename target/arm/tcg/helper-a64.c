@@ -46,11 +46,9 @@
 #include <nmmintrin.h>
 #endif
 
-#if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
-#include "sinapis-pixels.c.inc"
-#endif
-
 #if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+#include "sinapis-pixels.c.inc"
+
 void HELPER(sinapis_ldst1_slow)(CPUARMState *env, uint64_t addr, uint32_t oi,
                                 uint32_t rt, uint32_t rpt, uint32_t store)
 {

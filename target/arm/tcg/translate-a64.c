@@ -5635,6 +5635,19 @@ static bool ldst_struct_enabled(void)
     return enabled > 0;
 }
 
+static bool use_ldst_struct(DisasContext *s, arg_ldst_mult *a, MemOp endian)
+{
+    if (a->rpt != 1 || a->selem < 2 || a->selem > 4 || endian != MO_LE ||
+        (s->align_mem && a->sz != MO_8) || !ldst_struct_enabled()) {
+        return false;
+    }
+#ifdef SINAPIS_X64_NEON
+    return sinapis_neon_available(SINAPIS_NEON_PIXELS);
+#else
+    return true;
+#endif
+}
+
 static void gen_ldst1_regs(DisasContext *s, arg_ldst_mult *a, TCGv_i64 base,
                            bool store, MemOp align)
 {
@@ -5733,16 +5746,13 @@ static bool do_ldst_mult(DisasContext *s, arg_ldst_mult *a, bool store)
     if (a->selem == 1 && endian == MO_LE && ldst_struct_enabled() &&
         (!a->q || (!HOST_BIG_ENDIAN && TCG_TARGET_HAS_qemu_ldst_i128))) {
         gen_ldst1_regs(s, a, clean_addr, store, align);
-    } else
-#ifdef SINAPIS_X64_NEON
-    if (a->selem == 4 && size == MO_8 &&
-        sinapis_neon_available(SINAPIS_NEON_PIXELS)) {
-        tcg_debug_assert(a->rpt == 1);
+    } else if (use_ldst_struct(s, a, endian)) {
+        unsigned flags = a->q | (store << 1) | (size << 2) | (a->selem << 4);
+
         gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
                                   tcg_constant_i32(get_mem_index(s)),
-                                  tcg_constant_i32(a->q | (store << 1)));
+                                  tcg_constant_i32(flags));
     } else
-#endif
 #endif
     {
         if (a->selem == 1 && endian == MO_LE) {
