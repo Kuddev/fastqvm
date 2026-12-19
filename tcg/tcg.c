@@ -4215,7 +4215,8 @@ liveness_pass_1(TCGContext *s)
                         case TCG_CALL_ARG_EXTEND_U:
                         case TCG_CALL_ARG_EXTEND_S:
                             if (arg_slot_reg_p(loc->arg_slot)) {
-                                la_dead_pref(ts);
+                                /* A dying global can also require TS_MEM. */
+                                la_set_pref(ts, 0);
                                 break;
                             }
                             /* fall through */
