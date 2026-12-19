@@ -5743,10 +5743,13 @@ static void gen_ldst1_regs(DisasContext *s, arg_ldst_mult *a, TCGv_i64 base,
     if (a->q) {
         TCGv_i64 off = tcg_temp_new_i64();
         TCGv_ptr wp = tcg_temp_new_ptr();
+        TCGv_i32 io = tcg_temp_new_i32();
 
         /*
          * A fault on the second D must leave the first D committed. Keep
-         * the original accesses for page crossings and debug watchpoints.
+         * the original accesses for page crossings, watchpoints and I/O.
+         * Only the last instruction of a TB may dispatch MMIO. Earlier
+         * MMIO attempts restart as a one-instruction TB before any I/O.
          */
         slow = gen_new_label();
         done = gen_new_label();
@@ -5756,6 +5759,9 @@ static void gen_ldst1_regs(DisasContext *s, arg_ldst_mult *a, TCGv_i64 base,
         tcg_gen_ld_ptr(wp, tcg_env, offsetof(CPUState, watchpoints.tqh_first)
                        - sizeof(CPUState));
         tcg_gen_brcondi_ptr(TCG_COND_NE, wp, 0, slow);
+        tcg_gen_ld8u_i32(io, tcg_env, offsetof(CPUState, neg.can_do_io)
+                         - sizeof(CPUState));
+        tcg_gen_brcondi_i32(TCG_COND_NE, io, 0, slow);
         /* Match the original two independently atomic D accesses. */
         mop = MO_LE | align | MO_128 | MO_ATOM_IFALIGN_PAIR;
     }
