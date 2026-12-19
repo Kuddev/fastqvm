@@ -13,13 +13,13 @@ typedef union {
 } Vec;
 
 enum {
-    T_CEQ0 = VF_MIN + 1, T_CGE0, T_CGT0, T_MAXNUM, T_MINNUM,
+    T_CEQ0 = VF_MIN + 1, T_CGE0, T_CGT0, T_MAXNUM, T_MINNUM, T_SCVTF, T_FCVTZS,
 };
 
 static const char *const names[] = {
     "add", "sub", "mul", "fma", "fms", "div", "abd",
     "ceq", "cge", "cgt", "cle0", "clt0", "acge", "acgt", "max", "min",
-    "ceq0", "cge0", "cgt0", "maxnum", "minnum",
+    "ceq0", "cge0", "cgt0", "maxnum", "minnum", "scvtf", "fcvtzs",
 };
 
 static uint64_t rng = 0x9e3779b97f4a7c15ULL;
@@ -72,6 +72,9 @@ static const uint64_t edges[][2] = {
     { 0x3f800001, 0x3ff0000000000001 },
     { 0x40000000, 0x4000000000000000 },
     { 0x40400000, 0x4008000000000000 },
+    { 0x4effffff, 0x41dfffffe0000000 }, /* 2147483520 */
+    { 0x4f000000, 0x41e0000000000000 }, /* 2^31 */
+    { 0x4f000001, 0x41e0000020000000 },
     { 0x7f7fffff, 0x7fefffffffffffff },
     { 0x7f800000, 0x7ff0000000000000 },
     { 0x7f800001, 0x7ff0000000000001 },
@@ -105,6 +108,11 @@ static uint64_t pick(bool wide)
 static bool fused(int op)
 {
     return op == VF32_FMA || op == VF32_FMS;
+}
+
+static bool comparison(int op)
+{
+    return op >= VF_CEQ && op <= T_MINNUM;
 }
 
 static bool compare_zero(int op)
@@ -174,6 +182,14 @@ static uint64_t reference(int op, bool wide, uint64_t n, uint64_t m,
         return SOFT(maxnum, n, m);
     case T_MINNUM:
         return SOFT(minnum, n, m);
+    case T_SCVTF:
+        return int32_to_float32((int32_t)n, s);
+    case T_FCVTZS:
+        if (float32_is_any_nan(n)) {
+            float_raise(float_flag_invalid, s);
+            return 0;
+        }
+        return (uint32_t)float32_to_int32_round_to_zero(n, s);
     default:
         abort();
     }
@@ -187,11 +203,19 @@ static bool accept_lane(int op, bool wide, uint64_t n, uint64_t m,
     uint64_t min = wide ? 0x0010000000000000 : 0x00800000;
     uint64_t inf = wide ? 0x7ff0000000000000 : 0x7f800000;
 
+    if (op == T_SCVTF) {
+        return true;
+    }
+    if (op == T_FCVTZS) {
+        uint32_t mag = magnitude(n, false);
+
+        return !mag || (mag >= min && mag < 0x4f000000) || n == 0xcf000000;
+    }
     n = magnitude(n, wide);
     m = magnitude(m, wide);
     a = magnitude(a, wide);
     r = magnitude(r, wide);
-    if (op >= VF_CEQ) {
+    if (comparison(op)) {
         return (!n || (n >= min && n <= inf)) &&
                (!m || (m >= min && m <= inf));
     }
@@ -233,7 +257,10 @@ static void check(int op, bool wide, int bytes, int idx, int alias,
     set_float_detect_tininess(options & 16, &s);
 
     float_status fs = s, rs = s;
-    if (op >= VF_CEQ) {
+    if (op == T_SCVTF || op == T_FCVTZS) {
+        expect = enabled && bytes <= 16 && !(options & 2) &&
+                 (op == T_FCVTZS || (!(options & 1) && !(csr & 0x6000)));
+    } else if (comparison(op)) {
         expect = enabled && bytes <= 16;
     } else {
         expect = enabled && !(options & 3) && (csr & ~63) == 0x1f80 &&
@@ -255,7 +282,9 @@ static void check(int op, bool wide, int bytes, int idx, int alias,
     expect &= get_float_exception_flags(&rs) == get_float_exception_flags(&s);
 
     _mm_setcsr(csr);
-    if (op >= VF_CEQ) {
+    if (op == T_SCVTF || op == T_FCVTZS) {
+        ok = vf32_convert(d, n, &fs, bytes, op == T_FCVTZS);
+    } else if (comparison(op)) {
         ok = vf_compare(d, n, compare_zero(op) ? NULL : m, bytes,
                         compare_op(op), wide);
     } else {
@@ -270,7 +299,7 @@ static void check(int op, bool wide, int bytes, int idx, int alias,
     taken[wide][op] += ok;
     if (ok != expect || memcmp(d, ok ? &ref : &before, bytes + 16) ||
         memcmp(&s, &fs, sizeof(s)) ||
-        (now != csr && (!ok || op >= VF_CEQ ||
+        (now != csr && (!ok || comparison(op) ||
                         now != (csr | _MM_EXCEPT_INEXACT)))) {
         if (failures++ < 8) {
             printf("%s%u bytes=%d idx=%d alias=%d opts=%#x MXCSR=%#x->%#x "
@@ -292,6 +321,9 @@ static void boundaries(bool wide)
     Vec n = { 0 }, m = { 0 }, a = { 0 };
 
     for (int op = 0; op < ARRAY_SIZE(names); op++) {
+        if (wide && op >= T_SCVTF) {
+            continue;
+        }
         for (int i = 0; i < count; i++) {
             for (int j = 0; j < count; j++) {
                 for (int k = 0; k < (fused(op) ? count : 1); k++) {
@@ -301,10 +333,21 @@ static void boundaries(bool wide)
                         put(&a, wide, l, edge(k, wide));
                     }
                     check(op, wide, 16, -1, (i + j + k) % 4,
-                          &n, &m, &a, op >= VF_CEQ ? 0x7f80 : 0x1f85,
-                          op >= VF_CEQ ? 3 : 0);
+                          &n, &m, &a, comparison(op) ? 0x7f80 : 0x1f85,
+                          comparison(op) ? 3 : 0);
                 }
             }
+        }
+    }
+    if (!wide) {
+        static const int32_t integers[] = {
+            INT32_MIN, INT32_MAX, -16777217, 16777217, -1, 0, 1,
+        };
+
+        for (int i = 0; i < ARRAY_SIZE(integers); i++) {
+            n.s[0] = integers[i];
+            n.s[1] = 0;
+            check(T_SCVTF, false, 8, -1, 1, &n, &m, &a, 0x1f80, 0);
         }
     }
     /* The first segment raises inexact, the last has an SNaN. */
@@ -329,7 +372,7 @@ int main(int argc, char **argv)
     boundaries(true);
     for (long t = 0; t < trials; t++) {
         bool wide = random_bits() & 1;
-        int op = random_bits() % ARRAY_SIZE(names);
+        int op = random_bits() % (wide ? T_SCVTF : ARRAY_SIZE(names));
         int bytes = (int[]){ wide ? 16 : 8, 16, 16, 32 }[random_bits() % 4];
         int lanes = MAX(bytes, 16) / (wide ? 8 : 4);
         int idx = -1;
@@ -358,8 +401,11 @@ int main(int argc, char **argv)
     }
     printf("enabled=%d FMA=%d random=%ld\n", enabled, fma_available, trials);
     for (int op = 0; op < ARRAY_SIZE(names); op++) {
-        printf("%s 32=%ld/%ld 64=%ld/%ld\n", names[op], taken[0][op],
-               run[0][op], taken[1][op], run[1][op]);
+        printf("%s 32=%ld/%ld", names[op], taken[0][op], run[0][op]);
+        if (run[1][op]) {
+            printf(" 64=%ld/%ld", taken[1][op], run[1][op]);
+        }
+        printf("\n");
     }
     printf("%s %d mismatch(es)\n", failures ? "FAIL" : "OK", failures);
     return failures != 0;

@@ -1359,9 +1359,11 @@ DO_2OP(gvec_frsqrte_d, helper_rsqrte_f64, float64)
 DO_2OP(gvec_vrintx_h, float16_round_to_int, float16)
 DO_2OP(gvec_vrintx_s, float32_round_to_int, float32)
 
-DO_2OP(gvec_sitos, helper_vfp_sitos, int32_t)
+DO_2OP_FAST(gvec_sitos, helper_vfp_sitos, int32_t,
+            vf32_convert(vd, vn, stat, oprsz, false))
 DO_2OP(gvec_uitos, helper_vfp_uitos, uint32_t)
-DO_2OP(gvec_tosizs, helper_vfp_tosizs, float32)
+DO_2OP_FAST(gvec_tosizs, helper_vfp_tosizs, float32,
+            vf32_convert(vd, vn, stat, oprsz, true))
 DO_2OP(gvec_touizs, helper_vfp_touizs, float32)
 DO_2OP(gvec_sstoh, int16_to_float16, int16_t)
 DO_2OP(gvec_ustoh, uint16_to_float16, uint16_t)
@@ -2851,57 +2853,73 @@ DO_3OP_PAIR(gvec_uminp_s, MIN, uint32_t, H4)
 
 #undef DO_3OP_PAIR
 
-#define DO_VCVT_FIXED(NAME, FUNC, TYPE)                                 \
-    void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc) \
-    {                                                                   \
-        intptr_t i, oprsz = simd_oprsz(desc);                           \
-        int shift = simd_data(desc);                                    \
-        TYPE *d = vd, *n = vn;                                          \
-        float_status *fpst = stat;                                      \
-        for (i = 0; i < oprsz / sizeof(TYPE); i++) {                    \
-            d[i] = FUNC(n[i], shift, fpst);                             \
-        }                                                               \
-        clear_tail(d, oprsz, simd_maxsz(desc));                         \
+#define DO_VCVT_FIXED_FAST(NAME, FUNC, TYPE, FAST)                          \
+    void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)\
+    {                                                                       \
+        intptr_t i, oprsz = simd_oprsz(desc);                               \
+        int shift = simd_data(desc);                                        \
+        TYPE *d = vd, *n = vn;                                              \
+        float_status *fpst = stat;                                          \
+        if (!(FAST)) {                                                      \
+            for (i = 0; i < oprsz / sizeof(TYPE); i++) {                    \
+                d[i] = FUNC(n[i], shift, fpst);                             \
+            }                                                               \
+        }                                                                   \
+        clear_tail(d, oprsz, simd_maxsz(desc));                             \
     }
+
+#define DO_VCVT_FIXED(NAME, FUNC, TYPE)                                     \
+    DO_VCVT_FIXED_FAST(NAME, FUNC, TYPE, false)
 
 DO_VCVT_FIXED(gvec_vcvt_sd, helper_vfp_sqtod, uint64_t)
 DO_VCVT_FIXED(gvec_vcvt_ud, helper_vfp_uqtod, uint64_t)
-DO_VCVT_FIXED(gvec_vcvt_sf, helper_vfp_sltos, uint32_t)
+DO_VCVT_FIXED_FAST(gvec_vcvt_sf, helper_vfp_sltos, uint32_t,
+                   !shift && vf32_convert(vd, vn, fpst, oprsz, false))
 DO_VCVT_FIXED(gvec_vcvt_uf, helper_vfp_ultos, uint32_t)
 DO_VCVT_FIXED(gvec_vcvt_sh, helper_vfp_shtoh, uint16_t)
 DO_VCVT_FIXED(gvec_vcvt_uh, helper_vfp_uhtoh, uint16_t)
 
 DO_VCVT_FIXED(gvec_vcvt_rz_ds, helper_vfp_tosqd_round_to_zero, uint64_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_du, helper_vfp_touqd_round_to_zero, uint64_t)
-DO_VCVT_FIXED(gvec_vcvt_rz_fs, helper_vfp_tosls_round_to_zero, uint32_t)
+DO_VCVT_FIXED_FAST(gvec_vcvt_rz_fs, helper_vfp_tosls_round_to_zero, uint32_t,
+                   !shift && vf32_convert(vd, vn, fpst, oprsz, true))
 DO_VCVT_FIXED(gvec_vcvt_rz_fu, helper_vfp_touls_round_to_zero, uint32_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_hs, helper_vfp_toshh_round_to_zero, uint16_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_hu, helper_vfp_touhh_round_to_zero, uint16_t)
 
+#undef DO_VCVT_FIXED_FAST
 #undef DO_VCVT_FIXED
 
-#define DO_VCVT_RMODE(NAME, FUNC, TYPE)                                 \
-    void HELPER(NAME)(void *vd, void *vn, float_status *fpst, uint32_t desc) \
-    {                                                                   \
-        intptr_t i, oprsz = simd_oprsz(desc);                           \
-        uint32_t rmode = simd_data(desc);                               \
-        uint32_t prev_rmode = get_float_rounding_mode(fpst);            \
-        TYPE *d = vd, *n = vn;                                          \
-        set_float_rounding_mode(rmode, fpst);                           \
-        for (i = 0; i < oprsz / sizeof(TYPE); i++) {                    \
-            d[i] = FUNC(n[i], 0, fpst);                                 \
-        }                                                               \
-        set_float_rounding_mode(prev_rmode, fpst);                      \
-        clear_tail(d, oprsz, simd_maxsz(desc));                         \
+#define DO_VCVT_RMODE_FAST(NAME, FUNC, TYPE, FAST)                          \
+    void HELPER(NAME)(void *vd, void *vn, float_status *fpst, uint32_t desc)\
+    {                                                                       \
+        intptr_t i, oprsz = simd_oprsz(desc);                               \
+        uint32_t rmode = simd_data(desc);                                   \
+        uint32_t prev_rmode = get_float_rounding_mode(fpst);                \
+        TYPE *d = vd, *n = vn;                                              \
+        if (!(FAST)) {                                                      \
+            set_float_rounding_mode(rmode, fpst);                           \
+            for (i = 0; i < oprsz / sizeof(TYPE); i++) {                    \
+                d[i] = FUNC(n[i], 0, fpst);                                 \
+            }                                                               \
+            set_float_rounding_mode(prev_rmode, fpst);                      \
+        }                                                                   \
+        clear_tail(d, oprsz, simd_maxsz(desc));                             \
     }
+
+#define DO_VCVT_RMODE(NAME, FUNC, TYPE)                                     \
+    DO_VCVT_RMODE_FAST(NAME, FUNC, TYPE, false)
 
 DO_VCVT_RMODE(gvec_vcvt_rm_sd, helper_vfp_tosqd, uint64_t)
 DO_VCVT_RMODE(gvec_vcvt_rm_ud, helper_vfp_touqd, uint64_t)
-DO_VCVT_RMODE(gvec_vcvt_rm_ss, helper_vfp_tosls, uint32_t)
+DO_VCVT_RMODE_FAST(gvec_vcvt_rm_ss, helper_vfp_tosls, uint32_t,
+                   rmode == float_round_to_zero &&
+                   vf32_convert(vd, vn, fpst, oprsz, true))
 DO_VCVT_RMODE(gvec_vcvt_rm_us, helper_vfp_touls, uint32_t)
 DO_VCVT_RMODE(gvec_vcvt_rm_sh, helper_vfp_toshh, uint16_t)
 DO_VCVT_RMODE(gvec_vcvt_rm_uh, helper_vfp_touhh, uint16_t)
 
+#undef DO_VCVT_RMODE_FAST
 #undef DO_VCVT_RMODE
 
 #define DO_VRINT_RMODE(NAME, FUNC, TYPE)                                \

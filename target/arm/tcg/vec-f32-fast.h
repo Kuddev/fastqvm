@@ -418,4 +418,51 @@ vf_compare(void *vd, const void *vn, const void *vm, intptr_t oprsz,
 #endif
 }
 
+/*
+ * SCVTF rounds to the current mode. FCVTZS always truncates. Both can
+ * raise inexact, but neither can produce a tiny result.
+ */
+static inline QEMU_ALWAYS_INLINE bool
+vf32_convert(void *vd, const void *vn, float_status *s, intptr_t oprsz,
+             bool to_int)
+{
+#if defined(__x86_64__)
+    bool half = oprsz == 8;
+    unsigned csr;
+    __m128i n, r;
+
+    if ((!half && oprsz != 16) || !vf_mode() ||
+        !(s->float_exception_flags & float_flag_inexact) ||
+        (!to_int && s->float_rounding_mode != float_round_nearest_even)) {
+        return false;
+    }
+    csr = vf_csr();
+    if (!(csr & _MM_MASK_INEXACT) || (!to_int && (csr & _MM_ROUND_MASK))) {
+        return false;
+    }
+    n = vf_load(vn, half);
+    if (to_int) {
+        /* |x| < 2^31, plus the one representable endpoint -2^31. */
+        __m128i mag = vf_abs(n, false);
+        __m128i range = _mm_or_si128(
+            _mm_cmplt_epi32(mag, _mm_set1_epi32(0x4f000000)),
+            _mm_cmpeq_epi32(n, _mm_set1_epi32(0xcf000000)));
+
+        if (unlikely(!vf_all(_mm_and_si128(range, vf_zon(mag, false)),
+                             false))) {
+            return false;
+        }
+        __asm__ volatile("" : "+x"(n));
+        r = _mm_cvttps_epi32(_mm_castsi128_ps(n));
+    } else {
+        __asm__ volatile("" : "+x"(n));
+        r = _mm_castps_si128(_mm_cvtepi32_ps(n));
+    }
+    vf_store(vd, r, half);
+    return true;
+#else
+    return false;
+#endif
+}
+
 #endif
