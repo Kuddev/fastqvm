@@ -75,12 +75,13 @@ typedef struct CPUTLBDescFast {
     /* Both tag arrays validate the same indexed RAM addend. */
     uintptr_t shadow_page_addend[512];
 #endif
-    /* Keep MMU 0's mask and table nearest to env. The x64 JIT can use
-     * disp8 for both even with the inline shadow arrays enabled. */
-    /* Contains (n_entries - 1) << CPU_TLB_ENTRY_BITS */
-    uintptr_t mask;
-    /* The array of tlb entries itself. */
+    /* ARM loads the pair at offset zero. On x86 keep it within disp8
+     * of env for MMU 0, including with the optional inline arrays. */
+    uintptr_t mask QEMU_ALIGNED(2 * sizeof(void *));
     CPUTLBEntry *table;
+    /* One owner-local cache shared across this CPU's modes. */
+    struct CPUTLBRamCache *ram_cache;
+    uintptr_t reserved;
 } CPUTLBDescFast QEMU_ALIGNED(2 * sizeof(void *));
 
 /* Grants run on the owner under the TLB lock, excluding both local
