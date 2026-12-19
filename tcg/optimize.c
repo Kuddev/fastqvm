@@ -3336,9 +3336,10 @@ static bool fold_tcg_ld_memcopy(OptContext *ctx, TCGOp *op)
 
 /*
  * translator_loop brackets a multi-instruction TB with stores to
- * can_do_io. The first store is dead if only register operations precede
- * the second. Stop at anything that could observe CPU state or leave
- * the block, including host loads, helpers and guest memory accesses.
+ * can_do_io. Drop the first store across copies and simple condition
+ * preparation. Keep the whitelist small: changing store placement on
+ * arithmetic chains can hurt scheduling. Never cross a memory access,
+ * helper or control transfer.
  */
 static void fold_io_start(OptContext *ctx, TCGOp *op)
 {
@@ -3352,17 +3353,8 @@ static void fold_io_start(OptContext *ctx, TCGOp *op)
         switch (op->opc) {
         case INDEX_op_insn_start:
         case INDEX_op_mov:
-        case INDEX_op_add:
-        case INDEX_op_sub:
-        case INDEX_op_and:
-        case INDEX_op_or:
-        case INDEX_op_xor:
         case INDEX_op_extract:
         case INDEX_op_sextract:
-        case INDEX_op_deposit:
-        case INDEX_op_shl:
-        case INDEX_op_shr:
-        case INDEX_op_sar:
         case INDEX_op_setcond:
         case INDEX_op_negsetcond:
         case INDEX_op_movcond:
