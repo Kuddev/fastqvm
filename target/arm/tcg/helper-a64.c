@@ -91,7 +91,12 @@ int64_t HELPER(sdiv64)(int64_t num, int64_t den)
 
 uint64_t HELPER(rbit64)(uint64_t x)
 {
+#if defined(__aarch64__) && !__has_builtin(__builtin_bitreverse64)
+    asm("rbit %0, %1" : "=r"(x) : "r"(x));
+    return x;
+#else
     return revbit64(x);
+#endif
 }
 
 void HELPER(msr_i_spsel)(CPUARMState *env, uint32_t imm)
