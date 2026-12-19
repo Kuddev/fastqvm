@@ -2745,6 +2745,19 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
  * so that host perf samples of a vCPU thread can be tagged with the guest
  * address space that ran.
  */
+static G_GNUC_NO_INLINE
+void vphone_asid_trace_emit(CPUARMState *env, uint64_t value, FILE *f,
+                            QemuMutex *lock)
+{
+    uint64_t now = get_clock();
+
+    qemu_mutex_lock(lock);
+    fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n", now,
+            env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
+            extract64(value, 0, 48));
+    qemu_mutex_unlock(lock);
+}
+
 static void vphone_asid_trace(CPUARMState *env, uint64_t value)
 {
     static FILE *f;
@@ -2759,14 +2772,8 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
             qemu_mutex_init(&lock);
         }
     }
-    if (on) {
-        uint64_t now = get_clock();
-        qemu_mutex_lock(&lock);
-        fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n",
-                now,
-                env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
-                extract64(value, 0, 48));
-        qemu_mutex_unlock(&lock);
+    if (unlikely(on)) {
+        vphone_asid_trace_emit(env, value, f, &lock);
     }
 }
 
@@ -2980,10 +2987,20 @@ static void vphone_mark_switch(unsigned asid)
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    bool el1 = ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 &&
-               ri->crn == 2 && ri->crm == 0 && ri->opc2 <= 1;
-    uint64_t changed = cpreg_field_is_64bit(ri) ? raw_read(env, ri) ^ value : 0;
-    bool asid_changed = extract64(changed, 48, 16) != 0;
+    uint64_t changed;
+    bool el1, asid_changed;
+
+    if (!cpreg_field_is_64bit(ri)) {
+        raw_write(env, ri, value);
+        return;
+    }
+    changed = raw_read(env, ri) ^ value;
+    if (!changed) {
+        return;
+    }
+    el1 = ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 &&
+          ri->crn == 2 && ri->crm == 0 && ri->opc2 <= 1;
+    asid_changed = extract64(changed, 48, 16) != 0;
 
     /*
      * PWC entries carry full TTBR (BADDR + ASID) and ASID keys. Preserve
@@ -2991,29 +3008,27 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
      * switches back to a recent process hit warm walk entries; invalidate on
      * TTBR1 updates or same-ASID root replacements.
      */
-    if (changed && !(el1 && ri->opc2 == 0 && asid_changed)) {
-        arm_pwc_invalidate(env_archcpu(env));
-    }
-    if (el1 && ri->opc2 == 1 && changed) {
-        /* A new TTBR1 base need not change the ASID. */
-        env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
-        if (!asid_changed && env->sprr_cfg.unified_perms) {
-            /* ASID changes already invalidate these modes below. */
-            tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_1 |
-                                ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_GE10_1 |
-                                ARMMMUIdxBit_GE10_1_PAN);
-        }
-    }
     if (el1 && ri->opc2 == 0 && asid_changed) {
         vphone_asid_trace(env, value);
         vphone_mark_switch(arm_el1_asid_from_val(env, value));
+    } else {
+        arm_pwc_invalidate(env_archcpu(env));
+        if (el1 && ri->opc2 == 1) {
+            /* A new TTBR1 base need not change the ASID. */
+            env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
+            if (!asid_changed && env->sprr_cfg.unified_perms) {
+                /* ASID changes already invalidate these modes below. */
+                tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_1 |
+                                    ARMMMUIdxBit_E10_1_PAN |
+                                    ARMMMUIdxBit_GE10_1 |
+                                    ARMMMUIdxBit_GE10_1_PAN);
+            }
+        }
     }
-    /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
+    raw_write(env, ri, value);
     if (asid_changed) {
-        ARMCPU *cpu = env_archcpu(env);
-        CPUState *cs = CPU(cpu);
+        CPUState *cs = env_cpu(env);
 
-        raw_write(env, ri, value);
         /*
          * vphone-linux: TTBR0_EL1 or TTBR1_EL1 of AArch64 changes the EL1&0
          * address space, now the ASID of the TTBR TCR_EL1.A1 names; that
@@ -3042,9 +3057,7 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         } else {
             tlb_flush(cs);
         }
-        return;
     }
-    raw_write(env, ri, value);
 }
 
 static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
