@@ -118,7 +118,7 @@ static void write_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri,
     }
 }
 
-static bool raw_accessors_invalid(const ARMCPRegInfo *ri)
+static G_GNUC_UNUSED bool raw_accessors_invalid(const ARMCPRegInfo *ri)
 {
    /*
     * Return true if the regdef would cause an assertion if you called
@@ -2764,7 +2764,7 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
         fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n",
                 now,
                 env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
-                value & MAKE_64BIT_MASK(0, 48));
+                extract64(value, 0, 48));
         qemu_mutex_unlock(&lock);
     }
 }
@@ -2906,11 +2906,12 @@ static void vphone_mark_icount(const char *what)
     };
     g_autoptr(GString) line = g_string_new("vphone-icount ");
     struct timespec ts;
+    uint64_t now;
     CPUState *cs;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_string_append_printf(line, "%s t=%" PRIu64, what,
-                           (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+    now = ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+    g_string_append_printf(line, "%s t=%" PRIu64, what, now);
     for (int i = 0; i < ARRAY_SIZE(names); i++) {
         uint64_t n = 0;
         CPU_FOREACH(cs) {
@@ -7526,7 +7527,7 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
 
     if (make_const) {
         /* This should not have been a very special register to begin. */
-        int old_special = r2.type & ARM_CP_SPECIAL_MASK;
+        int old_special G_GNUC_UNUSED = r2.type & ARM_CP_SPECIAL_MASK;
         assert(old_special == 0 || old_special == ARM_CP_NOP);
         /*
          * Set the special function to CONST, retaining the other flags.
@@ -7706,7 +7707,7 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * to encompass the generic architectural permission check.
      */
     if (r->state != ARM_CP_STATE_AA32) {
-        CPAccessRights mask;
+        CPAccessRights mask G_GNUC_UNUSED;
         switch (r->opc1) {
         case 0:
             /* min_EL EL1, but some accessible to EL0 via kernel ABI */
