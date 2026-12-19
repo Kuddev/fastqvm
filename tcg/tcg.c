@@ -2790,7 +2790,8 @@ bool tcg_op_deposit_valid(TCGType type, unsigned ofs, unsigned len)
     return TCG_TARGET_deposit_valid(type, ofs, len);
 }
 
-static TCGOp *tcg_op_alloc(TCGOpcode opc, unsigned nargs);
+static inline QEMU_ALWAYS_INLINE
+TCGOp *tcg_op_alloc(TCGOpcode opc, unsigned nargs);
 
 static void tcg_gen_callN(void *func, TCGHelperInfo *info,
                           TCGTemp *ret, TCGTemp **args)
@@ -3457,6 +3458,7 @@ static void sort_constraints(TCGArgConstraint *a, int start, int n)
 }
 
 static const TCGArgConstraint empty_cts[TCG_MAX_OP_ARGS];
+static const TCGArgConstraint *static_cts[NB_OPS];
 static TCGArgConstraint all_cts[ARRAY_SIZE(constraint_sets)][TCG_MAX_OP_ARGS];
 
 static void process_constraint_sets(void)
@@ -3648,9 +3650,23 @@ static void process_constraint_sets(void)
         sort_constraints(args_ct, 0, nb_oargs);
         sort_constraints(args_ct, nb_oargs, nb_iargs);
     }
+
+    /*
+     * Resolve static constraints once for liveness and register allocation.
+     * Dynamic constraints still depend on the type and flags of each op.
+     */
+    for (int i = 0; i < NB_OPS; i++) {
+        const TCGOutOp *out = all_outop[i];
+
+        if (tcg_op_defs[i].flags & TCG_OPF_NOT_PRESENT) {
+            static_cts[i] = empty_cts;
+        } else if (out && out->static_constraint >= 0) {
+            static_cts[i] = all_cts[out->static_constraint];
+        }
+    }
 }
 
-static const TCGArgConstraint *opcode_args_ct(const TCGOp *op)
+static const TCGArgConstraint *lookup_args_ct(const TCGOp *op)
 {
     TCGOpcode opc = op->opc;
     TCGType type = TCGOP_TYPE(op);
@@ -3679,6 +3695,19 @@ static const TCGArgConstraint *opcode_args_ct(const TCGOp *op)
     tcg_debug_assert(constraint_sets[con_set].nb_iargs == def->nb_iargs);
 
     return all_cts[con_set];
+}
+
+static inline const TCGArgConstraint *opcode_args_ct(const TCGOp *op)
+{
+    const TCGArgConstraint *ct = static_cts[op->opc];
+
+    if (likely(ct)) {
+#if defined(CONFIG_DEBUG_TCG) || defined(QEMU_STATIC_ANALYSIS)
+        assert(ct == lookup_args_ct(op));
+#endif
+        return ct;
+    }
+    return lookup_args_ct(op);
 }
 
 static void remove_label_use(TCGOp *op, int idx)
@@ -3729,7 +3758,8 @@ void tcg_remove_ops_after(TCGOp *op)
     }
 }
 
-static TCGOp *tcg_op_alloc(TCGOpcode opc, unsigned nargs)
+static inline QEMU_ALWAYS_INLINE
+TCGOp *tcg_op_alloc(TCGOpcode opc, unsigned nargs)
 {
     TCGContext *s = tcg_ctx;
     TCGOp *op = NULL;
@@ -7326,12 +7356,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             /* fall through */
         default:
         do_default:
-            /* Sanity check that we've not introduced any unhandled opcodes. */
+#if defined(CONFIG_DEBUG_TCG) || defined(QEMU_STATIC_ANALYSIS)
+            /* The support query may call the target's dynamic constraints. */
             tcg_debug_assert(tcg_op_supported(opc, TCGOP_TYPE(op),
                                               TCGOP_FLAGS(op)));
-            /* Note: in order to speed up the code, it would be much
-               faster to have specialized register allocator functions for
-               some common argument patterns */
+#endif
             tcg_reg_alloc_op(s, op);
             break;
         }
