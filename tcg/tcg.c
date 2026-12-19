@@ -2247,9 +2247,10 @@ TCGTemp *tcg_temp_new_internal(TCGType type, TCGTempKind kind)
     int n;
 
     if (kind == TEMP_EBB) {
-        int idx = find_first_bit(s->free_temps[type].l, TCG_MAX_TEMPS);
+        /* Only temps already created in this TB can be on the free list. */
+        int idx = find_first_bit(s->free_temps[type].l, s->nb_temps);
 
-        if (idx < TCG_MAX_TEMPS) {
+        if (idx < s->nb_temps) {
             /* There is already an available temp with the right type.  */
             clear_bit(idx, s->free_temps[type].l);
 
