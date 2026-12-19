@@ -1016,7 +1016,7 @@ static inline __m128i dot_4b(__m128i a, __m128i n, __m128i m, bool ns, bool ms)
                          _mm_madd_epi16(no, mo));
 }
 
-static void __attribute__((target("avx2")))
+static inline void QEMU_ALWAYS_INLINE __attribute__((target("avx2")))
 dot_4b_avx2(void *vd, const void *vn, const void *vm, const void *va,
             intptr_t size, int idx, bool ns, bool ms)
 {
@@ -1115,13 +1115,6 @@ dot_blocks(void *vd, void *vn, void *vm, void *va, uint32_t desc,
     intptr_t size = simd_oprsz(desc);
     int idx = indexed ? simd_data(desc) : -1;
 
-#ifdef HAVE_X86_SSE2
-    if (bits == 8 && count == 4 && !(size & 31) && (cpuinfo & CPUINFO_AVX2)) {
-        dot_4b_avx2(vd, vn, vm, va, size, idx, ns, ms);
-        clear_tail(vd, size, simd_maxsz(desc));
-        return;
-    }
-#endif
     for (intptr_t i = 0; i < size; i += 16) {
         bool half = count != 8 && size - i == 8;
         HostVector n = load_vec(vn + i, half);
@@ -1148,13 +1141,59 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
     dot_blocks(vd, vn, vm, va, desc, NS, MS, BITS, COUNT, IDX);           \
 }
 
-DO_DOT(gvec_sdot_4b, true, true, 8, 4, false)
-DO_DOT(gvec_udot_4b, false, false, 8, 4, false)
-DO_DOT(gvec_usdot_4b, false, true, 8, 4, false)
-DO_DOT(gvec_sdot_idx_4b, true, true, 8, 4, true)
-DO_DOT(gvec_udot_idx_4b, false, false, 8, 4, true)
-DO_DOT(gvec_sudot_idx_4b, true, false, 8, 4, true)
-DO_DOT(gvec_usdot_idx_4b, false, true, 8, 4, true)
+#ifdef HAVE_X86_SSE2
+/*
+ * Keep the common 16/16 descriptor out of the variable-length loop.
+ * Specialize the AVX2 kernels so signedness and indexing are constants
+ * and the caller can tail-call them without stack arguments.
+ */
+static inline void dot_4b_full(void *vd, void *vn, void *vm, void *va,
+                              int idx, bool ns, bool ms)
+{
+    __m128i m = idx < 0 ? load_vec(vm, false) : dot_index(vm, false, idx);
+    __m128i n = load_vec(vn, false);
+    __m128i a = load_vec(va, false);
+
+    store_vec(vd, dot_4b(a, n, m, ns, ms), false);
+}
+
+#define DO_DOT_4B(NAME, NS, MS, IDX)                                      \
+static void __attribute__((target("avx2")))                               \
+NAME##_avx2(void *vd, void *vn, void *vm, void *va,                       \
+            uint32_t desc, intptr_t size)                                 \
+{                                                                         \
+    dot_4b_avx2(vd, vn, vm, va, size, IDX ? simd_data(desc) : -1, NS, MS);\
+    clear_tail(vd, size, simd_maxsz(desc));                               \
+}                                                                         \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
+{                                                                         \
+    unsigned shape = extract32(desc, 0, SIMD_DATA_SHIFT);                 \
+    int idx = IDX ? simd_data(desc) : -1;                                 \
+    if (likely(shape == (2 << SIMD_OPRSZ_SHIFT) + 1)) {                   \
+        dot_4b_full(vd, vn, vm, va, idx, NS, MS);                         \
+    } else if (!(simd_oprsz(desc) & 31) && (cpuinfo & CPUINFO_AVX2)) {    \
+        NAME##_avx2(vd, vn, vm, va, desc, simd_oprsz(desc));              \
+    } else if (shape == (2 << SIMD_OPRSZ_SHIFT) + 3) {                    \
+        dot_4b_full(vd, vn, vm, va, idx, NS, MS);                         \
+        dot_4b_full(vd + 16, vn + 16, vm + 16, va + 16, idx, NS, MS);     \
+    } else {                                                              \
+        dot_blocks(vd, vn, vm, va, desc, NS, MS, 8, 4, IDX);              \
+    }                                                                     \
+}
+#else
+#define DO_DOT_4B(NAME, NS, MS, IDX) DO_DOT(NAME, NS, MS, 8, 4, IDX)
+#endif
+
+DO_DOT_4B(gvec_sdot_4b, true, true, false)
+DO_DOT_4B(gvec_udot_4b, false, false, false)
+DO_DOT_4B(gvec_usdot_4b, false, true, false)
+DO_DOT_4B(gvec_sdot_idx_4b, true, true, true)
+DO_DOT_4B(gvec_udot_idx_4b, false, false, true)
+DO_DOT_4B(gvec_sudot_idx_4b, true, false, true)
+DO_DOT_4B(gvec_usdot_idx_4b, false, true, true)
+
+#undef DO_DOT_4B
+
 DO_DOT(gvec_sdot_4h, true, true, 16, 4, false)
 DO_DOT(gvec_udot_4h, false, false, 16, 4, false)
 DO_DOT(gvec_sdot_idx_4h, true, true, 16, 4, true)
