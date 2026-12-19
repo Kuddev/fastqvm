@@ -1230,6 +1230,18 @@ static void clear_vec_high(DisasContext *s, bool is_q, int rd)
     unsigned ofs = fp_reg_offset(s, rd, MO_64);
     unsigned vsz = vec_full_reg_size(s);
 
+#ifdef SINAPIS_X64_NEON
+    /* Keep long SVE tails within gvec's four-store inline limit. Leave
+     * the first 16 bytes for the normal D/Q handling below. */
+    if (vsz >= 128 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        while (vsz > 16) {
+            unsigned chunk = MIN(vsz - 16, 128u);
+
+            vsz -= chunk;
+            tcg_gen_gvec_dup_imm(MO_64, ofs + vsz, chunk, chunk, 0);
+        }
+    }
+#endif
     /* Nop move, with side effect of clearing the tail. */
     tcg_gen_gvec_mov(MO_64, ofs, ofs, is_q ? 16 : 8, vsz);
 }
