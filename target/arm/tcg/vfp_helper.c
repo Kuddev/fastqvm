@@ -434,10 +434,10 @@ static inline uint64_t vfp_round_shift(uint64_t value, int shift, bool neg,
     if (exact) {
         float_raise(float_flag_inexact, s);
     }
+    if (likely(mode == float_round_nearest_even)) {
+        return result + (rem + (result & 1) > unit / 2);
+    }
     switch (mode) {
-    case float_round_nearest_even:
-        return result + (rem > unit / 2 ||
-                         (rem == unit / 2 && (result & 1)));
     case float_round_ties_away:
         return result + (rem >= unit / 2);
     case float_round_up:
@@ -505,6 +505,43 @@ static inline bool vfp_to_fixed(uint64_t x, int size, int width, bool is_signed,
     return true;
 }
 
+static inline bool vfp_from_fixed(uint64_t x, int size, bool is_signed,
+                                  unsigned scale, float_status *s,
+                                  uint64_t *result)
+{
+    int frac = size == 64 ? 52 : size == 32 ? 23 : 10;
+    int bias = size == 64 ? 1023 : size == 32 ? 127 : 15;
+
+    if (x == 0) {
+        *result = 0;
+        return true;
+    }
+
+    bool neg = is_signed && (int64_t)x < 0;
+    uint64_t mag = neg ? -x : x;
+    FloatRoundMode mode = get_float_rounding_mode(s);
+    int leading = clz64(mag);
+    int top = 63 - leading;
+
+    /* Leave room for a carry into the exponent after rounding. */
+    if (unlikely(scale > 64 || mode > float_round_ties_away ||
+                 (size == 16 && (top - (int)scale < -14 ||
+                                 top - (int)scale >= 15)))) {
+        return false;
+    }
+
+    /* Align the leading one so that the rounding position is constant. */
+    uint64_t sig = vfp_round_shift(mag << leading, 63 - frac, neg,
+                                   mode, true, s);
+    uint64_t sign = is_signed ? (x & (1ULL << 63)) >> (64 - size) : 0;
+
+    /* The leading one in sig contributes one unit to the exponent. */
+    uint64_t exp = top + (bias - 1) - scale;
+
+    *result = sign | ((exp << frac) + sig);
+    return true;
+}
+
 /*
  * VFP3 fixed point conversion. The AArch32 versions of fix-to-float
  * must always round-to-nearest; the AArch64 ones honour the FPSCR
@@ -515,7 +552,16 @@ static inline bool vfp_to_fixed(uint64_t x, int size, int width, bool is_signed,
 #define VFP_CONV_FIX_FLOAT(name, p, fsz, ftype, isz, itype)            \
 ftype HELPER(vfp_##name##to##p)(uint##isz##_t  x, uint32_t shift,      \
                                 float_status *fpst)                    \
-{ return itype##_to_##float##fsz##_scalbn(x, -shift, fpst); }
+{                                                                      \
+    uint64_t result;                                                   \
+                                                                       \
+    if (sizeof(itype##_t) == 8 &&                                      \
+        vfp_from_fixed(x, fsz, TYPE_SIGNED(itype##_t), shift, fpst,    \
+                       &result)) {                                     \
+        return result;                                                 \
+    }                                                                  \
+    return itype##_to_##float##fsz##_scalbn(x, -shift, fpst);          \
+}
 
 #define VFP_CONV_FIX_FLOAT_ROUND(name, p, fsz, ftype, isz, itype)      \
     ftype HELPER(vfp_##name##to##p##_round_to_nearest)(uint##isz##_t  x, \
