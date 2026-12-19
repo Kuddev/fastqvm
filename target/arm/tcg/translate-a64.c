@@ -4449,33 +4449,41 @@ static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
                                  TCGv_i64 *clean_addr, TCGv_i64 *dirty_addr,
                                  uint64_t offset, bool is_store, MemOp mop)
 {
+    TCGv_i64 addr = cpu_reg_sp(s, a->rn);
+    bool tag_checked = a->w || a->rn != 31;
+
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
 
-    *dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
-    if (!a->p) {
-        tcg_gen_addi_i64(*dirty_addr, *dirty_addr, offset);
+    if (!a->p && offset) {
+        TCGv_i64 tmp = tcg_temp_new_i64();
+
+        tcg_gen_addi_i64(tmp, addr, offset);
+        addr = tmp;
+    } else if (!is_store && a->w && a->rn != 31 &&
+               (a->rn == a->rt || a->rn == a->rt2)) {
+        /* Preserve the original base for writeback over a load result. */
+        addr = read_cpu_reg_sp(s, a->rn, 1);
     }
 
-    *clean_addr = gen_mte_checkN(s, *dirty_addr, is_store,
-                                 (a->w || a->rn != 31), 2 << a->sz, mop);
+    /* Both addresses are read-only until the access has completed. */
+    *dirty_addr = addr;
+    *clean_addr = s->mte_active[0] && tag_checked
+        ? gen_mte_checkN(s, addr, is_store, true, 2 << a->sz, mop) : addr;
 }
 
 static void op_addr_ldstpair_post(DisasContext *s, arg_ldstpair *a,
                                   TCGv_i64 dirty_addr, uint64_t offset)
 {
     if (a->w) {
-        if (a->p) {
-            tcg_gen_addi_i64(dirty_addr, dirty_addr, offset);
-        }
-        tcg_gen_mov_i64(cpu_reg_sp(s, a->rn), dirty_addr);
+        tcg_gen_addi_i64(cpu_reg_sp(s, a->rn), dirty_addr, a->p ? offset : 0);
     }
 }
 
 static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
@@ -4522,7 +4530,7 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 
 static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
@@ -4576,8 +4584,8 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
 
 static bool trans_STP_v(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
-    TCGv_i64 clean_addr, dirty_addr;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
+    TCGv_i64 clean_addr, dirty_addr, next;
     MemOp mop;
 
     if (!fp_access_check(s)) {
@@ -4588,16 +4596,17 @@ static bool trans_STP_v(DisasContext *s, arg_ldstpair *a)
     mop = finalize_memop_asimd(s, a->sz);
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, true, mop);
     do_fp_st(s, a->rt, clean_addr, mop);
-    tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
-    do_fp_st(s, a->rt2, clean_addr, mop);
+    next = tcg_temp_new_i64();
+    tcg_gen_addi_i64(next, clean_addr, 1 << a->sz);
+    do_fp_st(s, a->rt2, next, mop);
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
     return true;
 }
 
 static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
 {
-    uint64_t offset = a->imm << a->sz;
-    TCGv_i64 clean_addr, dirty_addr;
+    uint64_t offset = (uint64_t)a->imm << a->sz;
+    TCGv_i64 clean_addr, dirty_addr, next;
     MemOp mop;
 
     if (!fp_access_check(s)) {
@@ -4608,8 +4617,9 @@ static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
     mop = finalize_memop_asimd(s, a->sz);
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, false, mop);
     do_fp_ld(s, a->rt, clean_addr, mop);
-    tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
-    do_fp_ld(s, a->rt2, clean_addr, mop);
+    next = tcg_temp_new_i64();
+    tcg_gen_addi_i64(next, clean_addr, 1 << a->sz);
+    do_fp_ld(s, a->rt2, next, mop);
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
     return true;
 }
@@ -4617,7 +4627,7 @@ static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
 static bool trans_STGP(DisasContext *s, arg_ldstpair *a)
 {
     TCGv_i64 dirty_addr, tcg_rt, tcg_rt2;
-    uint64_t offset = a->imm << LOG2_TAG_GRANULE;
+    uint64_t offset = (uint64_t)a->imm << LOG2_TAG_GRANULE;
     MemOp mop;
     TCGv_i128 tmp;
 
