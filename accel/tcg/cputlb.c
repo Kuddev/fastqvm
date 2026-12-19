@@ -156,7 +156,9 @@ static inline void physmap_reset_dirty(CPUTLBDescFast *fast, uintptr_t start,
     if ((m->w_limit || fast->seed_write) &&
         physmap_overlaps(fast, start - m->addend, length, UINTPTR_MAX)) {
         fast->seed_write = false;
-        qatomic_set(&m->w_limit, 0);
+        /* An x86 JIT store that observes zero can immediately retry the
+         * main table. Publish its NOTDIRTY tags before closing this gate. */
+        qatomic_store_release(&m->w_limit, 0);
         if (unlikely(fast->ram_cache->stats)) {
             CPUTLBRamCache *cache = fast->ram_cache;
 
@@ -2639,7 +2641,6 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
         unsigned int i;
 
-        physmap_reset_dirty(fast, start, length);
         if (desc->filled_count == UINT_MAX) {
             unsigned int n = tlb_n_entries(fast);
             for (i = 0; i < n; i++) {
@@ -2659,6 +2660,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
             tlb_reset_dirty_range_locked(fast, &desc->vfulltlb[i],
                                          &desc->vtable[i], start, length);
         }
+        physmap_reset_dirty(fast, start, length);
     }
     if (cpu->tlb_asid) {
         CPUTLBAsidState *st = cpu->tlb_asid;
