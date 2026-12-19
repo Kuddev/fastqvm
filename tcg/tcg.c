@@ -2103,6 +2103,8 @@ void tcg_func_start(TCGContext *s)
 
 #ifdef CONFIG_DEBUG_TCG
     s->goto_tb_issue_mask = 0;
+    /* A TB overflow can longjmp past a GVEC expander's list restore. */
+    s->vecop_list = NULL;
 #endif
 
     QTAILQ_INIT(&s->ops);
