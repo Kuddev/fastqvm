@@ -1966,6 +1966,22 @@ static void tcg_out_setcond(TCGContext *s, TCGType type, TCGCond cond,
         inv = true;
         /* fall through */
     case TCG_COND_EQ:
+        if (x64_jit_extra && neg && dest == arg1) {
+            /* The difference is zero iff the operands match. NEG sets
+             * carry for nonzero, CMP against one sets it for zero. */
+            if (!const_arg2) {
+                tgen_arithr(s, ARITH_SUB + rexw, dest, arg2);
+            } else if (arg2 != 0) {
+                tgen_arithi(s, ARITH_SUB + rexw, dest, arg2, 0);
+            }
+            if (inv) {
+                tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NEG, dest);
+            } else {
+                tgen_arithi(s, ARITH_CMP + rexw, dest, 1, 0);
+            }
+            tgen_arithr(s, ARITH_SBB + rexw, dest, dest);
+            return;
+        }
         /* If arg2 is 0, convert to LTU/GEU vs 1. */
         if (const_arg2 && arg2 == 0) {
             arg2 = 1;
