@@ -344,29 +344,36 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
     /*
      * Per R_XCHFJ, alignment fault not due to memory type has
      * highest precedence.  Otherwise, walk the page table and
-     * and collect the page description.
+     * collect the page description.
      */
-    if (address & ((1 << memop_alignment_bits(memop)) - 1)) {
+    if (unlikely(address & ((1 << memop_alignment_bits(memop)) - 1))) {
         fi->type = ARMFault_Alignment;
     } else if (!get_phys_addr(&cpu->env, address, access_type, memop,
                               core_to_arm_mmu_idx(&cpu->env, mmu_idx),
                               &res, fi)) {
-        /*
-         * Record actual fills, not intermediate PTW, AT or debug results.
-         * The bit covers the main and victim tables and is sticky across
-         * page/range invalidations. Only the owning vCPU updates this map.
-         */
-        if (cpu->env.sprr_cfg.unified_perms && !res.ttbr1_global) {
-            qatomic_set(&cs->tlb_ng_dirty, cs->tlb_ng_dirty | (1u << mmu_idx));
-        }
-        /* Only the main APs use unified SPRR. ttbr1_global also requires
-         * a final A64 EL1 leaf (including PAN and guarded regimes). */
-        if (res.ttbr1_global && cpu->env.sprr_cfg.unified_perms &&
-            cpu_tlb_fast(cs, mmu_idx)->linear_enabled &&
-            !arm_feature(&cpu->env, ARM_FEATURE_EL2) &&
-            !arm_feature(&cpu->env, ARM_FEATURE_EL3) &&
-            !res.f.attrs.secure && !res.f.tlb_fill_flags) {
-            res.f.tlb_fill_flags = TLB_FILL_TTBR1_GLOBAL;
+        if (cpu->env.sprr_cfg.unified_perms) {
+            if (!res.ttbr1_global) {
+                /*
+                 * Only the owning vCPU writes this bitmap. The bit covers
+                 * both TLBs and survives page and range invalidations.
+                 */
+                MMUIdxMap bit = 1u << mmu_idx;
+                MMUIdxMap dirty = qatomic_read(&cs->tlb_ng_dirty);
+
+                if (!(dirty & bit) || !cpu->ptw_cache) {
+                    qatomic_set(&cs->tlb_ng_dirty, dirty | bit);
+                }
+                /* An EL0 fill can never carry the EL1 global marker. */
+                if (mmu_idx == arm_to_core_mmu_idx(ARMMMUIdx_E10_0) &&
+                    arm_current_el(&cpu->env) == 1) {
+                    cpu->env.sprr_cfg.el1_filled_user = true;
+                }
+            } else if (!res.f.tlb_fill_flags && !res.f.attrs.secure &&
+                       !arm_feature(&cpu->env, ARM_FEATURE_EL2) &&
+                       !arm_feature(&cpu->env, ARM_FEATURE_EL3) &&
+                       cpu_tlb_fast(cs, mmu_idx)->linear_enabled) {
+                res.f.tlb_fill_flags = TLB_FILL_TTBR1_GLOBAL;
+            }
         }
         res.f.extra.arm.pte_attrs = res.cacheattrs.attrs;
         res.f.extra.arm.shareability = res.cacheattrs.shareability;
@@ -382,11 +389,6 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
                               (uint64_t)address, (uint64_t)res.f.phys_addr,
                               access_type, cpu->env.pc);
             }
-        }
-        if (cpu->env.sprr_cfg.unified_perms &&
-            mmu_idx == arm_to_core_mmu_idx(ARMMMUIdx_E10_0) &&
-            arm_current_el(&cpu->env) == 1) {
-            cpu->env.sprr_cfg.el1_filled_user = true;
         }
         *out = res.f;
         return true;
