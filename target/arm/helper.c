@@ -7992,8 +7992,15 @@ void cpsr_write(CPUARMState *env, uint32_t val, uint32_t mask,
                 CPSRWriteType write_type)
 {
     uint32_t changed_daif;
-    bool rebuild_hflags = (write_type != CPSRWriteRaw) &&
-        (mask & (CPSR_M | CPSR_E | CPSR_IL));
+    /*
+     * Guest MSR/CPS and exception returns need one rebuild after the
+     * bank switch and all CPSR updates. Keep the original mask check
+     * for debugger writes and leave raw restores to their caller.
+     */
+    bool rebuild_hflags = write_type == CPSRWriteByInstr ||
+        write_type == CPSRWriteExceptionReturn ||
+        (write_type == CPSRWriteByGDBStub &&
+         (mask & (CPSR_M | CPSR_E | CPSR_IL)));
 
     if (mask & CPSR_NZCV) {
         env->ZF = (~val) & CPSR_Z;
