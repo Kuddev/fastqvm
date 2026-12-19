@@ -26,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "qemu/int128.h"
 #include "qemu/interval-tree.h"
+#include "hw/core/cpu.h"
 #include "tcg/tcg-op-common.h"
 #include "tcg-internal.h"
 #include "tcg-has.h"
@@ -1241,13 +1242,12 @@ static bool fold_masks_zosa_int(OptContext *ctx, TCGOp *op,
                                 uint64_t z_mask, uint64_t o_mask,
                                 int64_t s_mask, uint64_t a_mask)
 {
-    const TCGOpDef *def = &tcg_op_defs[op->opc];
     TCGTemp *ts;
     TempOptInfo *ti;
     int rep;
 
     /* Only single-output opcodes are supported here. */
-    tcg_debug_assert(def->nb_oargs == 1);
+    tcg_debug_assert(tcg_op_defs[op->opc].nb_oargs == 1);
 
     /*
      * 32-bit ops generate 32-bit results, which for the purpose of
@@ -3334,6 +3334,54 @@ static bool fold_tcg_ld_memcopy(OptContext *ctx, TCGOp *op)
     return true;
 }
 
+/*
+ * translator_loop brackets a multi-instruction TB with stores to
+ * can_do_io. The first store is dead if only register operations precede
+ * the second. Stop at anything that could observe CPU state or leave
+ * the block, including host loads, helpers and guest memory accesses.
+ */
+static void fold_io_start(OptContext *ctx, TCGOp *op)
+{
+    const TCGArg io = offsetof(CPUNegativeOffsetState, can_do_io) -
+                      sizeof(CPUNegativeOffsetState);
+
+    if (op->args[2] != io || !arg_is_const_val(op->args[0], 1)) {
+        return;
+    }
+    while ((op = QTAILQ_PREV(op, link))) {
+        switch (op->opc) {
+        case INDEX_op_insn_start:
+        case INDEX_op_mov:
+        case INDEX_op_add:
+        case INDEX_op_sub:
+        case INDEX_op_and:
+        case INDEX_op_or:
+        case INDEX_op_xor:
+        case INDEX_op_extract:
+        case INDEX_op_sextract:
+        case INDEX_op_deposit:
+        case INDEX_op_shl:
+        case INDEX_op_shr:
+        case INDEX_op_sar:
+        case INDEX_op_setcond:
+        case INDEX_op_negsetcond:
+        case INDEX_op_movcond:
+        case INDEX_op_ext_i32_i64:
+        case INDEX_op_extu_i32_i64:
+        case INDEX_op_extrl_i64_i32:
+        case INDEX_op_extrh_i64_i32:
+            break;
+        case INDEX_op_st8:
+            if (op->args[1] == tcgv_ptr_arg(tcg_env) && op->args[2] == io) {
+                tcg_op_remove(ctx->tcg, op);
+            }
+            return;
+        default:
+            return;
+        }
+    }
+}
+
 static bool fold_tcg_st(OptContext *ctx, TCGOp *op)
 {
     intptr_t ofs = op->args[2];
@@ -3346,6 +3394,9 @@ static bool fold_tcg_st(OptContext *ctx, TCGOp *op)
 
     switch (op->opc) {
     case INDEX_op_st8:
+        if (ctx->ir_opt) {
+            fold_io_start(ctx, op);
+        }
         lm1 = 0;
         break;
     case INDEX_op_st16:
@@ -3436,7 +3487,7 @@ void tcg_optimize(TCGContext *s)
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         TCGOpcode opc = op->opc;
         const TCGOpDef *def;
-        bool done = false;
+        bool done G_GNUC_UNUSED = false;
 
         /* Calls are special. */
         if (opc == INDEX_op_call) {
