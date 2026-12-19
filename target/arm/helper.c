@@ -3625,7 +3625,32 @@ static uint64_t spsel_read(CPUARMState *env, const ARMCPRegInfo *ri)
 
 static void spsel_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t val)
 {
-    update_spsel(env, val);
+    unsigned int el;
+    uint64_t *spx;
+
+    if (!((val ^ env->pstate) & PSTATE_SP)) {
+        return;
+    }
+    if (unlikely(!is_a64(env) || arm_feature(env, ARM_FEATURE_M))) {
+        update_spsel(env, val);
+        return;
+    }
+
+    /*
+     * Switching SPSel exchanges SP_EL0 with exactly one EL or GL bank.
+     * Select it once, as neither the EL nor guarded state depends on SP.
+     */
+    el = arm_current_el(env);
+    assert(el >= 1 && el <= 3);
+    spx = arm_is_guarded(env) ? &env->gxf.sp_gl[el] : &env->sp_el[el];
+    if (val & PSTATE_SP) {
+        env->sp_el[0] = env->xregs[31];
+        env->xregs[31] = *spx;
+    } else {
+        *spx = env->xregs[31];
+        env->xregs[31] = env->sp_el[0];
+    }
+    env->pstate ^= PSTATE_SP;
 }
 
 static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
