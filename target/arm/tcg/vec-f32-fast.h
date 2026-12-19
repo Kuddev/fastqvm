@@ -13,6 +13,8 @@ enum {
     VF64_ADD = VF32_ADD, VF64_SUB = VF32_SUB, VF64_MUL = VF32_MUL,
     VF64_FMA = VF32_FMA, VF64_FMS = VF32_FMS, VF64_DIV = VF32_DIV,
     VF64_ABD = VF32_ABD,
+
+    VF_CEQ, VF_CGE, VF_CGT, VF_CLE, VF_CLT, VF_ACGE, VF_ACGT, VF_MAX, VF_MIN,
 };
 
 #if defined(__x86_64__)
@@ -92,6 +94,19 @@ static inline __m128i vf_normal(__m128i mag, bool wide)
 static inline __m128i vf_zon(__m128i mag, bool wide)
 {
     return _mm_or_si128(vf_normal(mag, wide), vf_zero(mag, wide));
+}
+
+/*
+ * Ordered comparisons also accept infinities. At either extreme exponent
+ * a zero fraction distinguishes zero/Inf from a subnormal/NaN.
+ */
+static inline __m128i vf_comparable(__m128i v, bool wide)
+{
+    __m128i frac = wide ? _mm_set1_epi64x((1ULL << 52) - 1)
+                        : _mm_set1_epi32((1 << 23) - 1);
+
+    return _mm_or_si128(vf_normal(vf_abs(v, wide), wide),
+                        vf_zero(_mm_and_si128(v, frac), wide));
 }
 
 /* Rounding a tiny inexact result up to the minimum normal may underflow. */
@@ -325,6 +340,82 @@ vf64_fast(void *vd, const void *vn, const void *vm, const void *va,
           float_status *s, intptr_t oprsz, int op, intptr_t idx)
 {
     return vf_arith(vd, vn, vm, va, s, oprsz, op, idx, true);
+}
+
+/*
+ * No rounding or exception state is involved after the integer checks.
+ * A null second operand selects a compare against zero.
+ */
+static inline QEMU_ALWAYS_INLINE bool
+vf_compare(void *vd, const void *vn, const void *vm, intptr_t oprsz,
+           int op, bool wide)
+{
+#if defined(__x86_64__)
+    bool half = oprsz == 8;
+    __m128i n, m = _mm_setzero_si128(), ok, r;
+
+    if ((oprsz != 16 && (wide || !half)) || !vf_mode()) {
+        return false;
+    }
+    n = vf_load(vn, half);
+    ok = vf_comparable(n, wide);
+    if (vm) {
+        m = vf_load(vm, half);
+        ok = _mm_and_si128(ok, vf_comparable(m, wide));
+    }
+    if (unlikely(!vf_all(ok, wide))) {
+        return false;
+    }
+
+    /* Even a speculative comparison with an SNaN would pollute MXCSR. */
+    __asm__ volatile("" : "+x"(n));
+    if (op == VF_ACGE || op == VF_ACGT) {
+        n = vf_abs(n, wide);
+        m = vf_abs(m, wide);
+    }
+
+#define VF_CMP(fn, x, y) (wide ?                                           \
+    _mm_castpd_si128(_mm_##fn##_pd(_mm_castsi128_pd(x),                    \
+                                    _mm_castsi128_pd(y))) :                 \
+    _mm_castps_si128(_mm_##fn##_ps(_mm_castsi128_ps(x),                    \
+                                    _mm_castsi128_ps(y))))
+    switch (op) {
+    case VF_CEQ:
+        r = VF_CMP(cmpeq, n, m);
+        break;
+    case VF_ACGE:
+    case VF_CGE:
+        r = VF_CMP(cmpge, n, m);
+        break;
+    case VF_ACGT:
+    case VF_CGT:
+        r = VF_CMP(cmpgt, n, m);
+        break;
+    case VF_CLE:
+        r = VF_CMP(cmple, n, m);
+        break;
+    case VF_CLT:
+        r = VF_CMP(cmplt, n, m);
+        break;
+    /*
+     * SSE picks the second operand on equality. Only opposite zeros
+     * can differ in bits. AND chooses +0 for max, OR chooses -0 for min.
+     */
+    case VF_MAX:
+        r = _mm_and_si128(VF_CMP(max, n, m), VF_CMP(max, m, n));
+        break;
+    case VF_MIN:
+        r = _mm_or_si128(VF_CMP(min, n, m), VF_CMP(min, m, n));
+        break;
+    default:
+        g_assert_not_reached();
+    }
+#undef VF_CMP
+    vf_store(vd, r, half);
+    return true;
+#else
+    return false;
+#endif
 }
 
 #endif

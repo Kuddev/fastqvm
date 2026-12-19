@@ -1330,16 +1330,21 @@ static uint16_t vfp_touszh(float16 x, float_status *fpst)
     return float16_to_uint16_round_to_zero(x, fpst);
 }
 
-#define DO_2OP(NAME, FUNC, TYPE) \
-void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)  \
-{                                                                 \
-    intptr_t i, oprsz = simd_oprsz(desc);                         \
-    TYPE *d = vd, *n = vn;                                        \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {                  \
-        d[i] = FUNC(n[i], stat);                                  \
-    }                                                             \
-    clear_tail(d, oprsz, simd_maxsz(desc));                       \
+#define DO_2OP_FAST(NAME, FUNC, TYPE, FAST)                                \
+void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
+{                                                                          \
+    intptr_t i, oprsz = simd_oprsz(desc);                                  \
+    TYPE *d = vd, *n = vn;                                                 \
+    if (!(FAST)) {                                                         \
+        for (i = 0; i < oprsz / sizeof(TYPE); i++) {                       \
+            d[i] = FUNC(n[i], stat);                                       \
+        }                                                                  \
+    }                                                                      \
+    clear_tail(d, oprsz, simd_maxsz(desc));                                \
 }
+
+#define DO_2OP(NAME, FUNC, TYPE)                                           \
+    DO_2OP_FAST(NAME, FUNC, TYPE, false)
 
 DO_2OP(gvec_frecpe_h, helper_recpe_f16, float16)
 DO_2OP(gvec_frecpe_s, helper_recpe_f32, float32)
@@ -1375,20 +1380,23 @@ DO_2OP(gvec_touszh, vfp_touszh, float16)
         return TYPE##_##CMPOP(TYPE##_zero, op, stat);           \
     }
 
-#define DO_2OP_CMP0(FN, CMPOP, DIRN)                    \
-    WRAP_CMP0_##DIRN(FN, CMPOP, float16)                \
-    WRAP_CMP0_##DIRN(FN, CMPOP, float32)                \
-    WRAP_CMP0_##DIRN(FN, CMPOP, float64)                \
-    DO_2OP(gvec_f##FN##0_h, float16_##FN##0, float16)   \
-    DO_2OP(gvec_f##FN##0_s, float32_##FN##0, float32)   \
-    DO_2OP(gvec_f##FN##0_d, float64_##FN##0, float64)
+#define DO_2OP_CMP0(FN, CMPOP, DIRN, OP)                                   \
+    WRAP_CMP0_##DIRN(FN, CMPOP, float16)                                   \
+    WRAP_CMP0_##DIRN(FN, CMPOP, float32)                                   \
+    WRAP_CMP0_##DIRN(FN, CMPOP, float64)                                   \
+    DO_2OP(gvec_f##FN##0_h, float16_##FN##0, float16)                      \
+    DO_2OP_FAST(gvec_f##FN##0_s, float32_##FN##0, float32,                 \
+                vf_compare(vd, vn, NULL, oprsz, OP, false))                \
+    DO_2OP_FAST(gvec_f##FN##0_d, float64_##FN##0, float64,                 \
+                vf_compare(vd, vn, NULL, oprsz, OP, true))
 
-DO_2OP_CMP0(cgt, cgt, FWD)
-DO_2OP_CMP0(cge, cge, FWD)
-DO_2OP_CMP0(ceq, ceq, FWD)
-DO_2OP_CMP0(clt, cgt, REV)
-DO_2OP_CMP0(cle, cge, REV)
+DO_2OP_CMP0(cgt, cgt, FWD, VF_CGT)
+DO_2OP_CMP0(cge, cge, FWD, VF_CGE)
+DO_2OP_CMP0(ceq, ceq, FWD, VF_CEQ)
+DO_2OP_CMP0(clt, cgt, REV, VF_CLT)
+DO_2OP_CMP0(cle, cge, REV, VF_CLE)
 
+#undef DO_2OP_FAST
 #undef DO_2OP
 #undef DO_2OP_CMP0
 
@@ -1531,6 +1539,10 @@ void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
     DO_3OP_FAST(NAME, FUNC, float##BITS,                                   \
         vf##BITS##_fast(vd, vn, vm, NULL, stat, oprsz, VF##BITS##_##OP, -1))
 
+#define DO_3OP_CMP(NAME, FUNC, BITS, OP)                                   \
+    DO_3OP_FAST(NAME, FUNC, float##BITS,                                   \
+                vf_compare(vd, vn, vm, oprsz, OP, BITS == 64))
+
 DO_3OP(gvec_fadd_b16, bfloat16_add, float16)
 DO_3OP(gvec_fadd_h, float16_add, float16)
 DO_3OP_FP(gvec_fadd_s, float32_add, 32, ADD)
@@ -1561,40 +1573,40 @@ DO_3OP_FP(gvec_ah_fabd_s, float32_ah_abd, 32, ABD)
 DO_3OP_FP(gvec_ah_fabd_d, float64_ah_abd, 64, ABD)
 
 DO_3OP(gvec_fceq_h, float16_ceq, float16)
-DO_3OP(gvec_fceq_s, float32_ceq, float32)
-DO_3OP(gvec_fceq_d, float64_ceq, float64)
+DO_3OP_CMP(gvec_fceq_s, float32_ceq, 32, VF_CEQ)
+DO_3OP_CMP(gvec_fceq_d, float64_ceq, 64, VF_CEQ)
 
 DO_3OP(gvec_fcge_h, float16_cge, float16)
-DO_3OP(gvec_fcge_s, float32_cge, float32)
-DO_3OP(gvec_fcge_d, float64_cge, float64)
+DO_3OP_CMP(gvec_fcge_s, float32_cge, 32, VF_CGE)
+DO_3OP_CMP(gvec_fcge_d, float64_cge, 64, VF_CGE)
 
 DO_3OP(gvec_fcgt_h, float16_cgt, float16)
-DO_3OP(gvec_fcgt_s, float32_cgt, float32)
-DO_3OP(gvec_fcgt_d, float64_cgt, float64)
+DO_3OP_CMP(gvec_fcgt_s, float32_cgt, 32, VF_CGT)
+DO_3OP_CMP(gvec_fcgt_d, float64_cgt, 64, VF_CGT)
 
 DO_3OP(gvec_facge_h, float16_acge, float16)
-DO_3OP(gvec_facge_s, float32_acge, float32)
-DO_3OP(gvec_facge_d, float64_acge, float64)
+DO_3OP_CMP(gvec_facge_s, float32_acge, 32, VF_ACGE)
+DO_3OP_CMP(gvec_facge_d, float64_acge, 64, VF_ACGE)
 
 DO_3OP(gvec_facgt_h, float16_acgt, float16)
-DO_3OP(gvec_facgt_s, float32_acgt, float32)
-DO_3OP(gvec_facgt_d, float64_acgt, float64)
+DO_3OP_CMP(gvec_facgt_s, float32_acgt, 32, VF_ACGT)
+DO_3OP_CMP(gvec_facgt_d, float64_acgt, 64, VF_ACGT)
 
 DO_3OP(gvec_fmax_h, float16_max, float16)
-DO_3OP(gvec_fmax_s, float32_max, float32)
-DO_3OP(gvec_fmax_d, float64_max, float64)
+DO_3OP_CMP(gvec_fmax_s, float32_max, 32, VF_MAX)
+DO_3OP_CMP(gvec_fmax_d, float64_max, 64, VF_MAX)
 
 DO_3OP(gvec_fmin_h, float16_min, float16)
-DO_3OP(gvec_fmin_s, float32_min, float32)
-DO_3OP(gvec_fmin_d, float64_min, float64)
+DO_3OP_CMP(gvec_fmin_s, float32_min, 32, VF_MIN)
+DO_3OP_CMP(gvec_fmin_d, float64_min, 64, VF_MIN)
 
 DO_3OP(gvec_fmaxnum_h, float16_maxnum, float16)
-DO_3OP(gvec_fmaxnum_s, float32_maxnum, float32)
-DO_3OP(gvec_fmaxnum_d, float64_maxnum, float64)
+DO_3OP_CMP(gvec_fmaxnum_s, float32_maxnum, 32, VF_MAX)
+DO_3OP_CMP(gvec_fmaxnum_d, float64_maxnum, 64, VF_MAX)
 
 DO_3OP(gvec_fminnum_h, float16_minnum, float16)
-DO_3OP(gvec_fminnum_s, float32_minnum, float32)
-DO_3OP(gvec_fminnum_d, float64_minnum, float64)
+DO_3OP_CMP(gvec_fminnum_s, float32_minnum, 32, VF_MIN)
+DO_3OP_CMP(gvec_fminnum_d, float64_minnum, 64, VF_MIN)
 
 DO_3OP(gvec_recps_nf_h, float16_recps_nf, float16)
 DO_3OP(gvec_recps_nf_s, float32_recps_nf, float32)
@@ -1643,6 +1655,7 @@ DO_3OP(gvec_ah_fmax_b16, helper_sme2_ah_fmax_b16, bfloat16)
 DO_3OP(gvec_ah_fmin_b16, helper_sme2_ah_fmin_b16, bfloat16)
 
 #endif
+#undef DO_3OP_CMP
 #undef DO_3OP_FP
 #undef DO_3OP_FAST
 #undef DO_3OP

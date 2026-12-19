@@ -12,8 +12,14 @@ typedef union {
     uint64_t d[34];
 } Vec;
 
+enum {
+    T_CEQ0 = VF_MIN + 1, T_CGE0, T_CGT0, T_MAXNUM, T_MINNUM,
+};
+
 static const char *const names[] = {
     "add", "sub", "mul", "fma", "fms", "div", "abd",
+    "ceq", "cge", "cgt", "cle0", "clt0", "acge", "acgt", "max", "min",
+    "ceq0", "cge0", "cgt0", "maxnum", "minnum",
 };
 
 static uint64_t rng = 0x9e3779b97f4a7c15ULL;
@@ -101,6 +107,27 @@ static bool fused(int op)
     return op == VF32_FMA || op == VF32_FMS;
 }
 
+static bool compare_zero(int op)
+{
+    return op == VF_CLE || op == VF_CLT || (op >= T_CEQ0 && op <= T_CGT0);
+}
+
+static int compare_op(int op)
+{
+    switch (op) {
+    case T_CEQ0:
+    case T_CGE0:
+    case T_CGT0:
+        return VF_CEQ + op - T_CEQ0;
+    case T_MAXNUM:
+        return VF_MAX;
+    case T_MINNUM:
+        return VF_MIN;
+    default:
+        return op;
+    }
+}
+
 static uint64_t reference(int op, bool wide, uint64_t n, uint64_t m,
                           uint64_t a, float_status *s)
 {
@@ -122,6 +149,31 @@ static uint64_t reference(int op, bool wide, uint64_t n, uint64_t m,
         return SOFT(div, n, m);
     case VF32_ABD:
         return magnitude(SOFT(sub, n, m), wide);
+    case VF_CEQ:
+    case T_CEQ0:
+        return -SOFT(eq_quiet, n, m);
+    case VF_CGE:
+    case T_CGE0:
+        return -SOFT(le, m, n);
+    case VF_CGT:
+    case T_CGT0:
+        return -SOFT(lt, m, n);
+    case VF_CLE:
+        return -SOFT(le, n, m);
+    case VF_CLT:
+        return -SOFT(lt, n, m);
+    case VF_ACGE:
+        return -SOFT(le, magnitude(m, wide), magnitude(n, wide));
+    case VF_ACGT:
+        return -SOFT(lt, magnitude(m, wide), magnitude(n, wide));
+    case VF_MAX:
+        return SOFT(max, n, m);
+    case VF_MIN:
+        return SOFT(min, n, m);
+    case T_MAXNUM:
+        return SOFT(maxnum, n, m);
+    case T_MINNUM:
+        return SOFT(minnum, n, m);
     default:
         abort();
     }
@@ -139,6 +191,10 @@ static bool accept_lane(int op, bool wide, uint64_t n, uint64_t m,
     m = magnitude(m, wide);
     a = magnitude(a, wide);
     r = magnitude(r, wide);
+    if (op >= VF_CEQ) {
+        return (!n || (n >= min && n <= inf)) &&
+               (!m || (m >= min && m <= inf));
+    }
     if ((n && n < min) || n >= inf || (m && m < min) || m >= inf ||
         (fused(op) && ((a && a < min) || a >= inf)) ||
         (op == VF32_DIV && !m)) {
@@ -177,14 +233,19 @@ static void check(int op, bool wide, int bytes, int idx, int alias,
     set_float_detect_tininess(options & 16, &s);
 
     float_status fs = s, rs = s;
-    expect = enabled && !(options & 3) && (csr & ~63) == 0x1f80 &&
-             (!fused(op) || fma_available);
+    if (op >= VF_CEQ) {
+        expect = enabled && bytes <= 16;
+    } else {
+        expect = enabled && !(options & 3) && (csr & ~63) == 0x1f80 &&
+                 (!fused(op) || fma_available);
+    }
     memset(&dest, 0x5a, bytes + 16);
     memcpy(&before, d, bytes + 16);
     memcpy(&ref, d, bytes + 16);
     for (int i = 0; i < bytes / size; i++) {
         int j = idx < 0 ? i : i / segment * segment + idx;
-        uint64_t x = lane(n, wide, i), y = lane(m, wide, j);
+        uint64_t x = lane(n, wide, i);
+        uint64_t y = compare_zero(op) ? 0 : lane(m, wide, j);
         uint64_t z = lane(a, wide, i);
         uint64_t r = reference(op, wide, x, y, z, &rs);
 
@@ -194,15 +255,23 @@ static void check(int op, bool wide, int bytes, int idx, int alias,
     expect &= get_float_exception_flags(&rs) == get_float_exception_flags(&s);
 
     _mm_setcsr(csr);
-    ok = wide ? vf64_fast(d, n, m, fused(op) ? a : NULL, &fs, bytes, op, idx)
-              : vf32_fast(d, n, m, fused(op) ? a : NULL, &fs, bytes, op, idx);
+    if (op >= VF_CEQ) {
+        ok = vf_compare(d, n, compare_zero(op) ? NULL : m, bytes,
+                        compare_op(op), wide);
+    } else {
+        const Vec *acc = fused(op) ? a : NULL;
+
+        ok = wide ? vf64_fast(d, n, m, acc, &fs, bytes, op, idx)
+                  : vf32_fast(d, n, m, acc, &fs, bytes, op, idx);
+    }
     now = vf_csr();
     _mm_setcsr(0x1f80);
     run[wide][op]++;
     taken[wide][op] += ok;
     if (ok != expect || memcmp(d, ok ? &ref : &before, bytes + 16) ||
         memcmp(&s, &fs, sizeof(s)) ||
-        (now != csr && (!ok || now != (csr | _MM_EXCEPT_INEXACT)))) {
+        (now != csr && (!ok || op >= VF_CEQ ||
+                        now != (csr | _MM_EXCEPT_INEXACT)))) {
         if (failures++ < 8) {
             printf("%s%u bytes=%d idx=%d alias=%d opts=%#x MXCSR=%#x->%#x "
                    "taken=%d expected=%d flags=%#x->%#x\n",
@@ -232,7 +301,8 @@ static void boundaries(bool wide)
                         put(&a, wide, l, edge(k, wide));
                     }
                     check(op, wide, 16, -1, (i + j + k) % 4,
-                          &n, &m, &a, 0x1f85, 0);
+                          &n, &m, &a, op >= VF_CEQ ? 0x7f80 : 0x1f85,
+                          op >= VF_CEQ ? 3 : 0);
                 }
             }
         }
