@@ -5428,10 +5428,21 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     nb_oargs = def->nb_oargs;
     nb_iargs = def->nb_iargs;
 
-    /* copy constants */
-    memcpy(new_args + nb_oargs + nb_iargs,
-           op->args + nb_oargs + nb_iargs,
-           sizeof(TCGArg) * def->nb_cargs);
+    /* Most operations have zero or one constant argument. */
+    i = nb_oargs + nb_iargs;
+    switch (def->nb_cargs) {
+    case 0:
+        break;
+    case 2:
+        new_args[i + 1] = op->args[i + 1];
+        QEMU_FALLTHROUGH;
+    case 1:
+        new_args[i] = op->args[i];
+        break;
+    default:
+        memcpy(new_args + i, op->args + i, sizeof(TCGArg) * def->nb_cargs);
+        break;
+    }
 
     i_allocated_regs = s->reserved_regs;
     o_allocated_regs = s->reserved_regs;
