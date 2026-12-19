@@ -27,7 +27,7 @@ size_t iov_from_buf_full(const struct iovec *iov, unsigned int iov_cnt,
 {
     size_t done;
     unsigned int i;
-    for (i = 0, done = 0; (offset || done < bytes) && i < iov_cnt; i++) {
+    for (i = 0, done = 0; i < iov_cnt && done < bytes; i++) {
         if (offset < iov[i].iov_len) {
             size_t len = MIN(iov[i].iov_len - offset, bytes - done);
             memcpy(iov[i].iov_base + offset, buf + done, len);
@@ -45,7 +45,7 @@ size_t iov_to_buf_full(const struct iovec *iov, const unsigned int iov_cnt,
 {
     size_t done;
     unsigned int i;
-    for (i = 0, done = 0; (offset || done < bytes) && i < iov_cnt; i++) {
+    for (i = 0, done = 0; i < iov_cnt && done < bytes; i++) {
         if (offset < iov[i].iov_len) {
             size_t len = MIN(iov[i].iov_len - offset, bytes - done);
             memcpy(buf + done, iov[i].iov_base + offset, len);
@@ -78,12 +78,24 @@ size_t iov_memset(const struct iovec *iov, const unsigned int iov_cnt,
 
 size_t iov_size(const struct iovec *iov, const unsigned int iov_cnt)
 {
-    size_t len;
-    unsigned int i;
+    size_t len = 0;
+    unsigned int n = iov_cnt;
 
-    len = 0;
-    for (i = 0; i < iov_cnt; i++) {
-        len += iov[i].iov_len;
+    if (n == 1) {
+        return iov[0].iov_len;
+    }
+    while (n >= 4) {
+        len += iov[0].iov_len + iov[1].iov_len +
+               iov[2].iov_len + iov[3].iov_len;
+        n -= 4;
+        iov += 4;
+    }
+    if (n & 2) {
+        len += iov[0].iov_len + iov[1].iov_len;
+        iov += 2;
+    }
+    if (n & 1) {
+        len += iov->iov_len;
     }
     return len;
 }
@@ -258,20 +270,30 @@ unsigned iov_copy(struct iovec *dst_iov, unsigned int dst_iov_cnt,
                  const struct iovec *iov, unsigned int iov_cnt,
                  size_t offset, size_t bytes)
 {
-    size_t len;
-    unsigned int i, j;
-    for (i = 0, j = 0;
-         i < iov_cnt && j < dst_iov_cnt && (offset || bytes); i++) {
-        if (offset >= iov[i].iov_len) {
-            offset -= iov[i].iov_len;
+    unsigned int j = 0;
+
+    if (!dst_iov_cnt || (!offset && !bytes)) {
+        return 0;
+    }
+    for (; iov_cnt; iov++, iov_cnt--) {
+        size_t len = iov->iov_len;
+
+        if (offset >= len) {
+            offset -= len;
+            /* A zero-byte slice inside a segment still emits one entry. */
+            if (!offset && !bytes) {
+                break;
+            }
             continue;
         }
-        len = MIN(bytes, iov[i].iov_len - offset);
-
-        dst_iov[j].iov_base = iov[i].iov_base + offset;
+        len = MIN(bytes, len - offset);
+        dst_iov[j].iov_base = iov->iov_base + offset;
         dst_iov[j].iov_len = len;
         j++;
         bytes -= len;
+        if (!bytes || j == dst_iov_cnt) {
+            break;
+        }
         offset = 0;
     }
     return j;
@@ -299,7 +321,7 @@ void qemu_iovec_init_external(QEMUIOVector *qiov, struct iovec *iov, int niov)
         qiov->size += iov[i].iov_len;
 }
 
-void qemu_iovec_add(QEMUIOVector *qiov, void *base, size_t len)
+static inline void iovec_add(QEMUIOVector *qiov, void *base, size_t len)
 {
     assert(qiov->nalloc != -1);
 
@@ -311,6 +333,11 @@ void qemu_iovec_add(QEMUIOVector *qiov, void *base, size_t len)
     qiov->iov[qiov->niov].iov_len = len;
     qiov->size += len;
     ++qiov->niov;
+}
+
+void qemu_iovec_add(QEMUIOVector *qiov, void *base, size_t len)
+{
+    iovec_add(qiov, base, len);
 }
 
 /*
@@ -337,7 +364,7 @@ size_t qemu_iovec_concat_iov(QEMUIOVector *dst,
     for (i = 0, done = 0; done < sbytes && i < src_cnt; i++) {
         if (soffset < src_iov[i].iov_len) {
             size_t len = MIN(src_iov[i].iov_len - soffset, sbytes - done);
-            qemu_iovec_add(dst, src_iov[i].iov_base + soffset, len);
+            iovec_add(dst, src_iov[i].iov_base + soffset, len);
             done += len;
             soffset = 0;
         } else {
