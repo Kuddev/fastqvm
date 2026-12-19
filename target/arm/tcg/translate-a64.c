@@ -4485,6 +4485,126 @@ static void op_addr_ldstpair_post(DisasContext *s, arg_ldstpair *a,
     }
 }
 
+static bool a64_fast_ldst(DisasContext *s)
+{
+#ifdef A64_X86_LDST
+    static __thread int enabled;
+
+    if (!enabled) {
+        enabled = g_strcmp0(g_getenv("FASTQVM_TB_TLB_CACHE"), "0") ? 1 : -1;
+#ifdef SINAPIS_SHADOW_INLINE
+        const char *shadow = g_getenv("SINAPIS_TCG_SHADOW");
+        if (shadow && g_str_has_prefix(shadow, "fast")) {
+            enabled = -1;
+        }
+#endif
+    }
+    return enabled > 0 && !s->ss_active && !s->align_mem &&
+           !s->mte_active[0] && !s->mte_active[1] && s->be_data == MO_LE &&
+           !(tb_cflags(s->base.tb) &
+             (CF_SINGLE_STEP | CF_MEMI_ONLY | CF_USE_ICOUNT));
+#else
+    return false;
+#endif
+}
+
+/*
+ * x86 qemu_ld/st annotations. Bits 0..15 hold the original MemOpIdx.
+ * The first op covers [addr, addr + span), or, for descending offsets,
+ * [addr + size - span, addr + size). Never extend both ends at once.
+ */
+#define X86_LDST_SPAN    MAKE_64BIT_MASK(16, 12)
+#define X86_LDST_REVERSE (1u << 28)
+#define X86_LDST_REUSE   (1u << 29)
+#define X86_LDST_MORE    (1u << 30)
+#define X86_LDST_FP_PAIR (1u << 31)
+
+static void a64_ldst_window(DisasContext *s, int rn, int offset,
+                            bool store, bool end, bool qpair)
+{
+#ifdef A64_X86_LDST
+    TCGArg *args[2];
+    unsigned n = 0;
+    TCGOp *op;
+
+    if (!s->ldst.enabled || TARGET_PAGE_BITS != 14 ||
+        s->base.is_jmp != DISAS_NEXT) {
+        return;
+    }
+
+    /* Only the immediate forms below participate. Reject a helper (e.g.
+     * SVE tail clearing), a label, or an unexpected memory operation. */
+    for (op = QTAILQ_NEXT(s->base.insn_start, link); op;
+         op = QTAILQ_NEXT(op, link)) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+
+        if (op->opc == INDEX_op_qemu_ld || op->opc == INDEX_op_qemu_ld2 ||
+            op->opc == INDEX_op_qemu_st || op->opc == INDEX_op_qemu_st2) {
+            if (n == ARRAY_SIZE(args) ||
+                store != (op->opc == INDEX_op_qemu_st ||
+                          op->opc == INDEX_op_qemu_st2)) {
+                return;
+            }
+            args[n++] = &op->args[def->nb_oargs + def->nb_iargs];
+        } else if ((def->flags & (TCG_OPF_BB_END | TCG_OPF_CALL_CLOBBER)) ||
+                   op->opc == INDEX_op_mb) {
+            return;
+        }
+    }
+    if (n != 1u + qpair) {
+        return;
+    }
+
+    /* An intervening guest instruction always ends the window, including
+     * folded branches, exclusive operations and changes to the base. */
+    if (s->ldst.next_insn != s->base.num_insns ||
+        s->ldst.rn != rn || s->ldst.store != store) {
+        s->ldst.first = NULL;
+    }
+    for (unsigned i = 0; i < n; i++, offset += 16) {
+        TCGArg *arg = args[i];
+        MemOp mop = get_memop(*arg);
+        unsigned atom = mop & MO_ATOM_MASK;
+        unsigned align = (atom == MO_ATOM_WITHIN16 ||
+                          atom == MO_ATOM_WITHIN16_PAIR)
+                         ? memop_atomicity_bits(mop) : 0;
+        int size = memop_size(mop);
+        TCGArg *first = s->ldst.first;
+        int delta = offset - s->ldst.offset;
+
+        /* TCG canonicalizes even a byte access to MO_ALIGN. */
+        if ((mop & MO_BSWAP) || memop_alignment_bits(mop)) {
+            s->ldst.first = NULL;
+            break;
+        }
+        if (first && get_mmuidx(*first) == get_mmuidx(*arg) &&
+            align <= s->ldst.align && !(delta & ((1 << align) - 1))) {
+            int width = memop_size(get_memop(*first));
+            int span = MAX(width, (int)extract32(*first, 16, 12));
+            bool rev = *first & X86_LDST_REVERSE;
+            int low = MIN(rev ? width - span : 0, delta);
+            int high = MAX(rev ? width : span, delta + size);
+
+            if (high - low < 4096 && (low == 0 || high == width) &&
+                !(low & ((1 << s->ldst.align) - 1))) {
+                *first = (*first & ~X86_LDST_SPAN) |
+                         ((high - low) << 16) | (low ? X86_LDST_REVERSE : 0);
+                *s->ldst.last |= X86_LDST_MORE;
+                *arg |= X86_LDST_REUSE;
+                s->ldst.last = arg;
+                continue;
+            }
+        }
+        s->ldst.first = s->ldst.last = arg;
+        s->ldst.offset = offset;
+        s->ldst.align = align;
+    }
+    s->ldst.store = store;
+    s->ldst.rn = rn;
+    s->ldst.next_insn = end ? 0 : s->base.num_insns + 1;
+#endif
+}
+
 static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 {
     uint64_t offset = (uint64_t)a->imm << a->sz;
@@ -4529,6 +4649,7 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
         tcg_gen_qemu_st_i128(tmp, clean_addr, get_mem_index(s), mop);
     }
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
+    a64_ldst_window(s, a->rn, a->p ? 0 : offset, true, a->w, false);
     return true;
 }
 
@@ -4583,37 +4704,17 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
         }
     }
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
+    a64_ldst_window(s, a->rn, a->p ? 0 : offset, false,
+                    a->w || (a->rn != 31 &&
+                             (a->rn == a->rt || a->rn == a->rt2)), false);
     return true;
-}
-
-static inline bool a64_fast_ldst(DisasContext *s)
-{
-#ifdef A64_X86_LDST
-    static __thread int enabled;
-
-    if (!enabled) {
-        enabled = g_strcmp0(g_getenv("FASTQVM_TB_TLB_CACHE"), "0") ? 1 : -1;
-#ifdef SINAPIS_SHADOW_INLINE
-        const char *shadow = g_getenv("SINAPIS_TCG_SHADOW");
-        if (shadow && g_str_has_prefix(shadow, "fast")) {
-            enabled = -1;
-        }
-#endif
-    }
-    return enabled > 0 && !s->ss_active && !s->align_mem &&
-           !s->mte_active[0] && !s->mte_active[1] && s->be_data == MO_LE &&
-           !(tb_cflags(s->base.tb) &
-             (CF_SINGLE_STEP | CF_MEMI_ONLY | CF_USE_ICOUNT));
-#else
-    return false;
-#endif
 }
 
 static bool merge_fp_pair(DisasContext *s, arg_ldstpair *a)
 {
 #ifdef A64_X86_LDST
     /* A helper-only i128 host cannot split a device access on a miss. */
-    return a64_fast_ldst(s) && a->rt != a->rt2 &&
+    return s->ldst.enabled && a->rt != a->rt2 &&
            (a->sz == MO_32 ||
             (a->sz == MO_64 && (cpuinfo & CPUINFO_ATOMIC_VMOVDQA)));
 #else
@@ -4666,7 +4767,7 @@ static void gen_fp_pair(DisasContext *s, arg_ldstpair *a,
                      op->opc == INDEX_op_qemu_st ||
                      op->opc == INDEX_op_qemu_ld2 ||
                      op->opc == INDEX_op_qemu_st2);
-    op->args[def->nb_oargs + def->nb_iargs] |= 1u << 31; /* X86_LDST_FP_PAIR */
+    op->args[def->nb_oargs + def->nb_iargs] |= X86_LDST_FP_PAIR;
     if (!store) {
         write_fp_dreg(s, a->rt, lo);
         write_fp_dreg(s, a->rt2, hi);
@@ -4697,6 +4798,10 @@ static bool do_ldstp_v(DisasContext *s, arg_ldstpair *a, bool store)
         access(s, a->rt2, next, mop);
     }
     op_addr_ldstpair_post(s, a, dirty_addr, offset);
+    if (a->rt != a->rt2) {
+        a64_ldst_window(s, a->rn, a->p ? 0 : offset, store, a->w,
+                        a->sz == MO_128);
+    }
     return true;
 }
 
@@ -4811,6 +4916,7 @@ static bool trans_STR_i(DisasContext *s, arg_ldst_imm *a)
     do_gpr_st_memidx(s, tcg_rt, clean_addr, mop, memidx,
                      iss_valid, a->rt, iss_sf, false);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
+    a64_ldst_window(s, a->rn, a->p ? 0 : a->imm, true, a->w, false);
     return true;
 }
 
@@ -4829,6 +4935,8 @@ static bool trans_LDR_i(DisasContext *s, arg_ldst_imm *a)
     do_gpr_ld_memidx(s, tcg_rt, clean_addr, mop,
                      a->ext, memidx, iss_valid, a->rt, iss_sf, false);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
+    a64_ldst_window(s, a->rn, a->p ? 0 : a->imm, false,
+                    a->w || (a->rn != 31 && a->rn == a->rt), false);
     return true;
 }
 
@@ -4844,6 +4952,7 @@ static bool trans_STR_v_i(DisasContext *s, arg_ldst_imm *a)
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, true, mop);
     do_fp_st(s, a->rt, clean_addr, mop);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
+    a64_ldst_window(s, a->rn, a->p ? 0 : a->imm, true, a->w, false);
     return true;
 }
 
@@ -4859,6 +4968,7 @@ static bool trans_LDR_v_i(DisasContext *s, arg_ldst_imm *a)
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, false, mop);
     do_fp_ld(s, a->rt, clean_addr, mop);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
+    a64_ldst_window(s, a->rn, a->p ? 0 : a->imm, false, a->w, false);
     return true;
 }
 
@@ -13756,6 +13866,9 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
 
 static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+    DisasContext *s = container_of(db, DisasContext, base);
+
+    s->ldst.enabled = a64_fast_ldst(s);
 }
 
 static void aarch64_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
