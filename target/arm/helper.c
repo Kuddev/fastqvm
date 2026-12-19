@@ -35,6 +35,7 @@
 #endif
 #include "cpregs.h"
 #include "target/arm/gtimer.h"
+#include "tcg/host-fpcr.h"
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
@@ -3373,6 +3374,20 @@ static uint64_t aa64_fpcr_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void aa64_fpcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
+    uint32_t val = value;
+
+    /*
+     * Only bypass feature masking for unconditional FPCR bits. A full
+     * write also clears any AArch32 short-vector state absent from val.
+     * Keep native rounding mode synchronization even on an equal write.
+     */
+    if (val == env->vfp.fpcr &&
+        !(val & ~(FPCR_AHP | FPCR_DN | FPCR_FZ | FPCR_RMODE_MASK)) &&
+        !(env->vfp.vec_len | env->vfp.vec_stride) &&
+        !arm_feature(env, ARM_FEATURE_M)) {
+        arm_host_fpcr_reload(env);
+        return;
+    }
     vfp_set_fpcr(env, value);
 }
 
