@@ -1566,27 +1566,30 @@ int virtqueue_avail_bytes(VirtQueue *vq, unsigned int in_bytes,
     return in_bytes <= in_total && out_bytes <= out_total;
 }
 
-static bool virtqueue_map_desc(VirtIODevice *vdev, unsigned int *p_num_sg,
-                               hwaddr *addr, struct iovec *iov,
-                               unsigned int max_num_sg, bool is_write,
-                               hwaddr pa, size_t sz)
+/* Both rings collect device-readable segments before writable ones. */
+static inline bool virtqueue_map_desc(VirtIODevice *vdev, unsigned *out_num,
+                                      unsigned *in_num, hwaddr *addr,
+                                      struct iovec *iov, bool is_write,
+                                      hwaddr pa, size_t sz)
 {
-    bool ok = false;
-    unsigned num_sg = *p_num_sg;
-    assert(num_sg <= max_num_sg);
+    unsigned int num_sg = *out_num + *in_num;
 
-    if (!sz) {
+    if (unlikely(!is_write && *in_num)) {
+        virtio_error(vdev, "Incorrect order for descriptors");
+        return false;
+    }
+    if (unlikely(!sz)) {
         virtio_error(vdev, "virtio: zero sized buffers are not allowed");
-        goto out;
+        return false;
     }
 
-    while (sz) {
+    do {
         hwaddr len = sz;
 
-        if (num_sg == max_num_sg) {
+        if (unlikely(num_sg >= VIRTQUEUE_MAX_SIZE)) {
             virtio_error(vdev, "virtio: too many write descriptors in "
                                "indirect table");
-            goto out;
+            return false;
         }
 
         iov[num_sg].iov_base = dma_memory_map(vdev->dma_as, pa, &len,
@@ -1594,23 +1597,24 @@ static bool virtqueue_map_desc(VirtIODevice *vdev, unsigned int *p_num_sg,
                                               DMA_DIRECTION_FROM_DEVICE :
                                               DMA_DIRECTION_TO_DEVICE,
                                               MEMTXATTRS_UNSPECIFIED);
-        if (!iov[num_sg].iov_base) {
+        if (unlikely(!iov[num_sg].iov_base)) {
             virtio_error(vdev, "virtio: bogus descriptor or out of resources");
-            goto out;
+            return false;
         }
 
         iov[num_sg].iov_len = len;
-        addr[num_sg] = pa;
-
+        addr[num_sg++] = pa;
+        /* A later mapping can fail, so account for each segment for undo. */
+        if (is_write) {
+            (*in_num)++;
+        } else {
+            (*out_num)++;
+        }
         sz -= len;
         pa += len;
-        num_sg++;
-    }
-    ok = true;
+    } while (unlikely(sz));
 
-out:
-    *p_num_sg = num_sg;
-    return ok;
+    return true;
 }
 
 /* Only used by error code paths before we have a VirtQueueElement (therefore
@@ -1688,8 +1692,8 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
 {
     unsigned int i, head, max, idx;
     VRingMemoryRegionCaches *caches;
-    MemoryRegionCache indirect_desc_cache;
-    MemoryRegionCache *desc_cache;
+    MemoryRegionCache QEMU_UNINITIALIZED indirect_desc_cache;
+    MemoryRegionCache *desc_cache = NULL;
     int64_t len;
     VirtIODevice *vdev = vq->vdev;
     VirtQueueElement *elem = NULL;
@@ -1698,8 +1702,6 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
     struct iovec QEMU_UNINITIALIZED iov[VIRTQUEUE_MAX_SIZE];
     VRingDesc desc;
     int rc;
-
-    address_space_cache_init_empty(&indirect_desc_cache);
 
     RCU_READ_LOCK_GUARD();
     if (virtio_queue_empty_rcu(vq)) {
@@ -1765,23 +1767,9 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
 
     /* Collect all the descriptors */
     do {
-        bool map_ok;
-
-        if (desc.flags & VRING_DESC_F_WRITE) {
-            map_ok = virtqueue_map_desc(vdev, &in_num, addr + out_num,
-                                        iov + out_num,
-                                        VIRTQUEUE_MAX_SIZE - out_num, true,
-                                        desc.addr, desc.len);
-        } else {
-            if (in_num) {
-                virtio_error(vdev, "Incorrect order for descriptors");
-                goto err_undo_map;
-            }
-            map_ok = virtqueue_map_desc(vdev, &out_num, addr, iov,
-                                        VIRTQUEUE_MAX_SIZE, false,
-                                        desc.addr, desc.len);
-        }
-        if (!map_ok) {
+        if (!virtqueue_map_desc(vdev, &out_num, &in_num, addr, iov,
+                                desc.flags & VRING_DESC_F_WRITE,
+                                desc.addr, desc.len)) {
             goto err_undo_map;
         }
 
@@ -1822,7 +1810,9 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
 
     trace_virtqueue_pop(vq, elem, elem->in_num, elem->out_num);
 done:
-    address_space_cache_destroy(&indirect_desc_cache);
+    if (desc_cache == &indirect_desc_cache) {
+        address_space_cache_destroy(&indirect_desc_cache);
+    }
 
     return elem;
 
@@ -1835,8 +1825,8 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
 {
     unsigned int i, max;
     VRingMemoryRegionCaches *caches;
-    MemoryRegionCache indirect_desc_cache;
-    MemoryRegionCache *desc_cache;
+    MemoryRegionCache QEMU_UNINITIALIZED indirect_desc_cache;
+    MemoryRegionCache *desc_cache = NULL;
     int64_t len;
     VirtIODevice *vdev = vq->vdev;
     VirtQueueElement *elem = NULL;
@@ -1846,8 +1836,6 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
     VRingPackedDesc desc;
     uint16_t id;
     int rc;
-
-    address_space_cache_init_empty(&indirect_desc_cache);
 
     RCU_READ_LOCK_GUARD();
     if (virtio_queue_packed_empty_rcu(vq)) {
@@ -1903,23 +1891,9 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
 
     /* Collect all the descriptors */
     do {
-        bool map_ok;
-
-        if (desc.flags & VRING_DESC_F_WRITE) {
-            map_ok = virtqueue_map_desc(vdev, &in_num, addr + out_num,
-                                        iov + out_num,
-                                        VIRTQUEUE_MAX_SIZE - out_num, true,
-                                        desc.addr, desc.len);
-        } else {
-            if (in_num) {
-                virtio_error(vdev, "Incorrect order for descriptors");
-                goto err_undo_map;
-            }
-            map_ok = virtqueue_map_desc(vdev, &out_num, addr, iov,
-                                        VIRTQUEUE_MAX_SIZE, false,
-                                        desc.addr, desc.len);
-        }
-        if (!map_ok) {
+        if (!virtqueue_map_desc(vdev, &out_num, &in_num, addr, iov,
+                                desc.flags & VRING_DESC_F_WRITE,
+                                desc.addr, desc.len)) {
             goto err_undo_map;
         }
 
@@ -1972,7 +1946,9 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
 
     trace_virtqueue_pop(vq, elem, elem->in_num, elem->out_num);
 done:
-    address_space_cache_destroy(&indirect_desc_cache);
+    if (desc_cache == &indirect_desc_cache) {
+        address_space_cache_destroy(&indirect_desc_cache);
+    }
 
     return elem;
 
@@ -2571,7 +2547,7 @@ static bool virtio_split_should_notify(VirtIODevice *vdev, VirtQueue *vq)
     smp_mb();
     /* Always notify when queue is empty (when feature acknowledge) */
     if (virtio_vdev_has_feature(vdev, VIRTIO_F_NOTIFY_ON_EMPTY) &&
-        !vq->inuse && virtio_queue_empty(vq)) {
+        !vq->inuse && virtio_queue_empty_rcu(vq)) {
         return true;
     }
 
