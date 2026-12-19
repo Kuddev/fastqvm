@@ -1498,6 +1498,18 @@ static inline bool tlb_flush_entry_locked(CPUTLBEntry *tlb_entry, vaddr page)
     return tlb_flush_entry_mask_locked(tlb_entry, page, -1);
 }
 
+/* Leave dormant shadow tag arrays cold on refills and victim swaps. */
+static inline void tlb_shadow_replace(CPUTLBDescFast *fast, uintptr_t old,
+                                      vaddr page)
+{
+#ifdef SINAPIS_SHADOW_INLINE
+    if (unlikely(fast->shadow_lines)) {
+        sinapis_shadow_forget(fast, old);
+        sinapis_shadow_forget(fast, page);
+    }
+#endif
+}
+
 /* Called with tlb_c.lock held */
 static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
                                             vaddr page,
@@ -2536,8 +2548,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     index = tlb_index(cpu, mmu_idx, addr_page);
     te = tlb_entry(cpu, mmu_idx, addr_page);
-    sinapis_shadow_forget(cpu_tlb_fast(cpu, mmu_idx), te->addr_read);
-    sinapis_shadow_forget(cpu_tlb_fast(cpu, mmu_idx), addr_page);
+    tlb_shadow_replace(cpu_tlb_fast(cpu, mmu_idx), te->addr_read, addr_page);
 
     /*
      * Hold the TLB lock for the rest of the function. We could acquire/release
@@ -2835,8 +2846,7 @@ static CPUTLBEntry *victim_tlb_lookup(CPUState *cpu, size_t mmu_idx, size_t inde
             }
 
             qemu_spin_lock(&cpu->neg.tlb.c.lock);
-            sinapis_shadow_forget(fast, tlb->addr_read);
-            sinapis_shadow_forget(fast, page);
+            tlb_shadow_replace(fast, tlb->addr_read, page);
             if (tlb_entry_is_empty(tlb)) {
                 tlb_record_fill(&cpu->neg.tlb.d[mmu_idx], index);
                 tlb_n_used_entries_inc(cpu, mmu_idx);
@@ -3306,7 +3316,7 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
 #ifdef SINAPIS_SHADOW_PROBE
         /* Keep the original flags. In particular, a first dirty or
          * code-protected write must not authorize the following stores. */
-        if (!flags && l->page[0].size <= 16 &&
+        if (unlikely(sinapis_shadow.probes) && !flags && l->page[0].size <= 16 &&
             (type == MMU_DATA_LOAD ||
              (type == MMU_DATA_STORE && sinapis_shadow.rw))) {
             sinapis_shadow_lookup(cpu, l, type);
