@@ -399,6 +399,13 @@ qcow2_get_subcluster_range_type(BlockDriverState *bs, uint64_t l2_entry,
     BDRVQcow2State *s = bs->opaque;
     uint32_t val;
 
+    /* All subclusters are allocated and none are marked zero. */
+    if (l2_bitmap == QCOW_L2_BITMAP_ALL_ALLOC &&
+        (l2_entry & L2E_OFFSET_MASK) && !(l2_entry & QCOW_OFLAG_COMPRESSED)) {
+        *type = QCOW2_SUBCLUSTER_NORMAL;
+        return s->subclusters_per_cluster - sc_from;
+    }
+
     *type = qcow2_get_subcluster_type(bs, l2_entry, l2_bitmap, sc_from);
 
     if (*type == QCOW2_SUBCLUSTER_INVALID) {
@@ -426,6 +433,32 @@ qcow2_get_subcluster_range_type(BlockDriverState *bs, uint64_t l2_entry,
     default:
         assert_not_reached();
     }
+}
+
+/*
+ * The caller has classified the first entry and excluded compression.
+ * Standard L2 reads without an external data file must match ZERO and
+ * the offset (zero stays zero for plain holes and zeroes). In-place writes
+ * must match COPIED and advance even from external data file offset zero.
+ * Allocated zero clusters are writable, so ZERO does not matter there.
+ */
+static int count_contiguous_clusters(BDRVQcow2State *s, int nb_clusters,
+                                     uint64_t *l2_slice, int l2_index,
+                                     uint64_t first, bool write)
+{
+    uint64_t mask = L2E_OFFSET_MASK | QCOW_OFLAG_COMPRESSED |
+                    (write ? QCOW_OFLAG_COPIED : QCOW_OFLAG_ZERO);
+    uint64_t expected = first & mask;
+    uint64_t step = (write || (first & L2E_OFFSET_MASK)) ? s->cluster_size : 0;
+    int i;
+
+    for (i = 1; i < nb_clusters; i++) {
+        expected += step;
+        if ((get_l2_entry(s, l2_slice, l2_index + i) & mask) != expected) {
+            break;
+        }
+    }
+    return i;
 }
 
 /*
@@ -709,8 +742,16 @@ int qcow2_get_host_offset(BlockDriverState *bs, uint64_t offset,
         abort();
     }
 
-    sc = count_contiguous_subclusters(bs, nb_clusters, sc_index,
-                                      l2_slice, &l2_index);
+    if (!has_subclusters(s) && !has_data_file(bs)) {
+        sc = 1;
+        if (nb_clusters > 1 && type != QCOW2_SUBCLUSTER_COMPRESSED) {
+            sc = count_contiguous_clusters(s, nb_clusters, l2_slice,
+                                           l2_index, l2_entry, false);
+        }
+    } else {
+        sc = count_contiguous_subclusters(bs, nb_clusters, sc_index,
+                                          l2_slice, &l2_index);
+    }
     if (sc < 0) {
         qcow2_signal_corruption(bs, true, -1, -1, "Invalid cluster entry found "
                                 " (L2 offset: %#" PRIx64 ", L2 index: %#x)",
@@ -1366,20 +1407,22 @@ count_single_write_clusters(BlockDriverState *bs, int nb_clusters,
                             uint64_t *l2_slice, int l2_index, bool new_alloc)
 {
     BDRVQcow2State *s = bs->opaque;
-    uint64_t l2_entry = get_l2_entry(s, l2_slice, l2_index);
-    uint64_t expected_offset = l2_entry & L2E_OFFSET_MASK;
+    uint64_t l2_entry;
     int i;
+
+    if (!new_alloc && nb_clusters) {
+        l2_entry = get_l2_entry(s, l2_slice, l2_index);
+        if (cluster_needs_new_alloc(bs, l2_entry)) {
+            return 0;
+        }
+        return count_contiguous_clusters(s, nb_clusters, l2_slice, l2_index,
+                                         l2_entry, true);
+    }
 
     for (i = 0; i < nb_clusters; i++) {
         l2_entry = get_l2_entry(s, l2_slice, l2_index + i);
-        if (cluster_needs_new_alloc(bs, l2_entry) != new_alloc) {
+        if (!cluster_needs_new_alloc(bs, l2_entry)) {
             break;
-        }
-        if (!new_alloc) {
-            if (expected_offset != (l2_entry & L2E_OFFSET_MASK)) {
-                break;
-            }
-            expected_offset += s->cluster_size;
         }
     }
 
