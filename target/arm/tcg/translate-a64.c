@@ -7996,7 +7996,23 @@ TRANS(UHADD_v, do_gvec_fn3_no64, a, gen_gvec_uhadd)
 TRANS(SHSUB_v, do_gvec_fn3_no64, a, gen_gvec_shsub)
 TRANS(UHSUB_v, do_gvec_fn3_no64, a, gen_gvec_uhsub)
 TRANS(SRHADD_v, do_gvec_fn3_no64, a, gen_gvec_srhadd)
-TRANS(URHADD_v, do_gvec_fn3_no64, a, gen_gvec_urhadd)
+
+static bool trans_URHADD_v(DisasContext *s, arg_URHADD_v *a)
+{
+#ifdef SINAPIS_X64_NEON
+    if (a->esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        if (fp_access_check(s)) {
+            sinapis_neon_urhadd(vec_full_reg_offset(s, a->rd),
+                                vec_full_reg_offset(s, a->rn),
+                                vec_full_reg_offset(s, a->rm), a->esz, a->q);
+            clear_vec_high(s, a->q, a->rd);
+        }
+        return true;
+    }
+#endif
+    return do_gvec_fn3_no64(s, a, gen_gvec_urhadd);
+}
+
 TRANS(SMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smax)
 TRANS(UMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umax)
 TRANS(SMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smin)
@@ -12600,18 +12616,40 @@ static bool do_gvec_fn2(DisasContext *s, arg_qrr_e *a, GVecGen2Fn *fn)
     return true;
 }
 
+static bool do_neon_unary(DisasContext *s, arg_qrr_e *a, SinapisNeonUnary op,
+                          GVecGen2Fn *fallback)
+{
+    if (a->esz == MO_64) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if ((op != SINAPIS_NEON_CLZ || a->esz == MO_8) &&
+        sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_unary(op, vec_full_reg_offset(s, a->rd),
+                           vec_full_reg_offset(s, a->rn), a->esz, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn2(s, a->q, a->rd, a->rn, fallback, a->esz);
+    return true;
+}
+
 TRANS(ABS_v, do_gvec_fn2, a, tcg_gen_gvec_abs)
 TRANS(NEG_v, do_gvec_fn2, a, tcg_gen_gvec_neg)
 TRANS(NOT_v, do_gvec_fn2, a, tcg_gen_gvec_not)
-TRANS(CNT_v, do_gvec_fn2, a, gen_gvec_cnt)
-TRANS(RBIT_v, do_gvec_fn2, a, gen_gvec_rbit)
+TRANS(CNT_v, do_neon_unary, a, SINAPIS_NEON_CNT, gen_gvec_cnt)
+TRANS(RBIT_v, do_neon_unary, a, SINAPIS_NEON_RBIT, gen_gvec_rbit)
 TRANS(CMGT0_v, do_gvec_fn2, a, gen_gvec_cgt0)
 TRANS(CMGE0_v, do_gvec_fn2, a, gen_gvec_cge0)
 TRANS(CMLT0_v, do_gvec_fn2, a, gen_gvec_clt0)
 TRANS(CMLE0_v, do_gvec_fn2, a, gen_gvec_cle0)
 TRANS(CMEQ0_v, do_gvec_fn2, a, gen_gvec_ceq0)
-TRANS(REV16_v, do_gvec_fn2, a, gen_gvec_rev16)
-TRANS(REV32_v, do_gvec_fn2, a, gen_gvec_rev32)
+TRANS(REV16_v, do_neon_unary, a, SINAPIS_NEON_REV16, gen_gvec_rev16)
+TRANS(REV32_v, do_neon_unary, a, SINAPIS_NEON_REV32, gen_gvec_rev32)
 TRANS(URECPE_v, do_gvec_fn2, a, gen_gvec_urecpe)
 TRANS(URSQRTE_v, do_gvec_fn2, a, gen_gvec_ursqrte)
 
@@ -12627,8 +12665,8 @@ static bool do_gvec_fn2_bhs(DisasContext *s, arg_qrr_e *a, GVecGen2Fn *fn)
 }
 
 TRANS(CLS_v, do_gvec_fn2_bhs, a, gen_gvec_cls)
-TRANS(CLZ_v, do_gvec_fn2_bhs, a, gen_gvec_clz)
-TRANS(REV64_v, do_gvec_fn2_bhs, a, gen_gvec_rev64)
+TRANS(CLZ_v, do_neon_unary, a, SINAPIS_NEON_CLZ, gen_gvec_clz)
+TRANS(REV64_v, do_neon_unary, a, SINAPIS_NEON_REV64, gen_gvec_rev64)
 TRANS(SADDLP_v, do_gvec_fn2_bhs, a, gen_gvec_saddlp)
 TRANS(UADDLP_v, do_gvec_fn2_bhs, a, gen_gvec_uaddlp)
 TRANS(SADALP_v, do_gvec_fn2_bhs, a, gen_gvec_sadalp)

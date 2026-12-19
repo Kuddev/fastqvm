@@ -22,6 +22,8 @@
  * THE SOFTWARE.
  */
 
+#include "tcg/sinapis-neon.h"
+
 #ifdef SINAPIS_RAS_X64
 #include "hw/core/cpu.h"
 #include "accel/tcg/tb-jmp-cache.h"
@@ -329,6 +331,8 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_MOVSLQ	(0x63 | P_REXW)
 #define OPC_MOVZBL	(0xb6 | P_EXT)
 #define OPC_MOVZWL	(0xb7 | P_EXT)
+#define OPC_PAVGB       (0xe0 | P_EXT | P_DATA16)
+#define OPC_PAVGW       (0xe3 | P_EXT | P_DATA16)
 #define OPC_PABSB       (0x1c | P_EXT38 | P_DATA16)
 #define OPC_PABSW       (0x1d | P_EXT38 | P_DATA16)
 #define OPC_PABSD       (0x1e | P_EXT38 | P_DATA16)
@@ -5146,6 +5150,13 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         sub = args[3];
         goto gen_simd_imm8;
     case INDEX_op_x86_blend_vec:
+#ifdef SINAPIS_X64_NEON
+        if (args[3] == SINAPIS_BLEND_AVG) {
+            tcg_debug_assert(vece <= MO_16);
+            insn = vece == MO_8 ? OPC_PAVGB : OPC_PAVGW;
+            goto gen_simd;
+        }
+#endif
         if (vece == MO_16) {
             insn = OPC_PBLENDW;
         } else if (vece == MO_32) {

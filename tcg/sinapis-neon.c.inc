@@ -30,6 +30,114 @@ bool sinapis_neon_available(SinapisNeonLevel required)
     return mode >= required;
 }
 
+void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q)
+{
+    TCGType type = q ? TCG_TYPE_V128 : TCG_TYPE_V64;
+    TCGv_vec a = tcg_temp_new_vec(type);
+    TCGv_vec b = tcg_temp_new_vec(type);
+
+    tcg_debug_assert(esz <= MO_16);
+    tcg_gen_ld_vec(a, tcg_env, rn);
+    tcg_gen_ld_vec(b, tcg_env, rm);
+    /* PAVG uses a widened unsigned sum, including the rounding bit. */
+    vec_gen_4(INDEX_op_x86_blend_vec, type, esz, tcgv_vec_arg(a),
+              tcgv_vec_arg(a), tcgv_vec_arg(b), SINAPIS_BLEND_AVG);
+    tcg_gen_st_vec(a, tcg_env, rd);
+    tcg_temp_free_vec(b);
+    tcg_temp_free_vec(a);
+}
+
+static void neon_reverse_lanes(TCGv_vec v, unsigned block, unsigned esz)
+{
+    /* Within a block, invert just the lane number in each byte index. */
+#define REV_MASK(x) { 0 ^ (x), 1 ^ (x), 2 ^ (x), 3 ^ (x), \
+                      4 ^ (x), 5 ^ (x), 6 ^ (x), 7 ^ (x), \
+                      8 ^ (x), 9 ^ (x), 10 ^ (x), 11 ^ (x), \
+                      12 ^ (x), 13 ^ (x), 14 ^ (x), 15 ^ (x) }
+    static const uint8_t masks[8][16] QEMU_ALIGNED(16) = {
+        [1] = REV_MASK(1), [2] = REV_MASK(2), [3] = REV_MASK(3),
+        [4] = REV_MASK(4), [6] = REV_MASK(6), [7] = REV_MASK(7),
+    };
+#undef REV_MASK
+    TCGv_vec control = tcg_temp_new_vec(TCG_TYPE_V128);
+    unsigned index = (1u << block) - (1u << esz);
+
+    tcg_debug_assert(esz < block && block <= MO_64);
+    tcg_gen_ld_vec(control, tcg_constant_ptr(masks[index]), 0);
+    vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, v, v, control);
+    tcg_temp_free_vec(control);
+}
+
+static void neon_nibbles(TCGv_vec v, SinapisNeonUnary op)
+{
+    static const uint8_t pop[16] QEMU_ALIGNED(16) = {
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    };
+    static const uint8_t rev[16] QEMU_ALIGNED(16) = {
+        0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
+    };
+    static const uint8_t clz_lo[16] QEMU_ALIGNED(16) = {
+        8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4,
+    };
+    static const uint8_t clz_hi[16] QEMU_ALIGNED(16) = {
+        8, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    const uint8_t *table = op == SINAPIS_NEON_CNT ? pop :
+                           op == SINAPIS_NEON_RBIT ? rev : clz_lo;
+    TCGv_vec mask = tcg_constant_vec(TCG_TYPE_V128, MO_8, 15);
+    TCGv_vec lookup = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec hi = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    /* Mask after the word shift to remove bits from the adjacent byte. */
+    tcg_gen_shri_vec(MO_16, hi, v, 4);
+    tcg_gen_and_vec(MO_8, hi, hi, mask);
+    tcg_gen_and_vec(MO_8, v, v, mask);
+    tcg_gen_ld_vec(lookup, tcg_constant_ptr(table), 0);
+    vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, v, lookup, v);
+    if (op == SINAPIS_NEON_CLZ) {
+        tcg_gen_ld_vec(lookup, tcg_constant_ptr(clz_hi), 0);
+    }
+    vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, hi, lookup, hi);
+    if (op == SINAPIS_NEON_CLZ) {
+        /* A zero high nibble defers to the low one, including CLZ(0)=8. */
+        tcg_gen_umin_vec(MO_8, v, v, hi);
+    } else if (op == SINAPIS_NEON_CNT) {
+        tcg_gen_add_vec(MO_8, v, v, hi);
+    } else {
+        /* Each table result is <= 15, so no bit crosses a byte boundary. */
+        tcg_gen_shli_vec(MO_16, v, v, 4);
+        tcg_gen_or_vec(MO_8, v, v, hi);
+    }
+    tcg_temp_free_vec(hi);
+    tcg_temp_free_vec(lookup);
+}
+
+void sinapis_neon_unary(SinapisNeonUnary op, TCGArg rd, TCGArg rn,
+                        unsigned esz, bool q)
+{
+    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_gen_ld_vec(v, tcg_env, rn);
+    if (op == SINAPIS_NEON_REV16 || op == SINAPIS_NEON_REV32 ||
+        op == SINAPIS_NEON_REV64) {
+        unsigned block = op == SINAPIS_NEON_REV16 ? MO_16 :
+                         op == SINAPIS_NEON_REV32 ? MO_32 : MO_64;
+
+        neon_reverse_lanes(v, block, esz);
+    } else if (op == SINAPIS_NEON_RBIT && (cpuinfo & CPUINFO_GFNI)) {
+        /* GFNI computes output bit i from matrix byte 7-i. */
+        TCGv_vec matrix = tcg_constant_vec(TCG_TYPE_V128, MO_64,
+                                           0x8040201008040201ull);
+        vec_gen_4(INDEX_op_x86_vgf2p8affineqb_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(v), tcgv_vec_arg(v), tcgv_vec_arg(matrix), 0);
+    } else {
+        tcg_debug_assert(esz == MO_8);
+        neon_nibbles(v, op);
+    }
+    tcg_gen_stl_vec(v, tcg_env, rd, q ? TCG_TYPE_V128 : TCG_TYPE_V64);
+    tcg_temp_free_vec(v);
+}
+
 void sinapis_neon_narrow(SinapisNeonNarrow op, TCGArg dst, TCGArg src,
                          TCGArg qc, unsigned esz, unsigned shift, bool round)
 {
