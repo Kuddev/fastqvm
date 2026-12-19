@@ -8156,7 +8156,8 @@ TRANS_FEAT(FMLAL2_v, aa64_fhm, do_fmlal, a, false, true)
 TRANS_FEAT(FMLSL2_v, aa64_fhm, do_fmlal, a, true, true)
 
 static bool do_neon_binary(DisasContext *s, arg_qrrr_e *a,
-                           SinapisNeonBinary op, bool sign, GVecGen3Fn *fallback)
+                           SinapisNeonBinary op, bool sign,
+                           GVecGen3Fn *fallback)
 {
     if (a->esz == MO_64) {
         return false;
@@ -8241,27 +8242,12 @@ TRANS(UQRSHL_v, do_gvec_fn3, a, gen_neon_uqrshl)
 
 TRANS(ADD_v, do_gvec_fn3, a, tcg_gen_gvec_add)
 TRANS(SUB_v, do_gvec_fn3, a, tcg_gen_gvec_sub)
-TRANS(SHADD_v, do_gvec_fn3_no64, a, gen_gvec_shadd)
-TRANS(UHADD_v, do_gvec_fn3_no64, a, gen_gvec_uhadd)
-TRANS(SHSUB_v, do_gvec_fn3_no64, a, gen_gvec_shsub)
-TRANS(UHSUB_v, do_gvec_fn3_no64, a, gen_gvec_uhsub)
-TRANS(SRHADD_v, do_gvec_fn3_no64, a, gen_gvec_srhadd)
-
-static bool trans_URHADD_v(DisasContext *s, arg_URHADD_v *a)
-{
-#ifdef SINAPIS_X64_NEON
-    if (a->esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
-        if (fp_access_check(s)) {
-            sinapis_neon_urhadd(vec_full_reg_offset(s, a->rd),
-                                vec_full_reg_offset(s, a->rn),
-                                vec_full_reg_offset(s, a->rm), a->esz, a->q);
-            clear_vec_high(s, a->q, a->rd);
-        }
-        return true;
-    }
-#endif
-    return do_gvec_fn3_no64(s, a, gen_gvec_urhadd);
-}
+TRANS(SHADD_v, do_neon_binary, a, SINAPIS_NEON_HADD, true, gen_gvec_shadd)
+TRANS(UHADD_v, do_neon_binary, a, SINAPIS_NEON_HADD, false, gen_gvec_uhadd)
+TRANS(SHSUB_v, do_neon_binary, a, SINAPIS_NEON_HSUB, true, gen_gvec_shsub)
+TRANS(UHSUB_v, do_neon_binary, a, SINAPIS_NEON_HSUB, false, gen_gvec_uhsub)
+TRANS(SRHADD_v, do_neon_binary, a, SINAPIS_NEON_RHADD, true, gen_gvec_srhadd)
+TRANS(URHADD_v, do_neon_binary, a, SINAPIS_NEON_RHADD, false, gen_gvec_urhadd)
 
 TRANS(SMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smax)
 TRANS(UMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umax)

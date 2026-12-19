@@ -15,6 +15,9 @@ typedef enum SinapisNeonPermute {
 typedef enum SinapisNeonBinary {
     SINAPIS_NEON_ABD,
     SINAPIS_NEON_ABA,
+    SINAPIS_NEON_HADD,
+    SINAPIS_NEON_RHADD,
+    SINAPIS_NEON_HSUB,
 } SinapisNeonBinary;
 
 typedef enum SinapisNeonUnary {
@@ -68,7 +71,6 @@ void sinapis_neon_pairwise(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
                            TCGArg rm, unsigned esz, bool q);
 void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
                          unsigned esz, bool q, bool widen, bool sign);
-void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q);
 void sinapis_neon_unary(SinapisNeonUnary op, TCGArg rd, TCGArg rn,
                         unsigned esz, bool q);
 bool sinapis_neon_available(SinapisNeonLevel required);

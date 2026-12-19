@@ -47,6 +47,57 @@ static void neon_abd(unsigned esz, TCGv_vec d, TCGv_vec a, TCGv_vec b,
     tcg_temp_free_vec(lo);
 }
 
+static void neon_halve(SinapisNeonBinary op, unsigned esz, bool sign,
+                       TCGv_vec d, TCGv_vec a, TCGv_vec b)
+{
+    if (esz == MO_8 || (esz == MO_16 && op != SINAPIS_NEON_HADD)) {
+        TCGType type = tcgv_vec_temp(d)->base_type;
+        unsigned bias = sign ? 1u << ((8 << esz) - 1) : 0;
+        TCGv_vec mask = NULL;
+
+        /* PAVG rounds up. Complement both inputs and the result to round
+         * down for HADD.B, merging the complements with the sign bias. */
+        if (op == SINAPIS_NEON_HADD) {
+            bias ^= 0xff;
+        }
+        if (bias) {
+            mask = tcg_constant_vec(type, esz, bias);
+            tcg_gen_xor_vec(esz, a, a, mask);
+            tcg_gen_xor_vec(esz, b, b, mask);
+        }
+        vec_gen_4(INDEX_op_x86_blend_vec, type, esz, tcgv_vec_arg(d),
+                  tcgv_vec_arg(a), tcgv_vec_arg(b), SINAPIS_BLEND_AVG);
+        if (op == SINAPIS_NEON_HSUB) {
+            /* a - ceil((a + b) / 2) = floor((a - b) / 2).
+             * The common sign bias cancels in the subtraction. */
+            tcg_gen_sub_vec(esz, d, a, d);
+        } else if (mask) {
+            tcg_gen_xor_vec(esz, d, d, mask);
+        }
+        return;
+    }
+
+    /* Shift the XOR once. Arithmetic shift accounts for the sign bit
+     * directly when the two inputs have opposite signs. */
+    tcg_gen_xor_vec(esz, d, a, b);
+    if (sign) {
+        tcg_gen_sari_vec(esz, d, d, 1);
+    } else {
+        tcg_gen_shri_vec(esz, d, d, 1);
+    }
+    if (op == SINAPIS_NEON_HSUB) {
+        /* a - b = (a ^ b) - 2 * (~a & b). */
+        tcg_gen_andc_vec(esz, a, b, a);
+        tcg_gen_sub_vec(esz, d, d, a);
+    } else if (op == SINAPIS_NEON_RHADD) {
+        tcg_gen_or_vec(esz, a, a, b);
+        tcg_gen_sub_vec(esz, d, a, d);
+    } else {
+        tcg_gen_and_vec(esz, a, a, b);
+        tcg_gen_add_vec(esz, d, a, d);
+    }
+}
+
 void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
                          unsigned esz, bool sign, bool q)
 {
@@ -55,9 +106,14 @@ void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
 
     tcg_debug_assert(esz <= MO_32);
     if (rn == rm) {
-        /* Accumulating a zero difference preserves the active lanes. */
-        if (op == SINAPIS_NEON_ABD) {
+        /* ABA preserves the active lanes when the difference is zero. */
+        if (op == SINAPIS_NEON_ABD || op == SINAPIS_NEON_HSUB) {
             tcg_gen_st_vec(tcg_constant_vec(type, esz, 0), tcg_env, rd);
+        } else if (op != SINAPIS_NEON_ABA && rd != rn) {
+            d = tcg_temp_new_vec(type);
+            tcg_gen_ld_vec(d, tcg_env, rn);
+            tcg_gen_st_vec(d, tcg_env, rd);
+            tcg_temp_free_vec(d);
         }
         return;
     }
@@ -67,13 +123,17 @@ void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
     d = tcg_temp_new_vec(type);
     tcg_gen_ld_vec(a, tcg_env, rn);
     tcg_gen_ld_vec(b, tcg_env, rm);
-    neon_abd(esz, d, a, b, sign);
-    if (op == SINAPIS_NEON_ABA) {
-        /* Reuse the original source when it is also the accumulator. */
-        if (rd != rn && rd != rm) {
-            tcg_gen_ld_vec(a, tcg_env, rd);
+    if (op == SINAPIS_NEON_ABD || op == SINAPIS_NEON_ABA) {
+        neon_abd(esz, d, a, b, sign);
+        if (op == SINAPIS_NEON_ABA) {
+            /* Reuse the original source when it is also the accumulator. */
+            if (rd != rn && rd != rm) {
+                tcg_gen_ld_vec(a, tcg_env, rd);
+            }
+            tcg_gen_add_vec(esz, d, d, rd == rm ? b : a);
         }
-        tcg_gen_add_vec(esz, d, d, rd == rm ? b : a);
+    } else {
+        neon_halve(op, esz, sign, d, a, b);
     }
     tcg_gen_st_vec(d, tcg_env, rd);
     tcg_temp_free_vec(d);
@@ -133,23 +193,6 @@ void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
     tcg_gen_stl_vec(v, tcg_env, rd, TCG_TYPE_V64);
     tcg_temp_free_vec(t);
     tcg_temp_free_vec(v);
-}
-
-void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q)
-{
-    TCGType type = q ? TCG_TYPE_V128 : TCG_TYPE_V64;
-    TCGv_vec a = tcg_temp_new_vec(type);
-    TCGv_vec b = tcg_temp_new_vec(type);
-
-    tcg_debug_assert(esz <= MO_16);
-    tcg_gen_ld_vec(a, tcg_env, rn);
-    tcg_gen_ld_vec(b, tcg_env, rm);
-    /* PAVG uses a widened unsigned sum, including the rounding bit. */
-    vec_gen_4(INDEX_op_x86_blend_vec, type, esz, tcgv_vec_arg(a),
-              tcgv_vec_arg(a), tcgv_vec_arg(b), SINAPIS_BLEND_AVG);
-    tcg_gen_st_vec(a, tcg_env, rd);
-    tcg_temp_free_vec(b);
-    tcg_temp_free_vec(a);
 }
 
 static void neon_reverse_lanes(TCGv_vec v, unsigned block, unsigned esz)
