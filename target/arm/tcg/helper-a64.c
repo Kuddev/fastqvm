@@ -37,9 +37,14 @@
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "fpu/softfloat.h"
-#include <zlib.h> /* for crc32 */
 #include "vec_internal.h"
 #include "WKdm.h"
+
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#include "host/cpuinfo.h"
+#include "qemu/cpuid.h"
+#include <nmmintrin.h>
+#endif
 
 #if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
 #include "sinapis-pixels.c.inc"
@@ -407,26 +412,98 @@ AH_MINMAX_HELPER(vfp_ah_maxd, float64, float64, max)
 AH_MINMAX_HELPER(sme2_ah_fmax_b16, bfloat16, bfloat16, max)
 AH_MINMAX_HELPER(sme2_ah_fmin_b16, bfloat16, bfloat16, min)
 
-/* 64-bit versions of the CRC helpers. Note that although the operation
- * (and the prototypes of crc32c() and crc32() mean that only the bottom
- * 32 bits of the accumulator and result are used, we pass and return
- * uint64_t for convenience of the generated code. Unlike the 32-bit
- * instruction set versions, val may genuinely have 64 bits of data in it.
- * The upper bytes of val (above the number specified by 'bytes') must have
- * been zeroed out by the caller.
+/*
+ * Slice k is the reflected IEEE CRC of one byte followed by k zero bytes.
+ * Build the tables before any vCPU starts, outside the instruction path.
  */
+static uint32_t crc32_slice[8][256];
+
+static void __attribute__((constructor)) crc32_init_slices(void)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        uint32_t c = i;
+
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        }
+        crc32_slice[0][i] = c;
+    }
+    for (int k = 1; k < 8; k++) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = crc32_slice[k - 1][i];
+
+            crc32_slice[k][i] = (c >> 8) ^ crc32_slice[0][c & 0xff];
+        }
+    }
+}
+
+static inline uint32_t crc32_word(uint32_t x, int k)
+{
+    return crc32_slice[k + 3][x & 0xff] ^
+           crc32_slice[k + 2][(x >> 8) & 0xff] ^
+           crc32_slice[k + 1][(x >> 16) & 0xff] ^
+           crc32_slice[k][x >> 24];
+}
+
+/* A64 passes X registers, but both the input and output CRC are 32 bits. */
 uint64_t HELPER(crc32_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
-    uint8_t buf[8];
+    uint32_t crc = acc;
+    uint32_t x = crc ^ val;
 
-    stq_le_p(buf, val);
-
-    /* zlib crc32 converts the accumulator and output to one's complement.  */
-    return crc32(acc ^ 0xffffffff, buf, bytes) ^ 0xffffffff;
+    switch (bytes) {
+    case 1:
+        return (crc >> 8) ^ crc32_slice[0][x & 0xff];
+    case 2:
+        return (crc >> 16) ^ crc32_slice[1][x & 0xff] ^
+               crc32_slice[0][(x >> 8) & 0xff];
+    case 4:
+        return crc32_word(x, 0);
+    case 8:
+        return crc32_word(x, 4) ^ crc32_word(val >> 32, 0);
+    default:
+        g_assert_not_reached();
+    }
 }
+
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+static bool have_crc32c;
+
+static void __attribute__((constructor)) crc32c_init_x86(void)
+{
+    unsigned a, b, c, d;
+
+    /* QEMU tracks SSE4.1 but not SSE4.2. Check the latter independently. */
+    have_crc32c = (cpuinfo_init() & CPUINFO_SSE41) &&
+                  __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_2);
+}
+
+__attribute__((target("sse4.2")))
+static uint64_t crc32c_x86(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    /* Both ISAs use the raw Castagnoli accumulator, without complements. */
+    switch (bytes) {
+    case 1:
+        return _mm_crc32_u8(crc, val);
+    case 2:
+        return _mm_crc32_u16(crc, val);
+    case 4:
+        return _mm_crc32_u32(crc, val);
+    case 8:
+        return _mm_crc32_u64(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#endif
 
 uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+    if (likely(have_crc32c)) {
+        return crc32c_x86(acc, val, bytes);
+    }
+#endif
     uint8_t buf[8];
 
     stq_le_p(buf, val);
@@ -636,7 +713,8 @@ static void cpsr_write_from_spsr_elx(CPUARMState *env,
     cpsr_write(env, val, mask, CPSRWriteRaw);
 }
 
-void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+G_GNUC_NO_INLINE
+static void exception_return_slow(CPUARMState *env, uint64_t new_pc)
 {
     ARMCPU *cpu = env_archcpu(env);
     int cur_el = arm_current_el(env);
@@ -814,6 +892,62 @@ illegal_return:
                   "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
 }
 
+void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+    uint32_t spsr = env->banked_spsr[aarch64_banked_spsr_index(1)];
+    uint32_t mode = spsr & (PSTATE_M | PSTATE_nRW | PSTATE_IL);
+    int new_el, tbii;
+
+    /*
+     * With EL1 the highest EL, EL1 is A64 and HCR_EL2 is ineffective.
+     * Leave both guarded returns and GL0 changes (including the shared
+     * EL0 TLB flush) to the full path. Check before changing either SP.
+     */
+    if (unlikely(cpu_isar_feature(aa64_rme, cpu) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 !QLIST_EMPTY(&cpu->pre_el_change_hooks) ||
+                 !QLIST_EMPTY(&cpu->el_change_hooks) ||
+                 !is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 (env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                   BIT_ULL(ARM_FEATURE_EL2) |
+                                   BIT_ULL(ARM_FEATURE_EL3))) ||
+                 arm_current_el(env) != 1 ||
+                 (mode != PSTATE_MODE_EL0t && mode != PSTATE_MODE_EL1t &&
+                  mode != PSTATE_MODE_EL1h) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 /* MDSCR_EL1.{SS,KDE,MDE} */
+                 (env->cp15.mdscr_el1 & (BIT(0) | BIT(13) | BIT(15))) ||
+                 cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
+                 !QTAILQ_EMPTY(&cs->watchpoints) ||
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR))) {
+        exception_return_slow(env, new_pc);
+        return;
+    }
+
+    new_el = mode >> 2;
+    env->sp_el[env->pstate & PSTATE_SP] = env->xregs[31];
+    arm_clear_exclusive(env);
+    pstate_write(env, spsr & aarch64_pstate_valid_mask(&cpu->isar));
+    /* As in the full path, clear SS after populating the NZCV cache. */
+    env->pstate &= ~PSTATE_SS;
+    env->xregs[31] = env->sp_el[mode & PSTATE_SP];
+    helper_rebuild_hflags_a64(env, new_el);
+
+    /* Both targets use the two-range EL1 translation regime. */
+    tbii = EX_TBFLAG_A64(env->hflags, TBII);
+    if ((tbii >> extract64(new_pc, 55, 1)) & 1) {
+        new_pc = sextract64(new_pc, 0, 56);
+    }
+    env->pc = new_pc;
+}
+
 void HELPER(gexit)(CPUARMState *env)
 {
     int cur_el = arm_current_el(env);
@@ -909,10 +1043,10 @@ void HELPER(gexit)(CPUARMState *env)
     return;
 }
 
-void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+static inline QEMU_ALWAYS_INLINE void dc_zva_block(CPUARMState *env,
+                                                  uint64_t vaddr_in,
+                                                  int blocklen, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
-
     /*
      * Implement DC ZVA, which zeroes a fixed-length block of memory.
      * Note that we do not implement the (architecturally mandated)
@@ -920,7 +1054,6 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
      * (which matches the usual QEMU behaviour of not implementing either
      * alignment faults or any memory attribute handling).
      */
-    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
     uint64_t vaddr = vaddr_in & ~(blocklen - 1);
     int mmu_idx = arm_env_mmu_index(env);
     void *mem;
@@ -953,6 +1086,19 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
     }
 
     memset(mem, 0, blocklen);
+}
+
+void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+{
+    uintptr_t ra = GETPC();
+    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
+
+    /* Specialize alignment and RAM stores for a 64-byte cache line. */
+    if (likely(blocklen == 64)) {
+        dc_zva_block(env, vaddr_in, 64, ra);
+    } else {
+        dc_zva_block(env, vaddr_in, blocklen, ra);
+    }
 }
 
 void HELPER(unaligned_access)(CPUARMState *env, uint64_t addr,

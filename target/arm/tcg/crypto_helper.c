@@ -172,8 +172,66 @@ static uint32_t maj(uint32_t x, uint32_t y, uint32_t z)
     return (x & y) | ((x | y) & z);
 }
 
+#ifdef __x86_64__
+/*
+ * CPUINFO_SHA256 covers both SHA-1 and SHA-256 on x86. SHA1RNDS4
+ * numbers words from the high end, adds K itself and expects E in
+ * the first message word. Arm supplies W + K and a separate E.
+ * Cancel the immediate's K even for SHA1P in the last 20 rounds.
+ */
+#define SHA1_ROUNDS_X86(NAME, IMM, K)                                       \
+__attribute__((target("sha,ssse3")))                                        \
+static void NAME(void *vd, const void *vn, const void *vm, uint32_t desc)   \
+{                                                                           \
+    __m128i d = _mm_loadu_si128(vd);                                        \
+    __m128i e = _mm_cvtsi32_si128(*(const uint32_t *)vn);                   \
+    __m128i wk = _mm_loadu_si128(vm);                                       \
+                                                                            \
+    wk = _mm_sub_epi32(_mm_add_epi32(wk, e), _mm_set1_epi32(K));            \
+    d = _mm_sha1rnds4_epu32(_mm_shuffle_epi32(d, 0x1b),                     \
+                            _mm_shuffle_epi32(wk, 0x1b), IMM);              \
+    _mm_storeu_si128(vd, _mm_shuffle_epi32(d, 0x1b));                       \
+    clear_tail_16(vd, desc);                                                \
+}
+
+SHA1_ROUNDS_X86(sha1c_x86, 0, 0x5a827999)
+SHA1_ROUNDS_X86(sha1p_x86, 1, 0x6ed9eba1)
+SHA1_ROUNDS_X86(sha1m_x86, 2, 0x8f1bbcdc)
+#undef SHA1_ROUNDS_X86
+
+__attribute__((target("sha,ssse3")))
+static void sha1su0_x86(void *vd, const void *vn, const void *vm, uint32_t desc)
+{
+    __m128i d = _mm_shuffle_epi32(_mm_loadu_si128(vd), 0x1b);
+    __m128i n = _mm_shuffle_epi32(_mm_loadu_si128(vn), 0x1b);
+    __m128i m = _mm_loadu_si128(vm);
+
+    /* SHA1MSG1 accounts for W[t-16] and W[t-14]. Arm also XORs W[t-8]. */
+    d = _mm_shuffle_epi32(_mm_sha1msg1_epu32(d, n), 0x1b);
+    _mm_storeu_si128(vd, _mm_xor_si128(d, m));
+    clear_tail_16(vd, desc);
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha1su1_x86(void *vd, const void *vm, uint32_t desc)
+{
+    __m128i d = _mm_shuffle_epi32(_mm_loadu_si128(vd), 0x1b);
+    __m128i m = _mm_shuffle_epi32(_mm_loadu_si128(vm), 0x1b);
+
+    d = _mm_sha1msg2_epu32(d, m);
+    _mm_storeu_si128(vd, _mm_shuffle_epi32(d, 0x1b));
+    clear_tail_16(vd, desc);
+}
+#endif
+
 void HELPER(crypto_sha1su0)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha1su0_x86(vd, vn, vm, desc);
+        return;
+    }
+#endif
     uint64_t *d = vd, *n = vn, *m = vm;
     uint64_t d0, d1;
 
@@ -219,6 +277,12 @@ static uint32_t do_sha1c(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1c)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha1c_x86(vd, vn, vm, desc);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1c);
 }
 
@@ -229,6 +293,12 @@ static uint32_t do_sha1p(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1p)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha1p_x86(vd, vn, vm, desc);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1p);
 }
 
@@ -239,6 +309,12 @@ static uint32_t do_sha1m(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1m)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha1m_x86(vd, vn, vm, desc);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1m);
 }
 
@@ -259,6 +335,12 @@ void HELPER(crypto_sha1h)(void *vd, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha1su1)(void *vd, void *vm, uint32_t desc)
 {
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha1su1_x86(vd, vm, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rm = vm;
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
@@ -305,7 +387,8 @@ static uint32_t s1(uint32_t x)
  * Pack the two ARM halves in high-to-low x86 word order. Read every
  * input before writing the result, including when vd aliases vm. */
 __attribute__((target("sha,ssse3")))
-static void sha256_rounds_x86(void *vd, const void *vn, const void *vm, bool h2)
+static inline void QEMU_ALWAYS_INLINE
+sha256_rounds_x86(void *vd, const void *vn, const void *vm, bool h2)
 {
     __m128i abcd = _mm_loadu_si128(h2 ? vn : vd);
     __m128i efgh = _mm_loadu_si128(h2 ? vd : vn);
@@ -327,16 +410,33 @@ static void sha256_rounds_x86(void *vd, const void *vn, const void *vm, bool h2)
 }
 
 __attribute__((target("sha,ssse3")))
-static void sha256_su0_x86(void *vd, const void *vm)
+static void sha256h_x86(void *vd, const void *vn, const void *vm, uint32_t desc)
+{
+    sha256_rounds_x86(vd, vn, vm, false);
+    clear_tail_16(vd, desc);
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha256h2_x86(void *vd, const void *vn, const void *vm,
+                         uint32_t desc)
+{
+    sha256_rounds_x86(vd, vn, vm, true);
+    clear_tail_16(vd, desc);
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha256su0_x86(void *vd, const void *vm, uint32_t desc)
 {
     __m128i d = _mm_loadu_si128(vd);
     __m128i m = _mm_loadu_si128(vm);
 
     _mm_storeu_si128(vd, _mm_sha256msg1_epu32(d, m));
+    clear_tail_16(vd, desc);
 }
 
 __attribute__((target("sha,ssse3")))
-static void sha256_su1_x86(void *vd, const void *vn, const void *vm)
+static void sha256su1_x86(void *vd, const void *vn, const void *vm,
+                          uint32_t desc)
 {
     __m128i d = _mm_loadu_si128(vd);
     __m128i n = _mm_loadu_si128(vn);
@@ -344,15 +444,15 @@ static void sha256_su1_x86(void *vd, const void *vn, const void *vm)
 
     d = _mm_add_epi32(d, _mm_alignr_epi8(m, n, 4));
     _mm_storeu_si128(vd, _mm_sha256msg2_epu32(d, m));
+    clear_tail_16(vd, desc);
 }
 #endif
 
 void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 {
 #ifdef __x86_64__
-    if (cpuinfo & CPUINFO_SHA256) {
-        sha256_rounds_x86(vd, vn, vm, false);
-        clear_tail_16(vd, desc);
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha256h_x86(vd, vn, vm, desc);
         return;
     }
 #endif
@@ -392,9 +492,8 @@ void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
 {
 #ifdef __x86_64__
-    if (cpuinfo & CPUINFO_SHA256) {
-        sha256_rounds_x86(vd, vn, vm, true);
-        clear_tail_16(vd, desc);
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha256h2_x86(vd, vn, vm, desc);
         return;
     }
 #endif
@@ -426,9 +525,8 @@ void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
 void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 {
 #ifdef __x86_64__
-    if (cpuinfo & CPUINFO_SHA256) {
-        sha256_su0_x86(vd, vm);
-        clear_tail_16(vd, desc);
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha256su0_x86(vd, vm, desc);
         return;
     }
 #endif
@@ -451,9 +549,8 @@ void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
 {
 #ifdef __x86_64__
-    if (cpuinfo & CPUINFO_SHA256) {
-        sha256_su1_x86(vd, vn, vm);
-        clear_tail_16(vd, desc);
+    if (likely(cpuinfo & CPUINFO_SHA256)) {
+        sha256su1_x86(vd, vn, vm, desc);
         return;
     }
 #endif

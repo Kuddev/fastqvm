@@ -8936,6 +8936,140 @@ static bool syndrome_is_sync_extabt(uint32_t syndrome)
     }
 }
 
+static inline QEMU_ALWAYS_INLINE
+void aarch64_exception_pstate(ARMCPU *cpu, unsigned int new_el,
+                              uint32_t old_mode)
+{
+    CPUARMState *env = &cpu->env;
+    unsigned int new_mode = aarch64_pstate_mode(new_el, true);
+
+    if (cpu_isar_feature(aa64_pan, cpu)) {
+        /* The value of PSTATE.PAN is normally preserved, except when ... */
+        new_mode |= old_mode & PSTATE_PAN;
+        switch (new_el) {
+        case 2:
+            /* ... the target is EL2 with HCR_EL2.{E2H,TGE} == '11' ...  */
+            if ((arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE))
+                != (HCR_E2H | HCR_TGE)) {
+                break;
+            }
+            /* fall through */
+        case 1:
+            /* ... the target is EL1 ... */
+            /* ... and SCTLR_ELx.SPAN == 0, then set to 1.  */
+            if ((env->cp15.sctlr_el[new_el] & SCTLR_SPAN) == 0) {
+                new_mode |= PSTATE_PAN;
+            }
+            break;
+        }
+    }
+    if (cpu_isar_feature(aa64_mte, cpu)) {
+        new_mode |= PSTATE_TCO;
+    }
+
+    if (cpu_isar_feature(aa64_ssbs, cpu)) {
+        if (env->cp15.sctlr_el[new_el] & SCTLR_DSSBS_64) {
+            new_mode |= PSTATE_SSBS;
+        } else {
+            new_mode &= ~PSTATE_SSBS;
+        }
+    }
+
+    if (cpu_isar_feature(aa64_nmi, cpu)) {
+        if (!(env->cp15.sctlr_el[new_el] & SCTLR_SPINTMASK)) {
+            new_mode |= PSTATE_ALLINT;
+        } else {
+            new_mode &= ~PSTATE_ALLINT;
+        }
+    }
+
+    pstate_write(env, PSTATE_DAIF | new_mode);
+}
+
+/*
+ * Ordinary A64 entry at the highest implemented EL. Only accept exceptions
+ * which need neither PSCI/semihosting nor syndrome conversion. In particular,
+ * GENTER and GXF_ABORT can select GL1 even from an unguarded source.
+ */
+static bool arm_cpu_do_interrupt_el1(ARMCPU *cpu)
+{
+    CPUState *cs = &cpu->parent_obj;
+    CPUARMState *env = &cpu->env;
+    uint32_t ec = syn_get_ec(env->exception.syndrome);
+    unsigned int cur_el, offset;
+    uint32_t old_mode;
+    vaddr addr;
+
+    /* Also exclude a guarded destination: SP selection can change at entry. */
+    if (unlikely(!is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 arm_feature(env, ARM_FEATURE_EL2) ||
+                 arm_feature(env, ARM_FEATURE_EL3) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu))) {
+        return false;
+    }
+
+    cur_el = arm_current_el(env);
+    if (unlikely(cur_el > 1)) {
+        return false;
+    }
+    switch (cs->exception_index) {
+    case EXCP_SWI:
+        if (unlikely(ec != EC_AA64_SVC)) {
+            return false;
+        }
+        offset = 0;
+        break;
+    case EXCP_PREFETCH_ABORT:
+    case EXCP_DATA_ABORT:
+        if (unlikely(ec != EC_INSNABORT && ec != EC_INSNABORT_SAME_EL &&
+                     ec != EC_DATAABORT && ec != EC_DATAABORT_SAME_EL)) {
+            return false;
+        }
+        offset = 0;
+        break;
+    case EXCP_IRQ:
+        offset = 0x80;
+        break;
+    case EXCP_FIQ:
+        offset = 0x100;
+        break;
+    default:
+        return false;
+    }
+
+    assert(bql_locked());
+    old_mode = pstate_read(env);
+    addr = env->cp15.vbar_el[1] + offset;
+    if (cur_el == 0) {
+        addr += 0x400;
+    } else if (old_mode & PSTATE_SP) {
+        addr += 0x200;
+    }
+
+    if (offset == 0) {
+        if (cs->exception_index != EXCP_SWI) {
+            env->cp15.far_el[1] = env->exception.vaddress;
+        }
+        env->cp15.esr_el[1] = env->exception.syndrome;
+    }
+    env->sp_el[(env->pstate & PSTATE_SP) ? cur_el : 0] = env->xregs[31];
+    env->elr_el[1] = env->pc;
+    env->banked_spsr[aarch64_banked_spsr_index(1)] = old_mode;
+    aarch64_exception_pstate(cpu, 1, old_mode);
+    env->xregs[31] = env->sp_el[1];
+    helper_rebuild_hflags_a64(env, 1);
+    env->pc = addr;
+    return true;
+}
+
 /* Handle exception entry to a target EL which is using AArch64 */
 static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
 {
@@ -8944,7 +9078,6 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     unsigned int new_el = env->exception.target_el;
     vaddr addr = env->cp15.vbar_el[new_el];
     bool genter = false;
-    unsigned int new_mode = aarch64_pstate_mode(new_el, true);
     unsigned int old_mode;
     unsigned int cur_el = arm_current_el(env);
     int rt;
@@ -9289,47 +9422,7 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                     env->elr_el[new_el]);
     }
 
-    if (cpu_isar_feature(aa64_pan, cpu)) {
-        /* The value of PSTATE.PAN is normally preserved, except when ... */
-        new_mode |= old_mode & PSTATE_PAN;
-        switch (new_el) {
-        case 2:
-            /* ... the target is EL2 with HCR_EL2.{E2H,TGE} == '11' ...  */
-            if ((arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE))
-                != (HCR_E2H | HCR_TGE)) {
-                break;
-            }
-            /* fall through */
-        case 1:
-            /* ... the target is EL1 ... */
-            /* ... and SCTLR_ELx.SPAN == 0, then set to 1.  */
-            if ((env->cp15.sctlr_el[new_el] & SCTLR_SPAN) == 0) {
-                new_mode |= PSTATE_PAN;
-            }
-            break;
-        }
-    }
-    if (cpu_isar_feature(aa64_mte, cpu)) {
-        new_mode |= PSTATE_TCO;
-    }
-
-    if (cpu_isar_feature(aa64_ssbs, cpu)) {
-        if (env->cp15.sctlr_el[new_el] & SCTLR_DSSBS_64) {
-            new_mode |= PSTATE_SSBS;
-        } else {
-            new_mode &= ~PSTATE_SSBS;
-        }
-    }
-
-    if (cpu_isar_feature(aa64_nmi, cpu)) {
-        if (!(env->cp15.sctlr_el[new_el] & SCTLR_SPINTMASK)) {
-            new_mode |= PSTATE_ALLINT;
-        } else {
-            new_mode &= ~PSTATE_ALLINT;
-        }
-    }
-
-    pstate_write(env, PSTATE_DAIF | new_mode);
+    aarch64_exception_pstate(cpu, new_el, old_mode);
     env->gxf.gxf_status_el[new_el] |= genter;
     env->aarch64 = true;
     aarch64_restore_sp(env, new_el);
@@ -9429,6 +9522,12 @@ void arm_cpu_do_interrupt(CPUState *cs)
 
     assert(!arm_feature(env, ARM_FEATURE_M));
 
+    if (likely(tcg_enabled() && new_el == 1 &&
+               !qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR) &&
+               arm_cpu_do_interrupt_el1(cpu))) {
+        goto done;
+    }
+
     arm_log_exception(cs);
     qemu_log_mask(CPU_LOG_INT, "...from EL%d to EL%d\n", arm_current_el(env),
                   new_el);
@@ -9475,6 +9574,7 @@ void arm_cpu_do_interrupt(CPUState *cs)
 
     arm_call_el_change_hook(cpu);
 
+done:
     if (!kvm_enabled()) {
         cpu_set_interrupt(cs, CPU_INTERRUPT_EXITTB);
     }
