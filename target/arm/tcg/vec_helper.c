@@ -3181,28 +3181,55 @@ DO_MUL_HIGH(gvec_umulh_s, uint32_t, uint64_t, 32, false)
 
 #undef DO_MUL_HIGH
 
+/*
+ * Neither NEON nor AVX2 has a packed 64x64 multiply high. Unroll the
+ * common lengths so the compiler can issue independent native products.
+ */
+static inline uint64_t mul_high_lane_d(uint64_t n, uint64_t m, bool sign)
+{
+    uint64_t lo, hi;
+
+    if (sign) {
+        muls64(&lo, &hi, n, m);
+    } else {
+        mulu64(&lo, &hi, n, m);
+    }
+    return hi;
+}
+
+static inline void QEMU_ALWAYS_INLINE
+mul_high_d(void *vd, void *vn, void *vm, uint32_t desc, bool sign)
+{
+    uint64_t *d = vd, *n = vn, *m = vm;
+    intptr_t size;
+
+    if (likely(desc == (2 << SIMD_OPRSZ_SHIFT) + 1)) {
+        uint64_t a = mul_high_lane_d(n[0], m[0], sign);
+        uint64_t b = mul_high_lane_d(n[1], m[1], sign);
+
+        d[0] = a;
+        d[1] = b;
+        return;
+    }
+    if (desc == (2 << SIMD_OPRSZ_SHIFT)) {
+        d[0] = mul_high_lane_d(n[0], m[0], sign);
+        return;
+    }
+    size = simd_oprsz(desc);
+    for (intptr_t i = 0; i < size / 8; ++i) {
+        d[i] = mul_high_lane_d(n[i], m[i], sign);
+    }
+    clear_tail(vd, size, simd_maxsz(desc));
+}
+
 void HELPER(gvec_smulh_d)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    uint64_t *d = vd, *n = vn, *m = vm;
-    uint64_t discard;
-
-    for (i = 0; i < opr_sz / 8; ++i) {
-        muls64(&discard, &d[i], n[i], m[i]);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+    mul_high_d(vd, vn, vm, desc, true);
 }
 
 void HELPER(gvec_umulh_d)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    uint64_t *d = vd, *n = vn, *m = vm;
-    uint64_t discard;
-
-    for (i = 0; i < opr_sz / 8; ++i) {
-        mulu64(&discard, &d[i], n[i], m[i]);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+    mul_high_d(vd, vn, vm, desc, false);
 }
 
 void HELPER(gvec_xar_d)(void *vd, void *vn, void *vm, uint32_t desc)
