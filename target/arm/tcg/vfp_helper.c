@@ -293,11 +293,40 @@ VFP_BINOP(add)
 VFP_BINOP(sub)
 VFP_BINOP(mul)
 VFP_BINOP(div)
-VFP_BINOP(min)
-VFP_BINOP(max)
-VFP_BINOP(minnum)
-VFP_BINOP(maxnum)
 #undef VFP_BINOP
+
+/*
+ * For negative values complement the magnitude but retain the sign bit.
+ * Signed integer order then puts -0 immediately below +0, as required for
+ * both min/max and minnum/maxnum. Let softfloat handle NaNs and flushing.
+ */
+#define VFP_MINMAX(NAME, P, TYPE, SIZE, OP)                             \
+TYPE VFP_HELPER(NAME, P)(TYPE x, TYPE y, float_status *fpst)            \
+{                                                                       \
+    float##SIZE a = x, b = y;                                           \
+                                                                        \
+    if (likely((float##SIZE##_is_normal(a) || float##SIZE##_is_zero(a)) && \
+               (float##SIZE##_is_normal(b) || float##SIZE##_is_zero(b)))) { \
+        int##SIZE##_t ax = a, bx = b;                                   \
+                                                                        \
+        ax ^= ax < 0 ? INT##SIZE##_MAX : 0;                             \
+        bx ^= bx < 0 ? INT##SIZE##_MAX : 0;                             \
+        return ax OP bx ? a : b;                                        \
+    }                                                                   \
+    return float##SIZE##_##NAME(a, b, fpst);                            \
+}
+
+#define VFP_MINMAX_ALL(NAME, OP)             \
+    VFP_MINMAX(NAME, h, dh_ctype_f16, 16, OP) \
+    VFP_MINMAX(NAME, s, float32, 32, OP)      \
+    VFP_MINMAX(NAME, d, float64, 64, OP)
+
+VFP_MINMAX_ALL(min, <)
+VFP_MINMAX_ALL(max, >)
+VFP_MINMAX_ALL(minnum, <)
+VFP_MINMAX_ALL(maxnum, >)
+#undef VFP_MINMAX_ALL
+#undef VFP_MINMAX
 
 dh_ctype_f16 VFP_HELPER(sqrt, h)(dh_ctype_f16 a, float_status *fpst)
 {

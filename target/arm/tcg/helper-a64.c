@@ -163,35 +163,36 @@ static inline uint32_t float_rel_to_flags(int res)
     return flags;
 }
 
-uint64_t HELPER(vfp_cmph_a64)(uint32_t x, uint32_t y, float_status *fp_status)
-{
-    return float_rel_to_flags(float16_compare_quiet(x, y, fp_status));
+/*
+ * For normals and zero the magnitude bits are already ordered. Negate
+ * negative magnitudes to reverse their order and map both zeros to 0.
+ * Softfloat handles unordered inputs and denormal exception flags.
+ */
+#define A64_FCMP(NAME, TYPE, SIZE, CMP)                                 \
+uint64_t HELPER(NAME)(TYPE x, TYPE y, float_status *fpst)               \
+{                                                                       \
+    float##SIZE a = x, b = y;                                           \
+                                                                        \
+    if (likely((float##SIZE##_is_normal(a) || float##SIZE##_is_zero(a)) && \
+               (float##SIZE##_is_normal(b) || float##SIZE##_is_zero(b)))) { \
+        int##SIZE##_t ax = float##SIZE##_abs(a);                        \
+        int##SIZE##_t bx = float##SIZE##_abs(b);                        \
+                                                                        \
+        ax = float##SIZE##_is_neg(a) ? -ax : ax;                        \
+        bx = float##SIZE##_is_neg(b) ? -bx : bx;                        \
+        return ax == bx ? PSTATE_Z | PSTATE_C                           \
+                        : ax < bx ? PSTATE_N : PSTATE_C;                \
+    }                                                                   \
+    return float_rel_to_flags(float##SIZE##_##CMP(a, b, fpst));         \
 }
 
-uint64_t HELPER(vfp_cmpeh_a64)(uint32_t x, uint32_t y, float_status *fp_status)
-{
-    return float_rel_to_flags(float16_compare(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmps_a64)(float32 x, float32 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float32_compare_quiet(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmpes_a64)(float32 x, float32 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float32_compare(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmpd_a64)(float64 x, float64 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float64_compare_quiet(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmped_a64)(float64 x, float64 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float64_compare(x, y, fp_status));
-}
+A64_FCMP(vfp_cmph_a64, uint32_t, 16, compare_quiet)
+A64_FCMP(vfp_cmpeh_a64, uint32_t, 16, compare)
+A64_FCMP(vfp_cmps_a64, float32, 32, compare_quiet)
+A64_FCMP(vfp_cmpes_a64, float32, 32, compare)
+A64_FCMP(vfp_cmpd_a64, float64, 64, compare_quiet)
+A64_FCMP(vfp_cmped_a64, float64, 64, compare)
+#undef A64_FCMP
 
 float32 HELPER(vfp_mulxs)(float32 a, float32 b, float_status *fpst)
 {
