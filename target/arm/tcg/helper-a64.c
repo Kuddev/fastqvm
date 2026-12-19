@@ -244,46 +244,40 @@ uint64_t HELPER(neon_cgt_f64)(float64 a, float64 b, float_status *fpst)
  * multiply-add-and-halve.
  * The FPCR.AH == 1 versions need to avoid flipping the sign of NaN.
  */
-#define DO_RECPS(NAME, CTYPE, FLOATTYPE, CHSFN)                         \
+#define DO_RECIP_STEP(NAME, CTYPE, FLOATTYPE, CHSFN, SQRT)             \
     CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
     {                                                                   \
-        a = FLOATTYPE ## _squash_input_denormal(a, fpst);               \
-        b = FLOATTYPE ## _squash_input_denormal(b, fpst);               \
-        a = FLOATTYPE ## _ ## CHSFN(a);                                 \
-        if ((FLOATTYPE ## _is_infinity(a) && FLOATTYPE ## _is_zero(b)) || \
-            (FLOATTYPE ## _is_infinity(b) && FLOATTYPE ## _is_zero(a))) { \
-            return FLOATTYPE ## _two;                                   \
+        /* Only exponent zero can need flushing or produce 0 * Inf. */  \
+        if (unlikely(FLOATTYPE##_is_zero_or_denormal(a) ||              \
+                     FLOATTYPE##_is_zero_or_denormal(b))) {             \
+            a = FLOATTYPE##_squash_input_denormal(a, fpst);             \
+            b = FLOATTYPE##_squash_input_denormal(b, fpst);             \
+            if ((FLOATTYPE##_is_infinity(a) && FLOATTYPE##_is_zero(b)) || \
+                (FLOATTYPE##_is_infinity(b) && FLOATTYPE##_is_zero(a))) { \
+                return SQRT ? FLOATTYPE##_one_point_five : FLOATTYPE##_two; \
+            }                                                           \
         }                                                               \
-        return FLOATTYPE ## _muladd(a, b, FLOATTYPE ## _two, 0, fpst);  \
+        a = FLOATTYPE##_##CHSFN(a);                                     \
+        if (SQRT) {                                                     \
+            return FLOATTYPE##_muladd_scalbn(a, b, FLOATTYPE##_three,   \
+                                             -1, 0, fpst);              \
+        }                                                               \
+        return FLOATTYPE##_muladd(a, b, FLOATTYPE##_two, 0, fpst);      \
     }
 
-DO_RECPS(recpsf_f16, uint32_t, float16, chs)
-DO_RECPS(recpsf_f32, float32, float32, chs)
-DO_RECPS(recpsf_f64, float64, float64, chs)
-DO_RECPS(recpsf_ah_f16, uint32_t, float16, ah_chs)
-DO_RECPS(recpsf_ah_f32, float32, float32, ah_chs)
-DO_RECPS(recpsf_ah_f64, float64, float64, ah_chs)
-
-#define DO_RSQRTSF(NAME, CTYPE, FLOATTYPE, CHSFN)                       \
-    CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
-    {                                                                   \
-        a = FLOATTYPE ## _squash_input_denormal(a, fpst);               \
-        b = FLOATTYPE ## _squash_input_denormal(b, fpst);               \
-        a = FLOATTYPE ## _ ## CHSFN(a);                                 \
-        if ((FLOATTYPE ## _is_infinity(a) && FLOATTYPE ## _is_zero(b)) || \
-            (FLOATTYPE ## _is_infinity(b) && FLOATTYPE ## _is_zero(a))) { \
-            return FLOATTYPE ## _one_point_five;                        \
-        }                                                               \
-        return FLOATTYPE ## _muladd_scalbn(a, b, FLOATTYPE ## _three,   \
-                                           -1, 0, fpst);                \
-    }                                                                   \
-
-DO_RSQRTSF(rsqrtsf_f16, uint32_t, float16, chs)
-DO_RSQRTSF(rsqrtsf_f32, float32, float32, chs)
-DO_RSQRTSF(rsqrtsf_f64, float64, float64, chs)
-DO_RSQRTSF(rsqrtsf_ah_f16, uint32_t, float16, ah_chs)
-DO_RSQRTSF(rsqrtsf_ah_f32, float32, float32, ah_chs)
-DO_RSQRTSF(rsqrtsf_ah_f64, float64, float64, ah_chs)
+DO_RECIP_STEP(recpsf_f16, uint32_t, float16, chs, false)
+DO_RECIP_STEP(recpsf_f32, float32, float32, chs, false)
+DO_RECIP_STEP(recpsf_f64, float64, float64, chs, false)
+DO_RECIP_STEP(recpsf_ah_f16, uint32_t, float16, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f32, float32, float32, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f64, float64, float64, ah_chs, false)
+DO_RECIP_STEP(rsqrtsf_f16, uint32_t, float16, chs, true)
+DO_RECIP_STEP(rsqrtsf_f32, float32, float32, chs, true)
+DO_RECIP_STEP(rsqrtsf_f64, float64, float64, chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f16, uint32_t, float16, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f32, float32, float32, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f64, float64, float64, ah_chs, true)
+#undef DO_RECIP_STEP
 
 /* Floating-point reciprocal exponent - see FPRecpX in ARM ARM */
 uint32_t HELPER(frecpx_f16)(uint32_t a, float_status *fpst)
