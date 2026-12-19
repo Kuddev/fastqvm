@@ -4001,6 +4001,7 @@ static void mtree_print_phys_entries(int start, int end, int skip, int ptr)
 
 void mtree_print_dispatch(AddressSpaceDispatch *d, MemoryRegion *root)
 {
+    MemoryRegionSection *mru = qatomic_read(&d->mru_section);
     int i;
 
     qemu_printf("  Dispatch\n");
@@ -4019,7 +4020,7 @@ void mtree_print_dispatch(AddressSpaceDispatch *d, MemoryRegion *root)
             s->mr->name ? s->mr->name : "(noname)",
             i < ARRAY_SIZE(names) ? names[i] : "",
             s->mr == root ? " [ROOT]" : "",
-            s == d->mru_section ? " [MRU]" : "",
+            s == mru ? " [MRU]" : "",
             s->mr->is_iommu ? " [iommu]" : "");
 
         if (s->mr->alias) {
