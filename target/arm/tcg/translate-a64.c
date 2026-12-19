@@ -40,6 +40,7 @@
 static TCGv_i64 cpu_X[32];
 static TCGv_i64 cpu_pc;
 static __thread bool a64_ir_opt;
+static __thread bool a64_aes_fusion;
 
 /* Load/store exclusive handling */
 static TCGv_i64 cpu_exclusive_high;
@@ -6919,8 +6920,54 @@ TRANS(ZIP2, do_simd_permute, a, SINAPIS_NEON_ZIP, 1)
  * Cryptographic AES, SHA, SHA512
  */
 
-TRANS_FEAT(AESE, aa64_aes, do_gvec_op3_ool, a, 0, gen_helper_crypto_aese)
-TRANS_FEAT(AESD, aa64_aes, do_gvec_op3_ool, a, 0, gen_helper_crypto_aesd)
+static void aarch64_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu);
+
+static bool do_aes_round(DisasContext *s, arg_qrrr_e *a, bool decrypt)
+{
+    if (!fp_access_check(s)) {
+        return true;
+    }
+
+#ifndef CONFIG_PLUGIN
+    DisasContextBase *db = &s->base;
+    CPUState *cpu = tcg_ctx->cpu;
+    uint64_t pc = db->pc_next;
+
+    /* Only look ahead in normal RAM, within this TB and its code page. */
+    if (a64_aes_fusion && !s->ss_active &&
+        !(tb_cflags(db->tb) & (CF_SINGLE_STEP | CF_USE_ICOUNT | CF_BP_PAGE)) &&
+        db->num_insns < db->max_insns && db->host_addr[0] &&
+        !((pc ^ s->pc_curr) & TARGET_PAGE_MASK) &&
+        QTAILQ_EMPTY(&cpu->breakpoints)) {
+        uint32_t mix = decrypt ? 0x4e287800u : 0x4e286800u;
+        uint32_t next = arm_ldl_code(cpu_env(cpu), db, pc, s->sctlr_b);
+
+        if (next == (mix | (a->rd << 5) | a->rd)) {
+            gen_gvec_op3_ool(s, true, a->rd, a->rn, a->rm, 0,
+                             decrypt ? gen_helper_crypto_aesd_imc
+                                     : gen_helper_crypto_aese_mc);
+            /*
+             * Both instructions share the FP trap check. Keep the second
+             * insn_start for the unwind table and can_do_io, even though
+             * the mix itself needs no more code. TB exits use pc_curr + 4.
+             */
+            db->num_insns++;
+            aarch64_tr_insn_start(db, cpu);
+            db->insn_start = tcg_last_op();
+            s->pc_curr = pc;
+            s->insn = next;
+            db->pc_next = pc + 4;
+            return true;
+        }
+    }
+#endif
+    gen_gvec_op3_ool(s, true, a->rd, a->rn, a->rm, 0,
+                     decrypt ? gen_helper_crypto_aesd : gen_helper_crypto_aese);
+    return true;
+}
+
+TRANS_FEAT(AESE, aa64_aes, do_aes_round, a, false)
+TRANS_FEAT(AESD, aa64_aes, do_aes_round, a, true)
 TRANS_FEAT(AESMC, aa64_aes, do_gvec_op2_ool, a, 0, gen_helper_crypto_aesmc)
 TRANS_FEAT(AESIMC, aa64_aes, do_gvec_op2_ool, a, 0, gen_helper_crypto_aesimc)
 
@@ -14452,6 +14499,8 @@ static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
         enabled = !v || *v != '0';
         v = getenv("FASTQVM_A64_IR_OPT");
         a64_ir_opt = !v || strcmp(v, "0") != 0;
+        v = getenv("FASTQVM_AES_FUSION");
+        a64_aes_fusion = !v || strcmp(v, "0") != 0;
     }
     s->nzcv_fusion = enabled;
     s->nzcv.kind = A64_NZCV_NONE;

@@ -38,119 +38,121 @@ union CRYPTO_STATE {
 #define CR_ST_WORD(state, i)   ((state).words[i])
 #endif
 
-/*
- * The caller has not been converted to full gvec, and so only
- * modifies the low 16 bytes of the vector register.
- */
+/* simd_desc(16, 16, 0) encodes oprsz == maxsz as 2 and maxsz / 8 - 1 as 1. */
+static inline bool crypto_single_block(uint32_t desc)
+{
+    return desc == ((2u << SIMD_OPRSZ_SHIFT) | (1u << SIMD_MAXSZ_SHIFT));
+}
+
+/* These instructions only modify the low 16 bytes of the register. */
 static void clear_tail_16(void *vd, uint32_t desc)
 {
-    int opr_sz = simd_oprsz(desc);
-    int max_sz = simd_maxsz(desc);
-
-    assert(opr_sz == 16);
-    clear_tail(vd, opr_sz, max_sz);
+    if (unlikely(!crypto_single_block(desc))) {
+        assert(simd_oprsz(desc) == 16);
+        clear_tail(vd, 16, simd_maxsz(desc));
+    }
 }
 
 static const AESState aes_zero = { };
 
-void HELPER(crypto_aese)(void *vd, void *vn, void *vm, uint32_t desc)
+typedef void AESRoundFn(AESState *, const AESState *, const AESState *, bool);
+typedef void AESMixFn(AESState *, const AESState *, bool);
+
+/* Arm adds the key before SubBytes. The round API adds it at the end. */
+static inline void QEMU_ALWAYS_INLINE
+aes_round(AESState *d, const AESState *n, const AESState *m, AESRoundFn *fn)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    AESState t;
 
-    for (i = 0; i < opr_sz; i += 16) {
-        AESState *ad = (AESState *)(vd + i);
-        AESState *st = (AESState *)(vn + i);
-        AESState *rk = (AESState *)(vm + i);
-        AESState t;
+    if (HOST_BIG_ENDIAN) {
+        /* Arm vectors store the low 64-bit word first on either host. */
+        t.d[0] = n->d[1] ^ m->d[1];
+        t.d[1] = n->d[0] ^ m->d[0];
+        fn(&t, &t, &aes_zero, false);
+        d->d[0] = t.d[1];
+        d->d[1] = t.d[0];
+    } else {
+        t.v = n->v ^ m->v;
+        fn(d, &t, &aes_zero, false);
+    }
+}
 
-        /*
-         * Our uint64_t are in the wrong order for big-endian.
-         * The Arm AddRoundKey comes first, while the API AddRoundKey
-         * comes last: perform the xor here, and provide zero to API.
-         */
-        if (HOST_BIG_ENDIAN) {
-            t.d[0] = st->d[1] ^ rk->d[1];
-            t.d[1] = st->d[0] ^ rk->d[0];
-            aesenc_SB_SR_AK(&t, &t, &aes_zero, false);
-            ad->d[0] = t.d[1];
-            ad->d[1] = t.d[0];
-        } else {
-            t.v = st->v ^ rk->v;
-            aesenc_SB_SR_AK(ad, &t, &aes_zero, false);
-        }
+static inline void QEMU_ALWAYS_INLINE
+do_aes_round(void *vd, void *vn, void *vm, uint32_t desc, AESRoundFn *fn)
+{
+    intptr_t opr_sz;
+
+    if (likely(crypto_single_block(desc))) {
+        aes_round(vd, vn, vm, fn);
+        return;
+    }
+    opr_sz = simd_oprsz(desc);
+    for (intptr_t i = 0; i < opr_sz; i += 16) {
+        aes_round(vd + i, vn + i, vm + i, fn);
     }
     clear_tail(vd, opr_sz, simd_maxsz(desc));
 }
 
+void HELPER(crypto_aese)(void *vd, void *vn, void *vm, uint32_t desc)
+{
+    do_aes_round(vd, vn, vm, desc, aesenc_SB_SR_AK);
+}
+
 void HELPER(crypto_aesd)(void *vd, void *vn, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    do_aes_round(vd, vn, vm, desc, aesdec_ISB_ISR_AK);
+}
 
-    for (i = 0; i < opr_sz; i += 16) {
-        AESState *ad = (AESState *)(vd + i);
-        AESState *st = (AESState *)(vn + i);
-        AESState *rk = (AESState *)(vm + i);
-        AESState t;
+void HELPER(crypto_aese_mc)(void *vd, void *vn, void *vm, uint32_t desc)
+{
+    aes_round(vd, vn, vm, aesenc_SB_SR_MC_AK);
+    clear_tail_16(vd, desc);
+}
 
-        /* Our uint64_t are in the wrong order for big-endian. */
-        if (HOST_BIG_ENDIAN) {
-            t.d[0] = st->d[1] ^ rk->d[1];
-            t.d[1] = st->d[0] ^ rk->d[0];
-            aesdec_ISB_ISR_AK(&t, &t, &aes_zero, false);
-            ad->d[0] = t.d[1];
-            ad->d[1] = t.d[0];
-        } else {
-            t.v = st->v ^ rk->v;
-            aesdec_ISB_ISR_AK(ad, &t, &aes_zero, false);
-        }
+void HELPER(crypto_aesd_imc)(void *vd, void *vn, void *vm, uint32_t desc)
+{
+    aes_round(vd, vn, vm, aesdec_ISB_ISR_IMC_AK);
+    clear_tail_16(vd, desc);
+}
+
+static inline void QEMU_ALWAYS_INLINE
+aes_mix(AESState *d, const AESState *m, AESMixFn *fn)
+{
+    if (HOST_BIG_ENDIAN) {
+        AESState t = { .d = { m->d[1], m->d[0] } };
+
+        fn(&t, &t, false);
+        d->d[0] = t.d[1];
+        d->d[1] = t.d[0];
+    } else {
+        fn(d, m, false);
+    }
+}
+
+static inline void QEMU_ALWAYS_INLINE
+do_aes_mix(void *vd, void *vm, uint32_t desc, AESMixFn *fn)
+{
+    intptr_t opr_sz;
+
+    if (likely(crypto_single_block(desc))) {
+        aes_mix(vd, vm, fn);
+        return;
+    }
+    opr_sz = simd_oprsz(desc);
+    for (intptr_t i = 0; i < opr_sz; i += 16) {
+        aes_mix(vd + i, vm + i, fn);
     }
     clear_tail(vd, opr_sz, simd_maxsz(desc));
 }
 
 void HELPER(crypto_aesmc)(void *vd, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-
-    for (i = 0; i < opr_sz; i += 16) {
-        AESState *ad = (AESState *)(vd + i);
-        AESState *st = (AESState *)(vm + i);
-        AESState t;
-
-        /* Our uint64_t are in the wrong order for big-endian. */
-        if (HOST_BIG_ENDIAN) {
-            t.d[0] = st->d[1];
-            t.d[1] = st->d[0];
-            aesenc_MC(&t, &t, false);
-            ad->d[0] = t.d[1];
-            ad->d[1] = t.d[0];
-        } else {
-            aesenc_MC(ad, st, false);
-        }
-    }
-    clear_tail(vd, opr_sz, simd_maxsz(desc));
+    do_aes_mix(vd, vm, desc, aesenc_MC);
 }
 
 void HELPER(crypto_aesimc)(void *vd, void *vm, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-
-    for (i = 0; i < opr_sz; i += 16) {
-        AESState *ad = (AESState *)(vd + i);
-        AESState *st = (AESState *)(vm + i);
-        AESState t;
-
-        /* Our uint64_t are in the wrong order for big-endian. */
-        if (HOST_BIG_ENDIAN) {
-            t.d[0] = st->d[1];
-            t.d[1] = st->d[0];
-            aesdec_IMC(&t, &t, false);
-            ad->d[0] = t.d[1];
-            ad->d[1] = t.d[0];
-        } else {
-            aesdec_IMC(ad, st, false);
-        }
-    }
-    clear_tail(vd, opr_sz, simd_maxsz(desc));
+    do_aes_mix(vd, vm, desc, aesdec_IMC);
 }
 
 /*
