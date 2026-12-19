@@ -12,6 +12,11 @@ typedef enum SinapisNeonPermute {
     SINAPIS_NEON_TRN,
 } SinapisNeonPermute;
 
+typedef enum SinapisNeonBinary {
+    SINAPIS_NEON_ABD,
+    SINAPIS_NEON_ABA,
+} SinapisNeonBinary;
+
 typedef enum SinapisNeonUnary {
     SINAPIS_NEON_CNT,
     SINAPIS_NEON_RBIT,
@@ -57,6 +62,8 @@ typedef enum SinapisNeonLevel {
  * a rounded equal-weight blend of unsigned bytes or words. */
 #define SINAPIS_BLEND_AVG 0x100
 
+void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
+                         unsigned esz, bool sign, bool q);
 void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
                          unsigned esz, bool q, bool widen, bool sign);
 void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q);

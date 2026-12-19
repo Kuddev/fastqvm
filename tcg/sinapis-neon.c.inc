@@ -30,6 +30,57 @@ bool sinapis_neon_available(SinapisNeonLevel required)
     return mode >= required;
 }
 
+static void neon_abd(unsigned esz, TCGv_vec d, TCGv_vec a, TCGv_vec b,
+                     bool sign)
+{
+    TCGv_vec lo = tcg_temp_new_vec_matching(d);
+
+    /* Even INT_MAX - INT_MIN fits in an unsigned lane of the same size. */
+    if (sign) {
+        tcg_gen_smin_vec(esz, lo, a, b);
+        tcg_gen_smax_vec(esz, d, a, b);
+    } else {
+        tcg_gen_umin_vec(esz, lo, a, b);
+        tcg_gen_umax_vec(esz, d, a, b);
+    }
+    tcg_gen_sub_vec(esz, d, d, lo);
+    tcg_temp_free_vec(lo);
+}
+
+void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
+                         unsigned esz, bool sign, bool q)
+{
+    TCGType type = q ? TCG_TYPE_V128 : TCG_TYPE_V64;
+    TCGv_vec d, a, b;
+
+    tcg_debug_assert(esz <= MO_32);
+    if (rn == rm) {
+        /* Accumulating a zero difference preserves the active lanes. */
+        if (op == SINAPIS_NEON_ABD) {
+            tcg_gen_st_vec(tcg_constant_vec(type, esz, 0), tcg_env, rd);
+        }
+        return;
+    }
+
+    a = tcg_temp_new_vec(type);
+    b = tcg_temp_new_vec(type);
+    d = tcg_temp_new_vec(type);
+    tcg_gen_ld_vec(a, tcg_env, rn);
+    tcg_gen_ld_vec(b, tcg_env, rm);
+    neon_abd(esz, d, a, b, sign);
+    if (op == SINAPIS_NEON_ABA) {
+        /* Reuse the original source when it is also the accumulator. */
+        if (rd != rn && rd != rm) {
+            tcg_gen_ld_vec(a, tcg_env, rd);
+        }
+        tcg_gen_add_vec(esz, d, d, rd == rm ? b : a);
+    }
+    tcg_gen_st_vec(d, tcg_env, rd);
+    tcg_temp_free_vec(d);
+    tcg_temp_free_vec(b);
+    tcg_temp_free_vec(a);
+}
+
 void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
                          unsigned esz, bool q, bool widen, bool sign)
 {

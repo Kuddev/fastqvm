@@ -8155,6 +8155,28 @@ TRANS_FEAT(FMLSL_v, aa64_fhm, do_fmlal, a, true, false)
 TRANS_FEAT(FMLAL2_v, aa64_fhm, do_fmlal, a, false, true)
 TRANS_FEAT(FMLSL2_v, aa64_fhm, do_fmlal, a, true, true)
 
+static bool do_neon_binary(DisasContext *s, arg_qrrr_e *a,
+                           SinapisNeonBinary op, bool sign, GVecGen3Fn *fallback)
+{
+    if (a->esz == MO_64) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_binary(op, vec_full_reg_offset(s, a->rd),
+                            vec_full_reg_offset(s, a->rn),
+                            vec_full_reg_offset(s, a->rm), a->esz, sign, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn3(s, a->q, a->rd, a->rn, a->rm, fallback, a->esz);
+    return true;
+}
+
 TRANS(ADDP_v, do_gvec_fn3, a, gen_gvec_addp)
 TRANS(SMAXP_v, do_gvec_fn3_no64, a, gen_gvec_smaxp)
 TRANS(SMINP_v, do_gvec_fn3_no64, a, gen_gvec_sminp)
@@ -8223,10 +8245,10 @@ TRANS(SMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smax)
 TRANS(UMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umax)
 TRANS(SMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smin)
 TRANS(UMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umin)
-TRANS(SABA_v, do_gvec_fn3_no64, a, gen_gvec_saba)
-TRANS(UABA_v, do_gvec_fn3_no64, a, gen_gvec_uaba)
-TRANS(SABD_v, do_gvec_fn3_no64, a, gen_gvec_sabd)
-TRANS(UABD_v, do_gvec_fn3_no64, a, gen_gvec_uabd)
+TRANS(SABA_v, do_neon_binary, a, SINAPIS_NEON_ABA, true, gen_gvec_saba)
+TRANS(UABA_v, do_neon_binary, a, SINAPIS_NEON_ABA, false, gen_gvec_uaba)
+TRANS(SABD_v, do_neon_binary, a, SINAPIS_NEON_ABD, true, gen_gvec_sabd)
+TRANS(UABD_v, do_neon_binary, a, SINAPIS_NEON_ABD, false, gen_gvec_uabd)
 TRANS(MUL_v, do_gvec_fn3_no64, a, tcg_gen_gvec_mul)
 TRANS(PMUL_v, do_gvec_op3_ool, a, 0, gen_helper_gvec_pmul_b)
 TRANS(MLA_v, do_gvec_fn3_no64, a, gen_gvec_mla)
