@@ -65,7 +65,7 @@ static const char * const tcg_target_reg_names[TCG_TARGET_NB_REGS] = {
 };
 #endif
 
-static const int tcg_target_reg_alloc_order[] = {
+static int tcg_target_reg_alloc_order[] = {
 #if TCG_TARGET_REG_BITS == 64
     TCG_REG_RBP,
     TCG_REG_RBX,
@@ -2613,10 +2613,9 @@ static void tcg_out_tlb_index(TCGContext *s, TCGReg entry, TCGReg addr, int ofs)
     int shift = TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS;
 
     QEMU_BUILD_BUG_ON(CPU_TLB_INDEX_ADDR_BITS > 32);
-    /* The mask discards the rotated bits. With a REX prefix on MOV,
-     * RORX saves an instruction even when SHR needs no prefix. */
-    if (x64_jit_extra && have_bmi2 && entry != addr && shift > 1 &&
-        (entry >= TCG_REG_R8 || addr >= TCG_REG_R8)) {
+    /* The mask discards the rotated bits. RORX saves a MOV at a cost
+     * of one extra byte only when both registers are low. */
+    if (x64_jit_extra && have_bmi2 && entry != addr && shift > 1) {
         tcg_out_vex_modrm(s, OPC_RORX, entry, 0, addr);
         tcg_out8(s, shift);
     } else {
@@ -6364,6 +6363,18 @@ static void tcg_target_init(TCGContext *s)
 {
 #if TCG_TARGET_REG_BITS == 64
     x64_jit_extra = g_strcmp0(g_getenv("FASTQVM_X64_JIT_EXTRA"), "0") != 0;
+    if (x64_jit_extra) {
+        /* Keep the saved prefix. Prefer bases without R12's SIB or
+         * R13's displacement, then low registers for shorter encodings. */
+        static const int gpr_order[] = {
+            TCG_REG_RBP, TCG_REG_RBX, TCG_REG_R14, TCG_REG_R15,
+            TCG_REG_R12, TCG_REG_R13, TCG_REG_RAX, TCG_REG_RCX,
+            TCG_REG_RDX, TCG_REG_R10, TCG_REG_R11, TCG_REG_R9,
+            TCG_REG_R8, TCG_REG_RSI, TCG_REG_RDI,
+        };
+
+        memcpy(tcg_target_reg_alloc_order, gpr_order, sizeof(gpr_order));
+    }
 #endif
     tcg_target_available_regs[TCG_TYPE_I32] = ALL_GENERAL_REGS;
     if (TCG_TARGET_REG_BITS == 64) {
