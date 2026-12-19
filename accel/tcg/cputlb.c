@@ -406,7 +406,8 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
-static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+static inline void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr page_addr,
+                                            vaddr npages)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     int i, i0;
@@ -424,12 +425,14 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
      * found their slot emptied. Called on @cpu itself, like the generation.
      */
     tb_jmp_cache_ras_stale(jc);
-    i0 = tb_jmp_cache_hash_page(page_addr);
-    /* a new generation of the page's bucket (tb-jmp-cache.h) */
-    if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
-        /* wrapped: an entry of the bucket could pass for current again */
-        for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-            qatomic_set(&jc->array[i0 + i].tb, NULL);
+    for (vaddr n = 0; n < npages; n++, page_addr += TARGET_PAGE_SIZE) {
+        i0 = tb_jmp_cache_hash_page(page_addr);
+        /* A new generation of the page's bucket (tb-jmp-cache.h). */
+        if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
+            /* Wrapped: an entry of the bucket could pass for current again. */
+            for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+                qatomic_set(&jc->array[i0 + i].tb, NULL);
+            }
         }
     }
 }
@@ -1625,8 +1628,8 @@ void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     tlb_flush_on_src(src_cpu, tlb_flush_asid_async_1, RUN_ON_CPU_HOST_PTR(p));
 }
 
-static bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
-                                      vaddr page, vaddr mask)
+static inline bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
+                                             vaddr page, vaddr mask)
 {
     page &= mask;
     mask &= TARGET_PAGE_MASK | TLB_INVALID_MASK;
@@ -1775,9 +1778,9 @@ static bool tlb_live_growth_enabled(void)
 }
 
 /* Called with tlb_c.lock held */
-static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry,
-                                        vaddr page,
-                                        vaddr mask)
+static inline bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry,
+                                               vaddr page,
+                                               vaddr mask)
 {
     if (tlb_hit_page_mask_anyprot(tlb_entry, page, mask)) {
         memset(tlb_entry, -1, sizeof(*tlb_entry));
@@ -1803,25 +1806,34 @@ static inline void tlb_shadow_replace(CPUTLBDescFast *fast, uintptr_t old,
 #endif
 }
 
-/* Called with tlb_c.lock held */
-static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
-                                            vaddr page,
-                                            vaddr mask)
+/* Occupancy counts direct slots only. Victims can outlive the last
+ * direct entry. All callers hold tlb_c.lock. */
+static inline void tlb_flush_vtlb_page_locked(CPUTLBDesc *d, vaddr page)
 {
-    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
     size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
 
-    assert_cpu_is_self(cpu);
     for (size_t k = 0; k < vlimit; k++) {
-        /* Occupancy counts direct slots only. */
-        tlb_flush_entry_mask_locked(&d->vtable[k], page, mask);
+        tlb_flush_entry_locked(&d->vtable[k], page);
     }
 }
 
-static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
-                                              vaddr page)
+/* The start is page aligned. The distance modulo the significant VA
+ * bits is the first matching page offset, including TBI aliases and
+ * wraparound. Reject invalid tags before stripping the low bits. */
+static inline void tlb_flush_vtlb_range_locked(CPUTLBDesc *d, vaddr addr,
+                                               vaddr len, vaddr mask)
 {
-    tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
+    size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
+
+    for (size_t k = 0; k < vlimit; k++) {
+        CPUTLBEntry *te = &d->vtable[k];
+        vaddr tag = te->addr_read & tlb_addr_write(te) & te->addr_code;
+
+        if (!(tag & TLB_INVALID_MASK) &&
+            (((tag & TARGET_PAGE_MASK) - addr) & mask) < len) {
+            memset(te, -1, sizeof(*te));
+        }
+    }
 }
 
 static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
@@ -1845,7 +1857,7 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
         if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
-        tlb_flush_vtlb_page_locked(cpu, midx, page);
+        tlb_flush_vtlb_page_locked(&cpu->neg.tlb.d[midx], page);
     }
 }
 
@@ -1867,10 +1879,7 @@ static void tlb_asid_flush_page_dormant_locked(CPUTLBAsidState *st, vaddr page)
         if (tlb_flush_entry_locked(&slot->table[idx], page)) {
             slot->desc.n_used_entries--;
         }
-        size_t vlimit = MIN(slot->desc.vindex, (size_t)CPU_VTLB_SIZE);
-        for (size_t k = 0; k < vlimit; k++) {
-            tlb_flush_entry_locked(&slot->desc.vtable[k], page);
-        }
+        tlb_flush_vtlb_page_locked(&slot->desc, page);
     }
 }
 
@@ -1909,8 +1918,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed page, which includes the previous.
      */
-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-    tb_jmp_cache_clear_page(cpu, addr);
+    tb_jmp_cache_clear_pages(cpu, addr - TARGET_PAGE_SIZE, 2);
 }
 
 /**
@@ -2090,6 +2098,13 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         return;
     }
 
+    tlb_flush_vtlb_range_locked(d, addr, len, mask);
+    /* Shadow invalidation below still needs the old direct tags. */
+#ifndef SINAPIS_SHADOW_INLINE
+    if (!d->n_used_entries) {
+        return;
+    }
+#endif
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
         vaddr page = addr + i;
         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
@@ -2099,7 +2114,6 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
-        tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
     }
 }
 
@@ -2169,16 +2183,13 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
             qatomic_set(&st->invals, st->invals + 1);
             continue;
         }
-        size_t vlimit = MIN(slot->desc.vindex, (size_t)CPU_VTLB_SIZE);
+        tlb_flush_vtlb_range_locked(&slot->desc, addr, len, mask);
         for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
             vaddr page = addr + i;
             CPUTLBEntry *entry =
                 &slot->table[(page >> TARGET_PAGE_BITS) & size_mask];
             if (tlb_flush_entry_mask_locked(entry, page, mask)) {
                 slot->desc.n_used_entries--;
-            }
-            for (size_t k = 0; k < vlimit; k++) {
-                tlb_flush_entry_mask_locked(&slot->desc.vtable[k], page, mask);
             }
         }
     }
@@ -2328,11 +2339,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed pages, which includes the previous.
      */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
-        tb_jmp_cache_clear_page(cpu, d.addr);
-        d.addr += TARGET_PAGE_SIZE;
-    }
+    tb_jmp_cache_clear_pages(cpu, d.addr - TARGET_PAGE_SIZE,
+                             d.len / TARGET_PAGE_SIZE + 1);
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
@@ -2909,7 +2917,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     /* Make sure there's no cached translation for the new page.  */
     if (desc->vindex) {
-        tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
+        tlb_flush_vtlb_page_locked(desc, addr_page);
     }
 
     /*
