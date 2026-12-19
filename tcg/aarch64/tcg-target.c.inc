@@ -1659,6 +1659,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
 
     unsigned s_mask = (1u << s_bits) - 1;
     unsigned mem_index = get_mmuidx(oi);
+    int fast_ofs = tlb_mask_table_ofs(s, mem_index);
     TCGReg addr_adj;
     uint64_t compare_mask;
 
@@ -1670,12 +1671,18 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     /* Load CPUTLBDescFast.{mask,table} into {tmp0,tmp1}. */
     QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
     QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);
-    tcg_out_insn(s, 3401, SUBI, addr_type,
-                    TCG_REG_TMP0, TCG_AREG0, -tlb_mask_table_ofs(s, mem_index));
-    tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
-                    TCG_REG_TMP0, 0, 1, 0);
+    /* Low MMU indices are close enough to env for LDP's scaled imm7. */
+    if (addr_type == TCG_TYPE_I64 && fast_ofs >= -512) {
+        tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
+                     TCG_AREG0, fast_ofs, 1, 0);
+    } else {
+        tcg_out_insn(s, 3401, SUBI, addr_type,
+                     TCG_REG_TMP0, TCG_AREG0, -fast_ofs);
+        tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
+                     TCG_REG_TMP0, 0, 1, 0);
+    }
 
-    /* Extract the TLB index from the address into X0.  */
+    /* Extract the TLB index from the address into TMP0.  */
     tcg_out_insn(s, 3502S, AND_LSR, TCG_TYPE_I64,
                     TCG_REG_TMP0, TCG_REG_TMP0, addr_reg,
                     TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
