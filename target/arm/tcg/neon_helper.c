@@ -321,7 +321,7 @@ shift_sse2(void *vd, void *vn, void *vm, CPUARMState *env, intptr_t size,
         } else if (bits == 8) {
             __m128i mask = _mm_set1_epi16(255);
             __m128i x = sign ? _mm_srai_epi16(_mm_slli_epi16(n, 8), 8)
-                             : n & mask;
+                             : _mm_and_si128(n, mask);
             __m128i y = sign ? _mm_srai_epi16(n, 8) : _mm_srli_epi16(n, 8);
             __m128i t = _mm_srai_epi16(m, 8);
 
@@ -449,7 +449,7 @@ shift_qwords(__m128i x, __m128i m, bool sign, bool round, bool saturate,
         __m128i high = sign ? _mm_cmpgt_epi64(z, left) : z;
         __m128i back = _mm_srlv_epi64(left ^ high, s) ^ high;
         __m128i sat = ~(neg | _mm_cmpeq_epi64(x, back));
-        __m128i limit = sign ? mask ^ _mm_set1_epi64x(INT64_MAX)
+        __m128i limit = sign ? _mm_xor_si128(mask, _mm_set1_epi64x(INT64_MAX))
                              : _mm_set1_epi64x(-1);
 
         *qc |= sat;
