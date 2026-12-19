@@ -3584,9 +3584,10 @@ typedef struct MMULookupLocals {
  * tlb_fill_align will longjmp out.  Return true if the softmmu tlb for
  * @mmu_idx may have resized.
  */
-static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
-                        int mmu_idx, MMUAccessType access_type, uintptr_t ra,
-                        bool first)
+static inline QEMU_ALWAYS_INLINE
+bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
+                 int mmu_idx, MMUAccessType access_type, uintptr_t ra,
+                 bool first)
 {
     vaddr addr = data->addr;
     uintptr_t index = tlb_index(cpu, mmu_idx, addr);
@@ -3636,6 +3637,11 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
 
     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
  check_flags:
+    /* Test the final tag, including the reload after a victim hit. */
+    if (likely(!(tlb_addr & TLB_FLAGS_MASK)) && !(memop & MO_AMASK)) {
+        flags = 0;
+        goto done;
+    }
     flags = tlb_addr & (TLB_FLAGS_MASK & ~TLB_FORCE_SLOW);
     if (unlikely(tlb_addr & TLB_FORCE_SLOW)) {
         flags |= full->slow_flags[access_type];
@@ -3660,6 +3666,7 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
         }
     }
 
+ done:
     data->full = full;
     data->flags = flags;
     /* Compute haddr speculatively; depending on flags it might be invalid. */
@@ -4037,15 +4044,26 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
  * @ret_be: accumulated data
  *
  * Load @p->size bytes from @p->haddr, which is RAM.
- * The bytes to concatenated in big-endian order with @ret_be.
+ * Concatenate 1..7 bytes in big-endian order with @ret_be. Larger
+ * fragments are split by do_ld16_beN. Each byte is touched once.
  */
 static uint64_t do_ld_bytes_beN(MMULookupPageData *p, uint64_t ret_be)
 {
     uint8_t *haddr = p->haddr;
-    int i, size = p->size;
+    int size = p->size;
 
-    for (i = 0; i < size; i++) {
-        ret_be = (ret_be << 8) | haddr[i];
+    tcg_debug_assert(size > 0 && size < 8);
+    if (size & 4) {
+        /* ldl_be_p returns int. Keep the previous bytes intact. */
+        ret_be = (ret_be << 32) | (uint32_t)ldl_be_p(haddr);
+        haddr += 4;
+    }
+    if (size & 2) {
+        ret_be = (ret_be << 16) | lduw_be_p(haddr);
+        haddr += 2;
+    }
+    if (size & 1) {
+        ret_be = (ret_be << 8) | *haddr;
     }
     return ret_be;
 }
@@ -4338,7 +4356,7 @@ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
                           uintptr_t ra, MMUAccessType access_type)
 {
     MMULookupLocals l;
-    bool crosspage;
+    bool crosspage G_GNUC_UNUSED;
 
     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
@@ -4571,9 +4589,28 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
                            size - 8, mmu_idx, ra, mr, mr_offset + 8);
 }
 
-/*
- * Wrapper for the above.
- */
+/* Store the low 1..7 bytes without overlapping stores or touching the
+ * adjacent page. Paired and subaligned atomic pieces are handled separately. */
+static inline uint64_t do_st_bytes_leN(uint8_t *p, int size, uint64_t val)
+{
+    tcg_debug_assert(size > 0 && size < 8);
+    if (size & 4) {
+        stl_le_p(p, val);
+        val >>= 32;
+        p += 4;
+    }
+    if (size & 2) {
+        stw_le_p(p, val);
+        val >>= 16;
+        p += 2;
+    }
+    if (size & 1) {
+        *p = val;
+        val >>= 8;
+    }
+    return val;
+}
+
 static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
                           uint64_t val_le, int mmu_idx,
                           MemOp mop, uintptr_t ra)
@@ -4618,7 +4655,7 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
     case MO_ATOM_IFALIGN:
     case MO_ATOM_WITHIN16:
     case MO_ATOM_NONE:
-        return store_bytes_leN(p->haddr, p->size, val_le);
+        return do_st_bytes_leN(p->haddr, p->size, val_le);
 
     default:
         assert_not_reached();
@@ -4669,7 +4706,7 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
     case MO_ATOM_WITHIN16:
     case MO_ATOM_NONE:
         stq_le_p(p->haddr, int128_getlo(val_le));
-        return store_bytes_leN(p->haddr + 8, p->size - 8,
+        return do_st_bytes_leN(p->haddr + 8, p->size - 8,
                                int128_gethi(val_le));
 
     default:
@@ -4750,7 +4787,7 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
     MMULookupLocals l;
-    bool crosspage;
+    bool crosspage G_GNUC_UNUSED;
 
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
@@ -4795,7 +4832,7 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
         return;
     }
 
-    /* Swap to little endian for simplicity, then store by bytes. */
+    /* The page fragments consume the low bytes first. */
     if ((l.memop & MO_BSWAP) != MO_LE) {
         val = bswap32(val);
     }
@@ -4816,7 +4853,7 @@ static void do_st8_mmu(CPUState *cpu, vaddr addr, uint64_t val,
         return;
     }
 
-    /* Swap to little endian for simplicity, then store by bytes. */
+    /* The page fragments consume the low bytes first. */
     if ((l.memop & MO_BSWAP) != MO_LE) {
         val = bswap64(val);
     }
