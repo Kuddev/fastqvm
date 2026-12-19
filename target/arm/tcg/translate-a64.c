@@ -5648,6 +5648,90 @@ static bool use_ldst_struct(DisasContext *s, arg_ldst_mult *a, MemOp endian)
 #endif
 }
 
+static void gen_ldst_struct(DisasContext *s, arg_ldst_mult *a, TCGv_i64 addr,
+                            bool store)
+{
+    unsigned flags = a->q | (store << 1) | (a->sz << 2) | (a->selem << 4);
+    int midx = get_mem_index(s);
+    TCGLabel *done = NULL;
+
+#if defined(HOST_AARCH64) && !HOST_BIG_ENDIAN && !defined(CONFIG_TCG_INTERPRETER)
+    /*
+     * For up to eight elements the helper call costs more than a short
+     * unrolled transpose. Inline struct_ram's bare hit only. Keep the
+     * full helper for physmap validation and ordered slow accesses.
+     */
+    int bytes = a->selem * (a->q ? 16 : 8);
+    int count = bytes >> a->sz;
+
+    if (count <= 8) {
+        int fi = mmuidx_to_fast_index(midx);
+        intptr_t f = offsetof(CPUNegativeOffsetState, tlb.f[fi]) -
+                     sizeof(CPUNegativeOffsetState);
+        int tag = store ? offsetof(CPUTLBEntry, addr_write)
+                        : offsetof(CPUTLBEntry, addr_read);
+        TCGLabel *slow = gen_new_label();
+        TCGv_i64 t = tcg_temp_new_i64();
+        TCGv_i64 v = tcg_temp_new_i64();
+        TCGv_ptr table = tcg_temp_new_ptr();
+        TCGv_ptr ptr = tcg_temp_new_ptr();
+
+        done = gen_new_label();
+        tcg_gen_andi_i64(t, addr, ~TARGET_PAGE_MASK);
+        tcg_gen_brcondi_i64(TCG_COND_GTU, t, TARGET_PAGE_SIZE - bytes, slow);
+
+        tcg_gen_shri_i64(t, addr, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+        tcg_gen_ld_i64(v, tcg_env, f + offsetof(CPUTLBDescFast, mask));
+        tcg_gen_and_i64(t, t, v);
+        tcg_gen_ld_ptr(table, tcg_env, f + offsetof(CPUTLBDescFast, table));
+        tcg_gen_trunc_i64_ptr(ptr, t);
+        tcg_gen_add_ptr(ptr, ptr, table);
+        tcg_gen_ld_i64(v, ptr, tag);
+        tcg_gen_andi_i64(t, addr, TARGET_PAGE_MASK);
+        tcg_gen_brcond_i64(TCG_COND_NE, v, t, slow);
+
+        tcg_gen_ld_i64(t, ptr, offsetof(CPUTLBEntry, addend));
+        tcg_gen_add_i64(t, addr, t);
+        tcg_gen_trunc_i64_ptr(ptr, t);
+        for (int i = 0; i < count; i++) {
+            int reg = (a->rt + i % a->selem) % 32;
+            int lane = i / a->selem;
+            int off = i << a->sz;
+
+            if (store) {
+                read_vec_element(s, v, reg, lane, a->sz);
+                if (a->sz == MO_64) {
+                    tcg_gen_st_i64(v, ptr, off);
+                } else if (a->sz == MO_32) {
+                    tcg_gen_st32_i64(v, ptr, off);
+                } else {
+                    tcg_debug_assert(a->sz == MO_16);
+                    tcg_gen_st16_i64(v, ptr, off);
+                }
+            } else {
+                if (a->sz == MO_64) {
+                    tcg_gen_ld_i64(v, ptr, off);
+                } else if (a->sz == MO_32) {
+                    tcg_gen_ld32u_i64(v, ptr, off);
+                } else {
+                    tcg_debug_assert(a->sz == MO_16);
+                    tcg_gen_ld16u_i64(v, ptr, off);
+                }
+                write_vec_element(s, v, reg, lane, a->sz);
+            }
+        }
+        tcg_gen_br(done);
+        gen_set_label(slow);
+    }
+#endif
+
+    gen_helper_sinapis_pixels(tcg_env, addr, tcg_constant_i32(a->rt),
+                              tcg_constant_i32(midx), tcg_constant_i32(flags));
+    if (done) {
+        gen_set_label(done);
+    }
+}
+
 static void gen_ldst1_regs(DisasContext *s, arg_ldst_mult *a, TCGv_i64 base,
                            bool store, MemOp align)
 {
@@ -5747,11 +5831,7 @@ static bool do_ldst_mult(DisasContext *s, arg_ldst_mult *a, bool store)
         (!a->q || (!HOST_BIG_ENDIAN && TCG_TARGET_HAS_qemu_ldst_i128))) {
         gen_ldst1_regs(s, a, clean_addr, store, align);
     } else if (use_ldst_struct(s, a, endian)) {
-        unsigned flags = a->q | (store << 1) | (size << 2) | (a->selem << 4);
-
-        gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
-                                  tcg_constant_i32(get_mem_index(s)),
-                                  tcg_constant_i32(flags));
+        gen_ldst_struct(s, a, clean_addr, store);
     } else
 #endif
     {
