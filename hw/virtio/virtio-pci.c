@@ -389,10 +389,9 @@ static void virtio_pci_stop_ioeventfd(VirtIOPCIProxy *proxy)
     virtio_bus_stop_ioeventfd(&proxy->bus);
 }
 
-static void virtio_ioport_write(void *opaque, uint32_t addr, uint32_t val)
+static void virtio_ioport_write(VirtIOPCIProxy *proxy, VirtIODevice *vdev,
+                                uint32_t addr, uint32_t val)
 {
-    VirtIOPCIProxy *proxy = opaque;
-    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     uint16_t vector, vq_idx;
     hwaddr pa;
 
@@ -485,9 +484,9 @@ static void virtio_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     }
 }
 
-static uint32_t virtio_ioport_read(VirtIOPCIProxy *proxy, uint32_t addr)
+static uint32_t virtio_ioport_read(VirtIOPCIProxy *proxy, VirtIODevice *vdev,
+                                   uint32_t addr)
 {
-    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     uint32_t ret = 0xFFFFFFFF;
 
     switch (addr) {
@@ -528,22 +527,37 @@ static uint32_t virtio_ioport_read(VirtIOPCIProxy *proxy, uint32_t addr)
     return ret;
 }
 
+/* The legacy transport registers through ISR have a fixed layout.
+ * Only later offsets depend on the current MSI-X enable bit. */
+static bool virtio_pci_legacy_reg(VirtIOPCIProxy *proxy, hwaddr *addr)
+{
+    uint32_t config;
+
+    if (*addr < VIRTIO_PCI_CONFIG_OFF(false)) {
+        return true;
+    }
+    config = VIRTIO_PCI_CONFIG_SIZE(&proxy->pci_dev);
+    if (*addr < config) {
+        return true;
+    }
+    *addr -= config;
+    return false;
+}
+
 static uint64_t virtio_pci_config_read(void *opaque, hwaddr addr,
                                        unsigned size)
 {
     VirtIOPCIProxy *proxy = opaque;
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
-    uint32_t config = VIRTIO_PCI_CONFIG_SIZE(&proxy->pci_dev);
     uint64_t val = 0;
 
     if (vdev == NULL) {
         return UINT64_MAX;
     }
 
-    if (addr < config) {
-        return virtio_ioport_read(proxy, addr);
+    if (virtio_pci_legacy_reg(proxy, &addr)) {
+        return virtio_ioport_read(proxy, vdev, addr);
     }
-    addr -= config;
 
     switch (size) {
     case 1:
@@ -569,18 +583,16 @@ static void virtio_pci_config_write(void *opaque, hwaddr addr,
                                     uint64_t val, unsigned size)
 {
     VirtIOPCIProxy *proxy = opaque;
-    uint32_t config = VIRTIO_PCI_CONFIG_SIZE(&proxy->pci_dev);
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
 
     if (vdev == NULL) {
         return;
     }
 
-    if (addr < config) {
-        virtio_ioport_write(proxy, addr, val);
+    if (virtio_pci_legacy_reg(proxy, &addr)) {
+        virtio_ioport_write(proxy, vdev, addr, val);
         return;
     }
-    addr -= config;
     /*
      * Virtio-PCI is odd. Ioports are LE but config space is target native
      * endian.
