@@ -152,6 +152,7 @@ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
 #define TCG_CT_CONST_ORRI 0x1000
 #define TCG_CT_CONST_ANDI 0x2000
 #define TCG_CT_CONST_CMP  0x4000
+#define TCG_CT_CONST_ADD2 0x8000
 
 #define ALL_GENERAL_REGS  0xffffffffu
 #define ALL_VECTOR_REGS   0xffffffff00000000ull
@@ -314,8 +315,14 @@ static bool tcg_target_const_match(int64_t val, int ct,
         }
     }
 
-    if ((ct & TCG_CT_CONST_AIMM) && (is_aimm(val) || is_aimm(-val))) {
+    if ((ct & TCG_CT_CONST_AIMM) && (is_aimm(val) || is_aimm(-(uint64_t)val))) {
         return 1;
+    }
+    if ((ct & TCG_CT_CONST_ADD2) && val >= -0xffffff && val <= 0xffffff) {
+        /* Leave single MOVZ, MOVN and logical immediates to the allocator. */
+        uint64_t bits = val < 0 ? ~val : val;
+
+        return bits > 0xffff && (bits & 0xffff) && !is_limm(val);
     }
     if ((ct & TCG_CT_CONST_LIMM) && is_limm(val)) {
         return 1;
@@ -2032,15 +2039,25 @@ static void tgen_add(TCGContext *s, TCGType type,
 static void tgen_addi(TCGContext *s, TCGType type,
                       TCGReg a0, TCGReg a1, tcg_target_long a2)
 {
-    if (a2 >= 0) {
-        tcg_out_insn(s, 3401, ADDI, type, a0, a1, a2);
-    } else {
-        tcg_out_insn(s, 3401, SUBI, type, a0, a1, -a2);
+    AArch64Insn insn;
+    uint64_t imm;
+
+    if (type == TCG_TYPE_I32) {
+        a2 = (int32_t)a2;
     }
+    insn = a2 < 0 ? I3401_SUBI : I3401_ADDI;
+    imm = a2 < 0 ? -a2 : a2;
+    /* Only plain ADD can split the offset without changing carry-out. */
+    if (imm > 0xfff && (imm & 0xfff)) {
+        tcg_out_insn_3401(s, insn, type, a0, a1, imm & ~0xfff);
+        a1 = a0;
+        imm &= 0xfff;
+    }
+    tcg_out_insn_3401(s, insn, type, a0, a1, imm);
 }
 
 static const TCGOutOpBinary outop_add = {
-    .base.static_constraint = C_O1_I2(r, r, rA),
+    .base.static_constraint = C_O1_I2(r, r, rAD),
     .out_rrr = tgen_add,
     .out_rri = tgen_addi,
 };
