@@ -186,6 +186,13 @@ bool write_cpustate_to_list(ARMCPU *cpu, bool kvm_sync)
     return ok;
 }
 
+static void gt_invalidate_irq_state(ARMCPU *cpu)
+{
+    if (tcg_enabled()) {
+        memset(cpu->gt_timer_irq_state, -1, sizeof(cpu->gt_timer_irq_state));
+    }
+}
+
 bool write_list_to_cpustate(ARMCPU *cpu)
 {
     int i;
@@ -193,6 +200,8 @@ bool write_list_to_cpustate(ARMCPU *cpu)
 
     arm_ptw_invalidate(cpu);
 
+    /* Restoring counter offsets can itself update the timer outputs. */
+    gt_invalidate_irq_state(cpu);
     for (i = 0; i < cpu->cpreg_array_len; i++) {
         uint32_t regidx = kvm_to_cpreg_id(cpu->cpreg_indexes[i]);
         uint64_t v = cpu->cpreg_values[i];
@@ -214,6 +223,8 @@ bool write_list_to_cpustate(ARMCPU *cpu)
             ok = false;
         }
     }
+    /* The interrupt controller restores its inputs independently. */
+    gt_invalidate_irq_state(cpu);
     return ok;
 }
 
@@ -1308,7 +1319,6 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
 {
     CPUARMState *env = &cpu->env;
     uint64_t cnthctl = env->cp15.cnthctl_el2;
-    ARMSecuritySpace ss = arm_security_space(env);
     /* ISTATUS && !IMASK */
     int irqstate = (env->cp15.c14_timer[timeridx].ctl & 6) == 4;
 
@@ -1316,13 +1326,23 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
      * If bit CNTHCTL_EL2.CNT[VP]MASK is set, it overrides IMASK.
      * It is RES0 in Secure and NonSecure state.
      */
-    if ((ss == ARMSS_Root || ss == ARMSS_Realm) &&
+    if (irqstate &&
         ((timeridx == GTIMER_VIRT && (cnthctl & R_CNTHCTL_CNTVMASK_MASK)) ||
          (timeridx == GTIMER_PHYS && (cnthctl & R_CNTHCTL_CNTPMASK_MASK)))) {
-        irqstate = 0;
+        ARMSecuritySpace ss = arm_security_space(env);
+        if (ss == ARMSS_Root || ss == ARMSS_Realm) {
+            irqstate = 0;
+        }
     }
 
-    qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    /* KVM and HVF can drive the same lines outside this function. */
+    if (!tcg_enabled()) {
+        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    } else if (cpu->gt_timer_irq_state[timeridx] != irqstate &&
+               cpu->gt_timer_outputs[timeridx]) {
+        cpu->gt_timer_irq_state[timeridx] = irqstate;
+        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    }
     trace_arm_gt_update_irq(timeridx, irqstate);
 }
 
@@ -1424,17 +1444,28 @@ uint64_t gt_direct_access_timer_offset(CPUARMState *env, int timeridx)
     }
 }
 
-static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+static void gt_recalc_timer_internal(ARMCPU *cpu, int timeridx, bool tval,
+                                     uint64_t count, uint64_t offset)
 {
     ARMGenericTimer *gt = &cpu->env.cp15.c14_timer[timeridx];
 
     if (gt->ctl & 1) {
         /*
          * Timer enabled: calculate and set current ISTATUS, irq, and
-         * reset timer to when ISTATUS next has to change
+         * reset timer to when ISTATUS next has to change.
+         * A physical TVAL access below EL2 uses the compare offset.
          */
-        uint64_t offset = gt_indirect_access_timer_offset(&cpu->env, timeridx);
-        uint64_t count = gt_get_countervalue(&cpu->env);
+        if (!tval || timeridx != GTIMER_PHYS ||
+            arm_current_el(&cpu->env) >= 2) {
+            offset = gt_indirect_access_timer_offset(&cpu->env, timeridx);
+        }
+        /*
+         * Only icount is stable throughout this instruction. A short TVAL
+         * may already have expired by the second sample on a running clock.
+         */
+        if (!tval || !icount_enabled()) {
+            count = gt_get_countervalue(&cpu->env);
+        }
         /* Note that this must be unsigned 64 bit arithmetic: */
         int istatus = count - offset >= gt->cval;
         uint64_t nexttick;
@@ -1476,10 +1507,19 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
     } else {
         /* Timer disabled: ISTATUS and timer output always clear */
         gt->ctl &= ~4;
-        timer_del(cpu->gt_timer[timeridx]);
+        /* TCG sysreg writes and the main virtual timer run under the BQL. */
+        if (!tcg_enabled() || !bql_locked() ||
+            timer_pending(cpu->gt_timer[timeridx])) {
+            timer_del(cpu->gt_timer[timeridx]);
+        }
         trace_arm_gt_recalc_disabled(timeridx);
     }
     gt_update_irq(cpu, timeridx);
+}
+
+static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+{
+    gt_recalc_timer_internal(cpu, timeridx, false, 0, 0);
 }
 
 static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1487,6 +1527,7 @@ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    cpu->gt_timer_irq_state[timeridx] = -1;
     timer_del(cpu->gt_timer[timeridx]);
 }
 
@@ -1539,10 +1580,13 @@ static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
 static void do_tval_write(CPUARMState *env, int timeridx, uint64_t value,
                           uint64_t offset)
 {
+    uint64_t count;
+
     trace_arm_gt_tval_write(timeridx, value);
-    env->cp15.c14_timer[timeridx].cval = gt_get_countervalue(env) - offset +
+    count = gt_get_countervalue(env);
+    env->cp15.c14_timer[timeridx].cval = count - offset +
                                          sextract64(value, 0, 32);
-    gt_recalc_timer(env_archcpu(env), timeridx);
+    gt_recalc_timer_internal(env_archcpu(env), timeridx, true, count, offset);
 }
 
 static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -6870,6 +6914,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         define_arm_cp_regs(cpu, t2ee_cp_reginfo);
     }
     if (arm_feature(env, ARM_FEATURE_GENERIC_TIMER)) {
+        gt_invalidate_irq_state(cpu);
         define_arm_cp_regs(cpu, generic_timer_cp_reginfo);
     }
     if (cpu_isar_feature(aa64_ecv_traps, cpu)) {
