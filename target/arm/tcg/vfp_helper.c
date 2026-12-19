@@ -474,6 +474,37 @@ uint32_t HELPER(bfcvt_pair)(uint64_t pair, float_status *status)
     return deposit32(lo, 16, 16, hi);
 }
 
+/* The source format and destination width are constants at each call. */
+static inline bool vfp_to_fixed(uint64_t x, int size, int width, bool is_signed,
+                                unsigned scale, FloatRoundMode mode,
+                                float_status *s, uint64_t *result)
+{
+    int frac = size == 64 ? 52 : size == 32 ? 23 : 10;
+    int bias = size == 64 ? 1023 : size == 32 ? 127 : 15;
+    bool neg = x >> (size - 1);
+    uint64_t sig = (1ULL << frac) | (x & ((1ULL << frac) - 1));
+    int exp = (int)extract64(x, frac, size - frac - 1) - bias;
+
+    /*
+     * Reserve one bit for rounding up. Leave saturation and negative
+     * unsigned conversions to softfloat, including its invalid_cvti flag.
+     * No exception may be raised before the last possible fallback.
+     */
+    if (unlikely(scale > 64 || mode > float_round_ties_away ||
+                 (neg && !is_signed) ||
+                 exp + (int)scale >= width - is_signed - 1)) {
+        return false;
+    }
+    exp += (int)scale;
+    if (exp < frac) {
+        sig = vfp_round_shift(sig, frac - MAX(exp, -2), neg, mode, true, s);
+    } else {
+        sig <<= exp - frac;
+    }
+    *result = neg ? -sig : sig;
+    return true;
+}
+
 /*
  * VFP3 fixed point conversion. The AArch32 versions of fix-to-float
  * must always round-to-nearest; the AArch64 ones honour the FPSCR
@@ -503,6 +534,13 @@ ftype HELPER(vfp_##name##to##p)(uint##isz##_t  x, uint32_t shift,      \
 uint##isz##_t HELPER(vfp_to##name##p##suff)(ftype x, uint32_t shift,      \
                                             float_status *fpst)           \
 {                                                                         \
+    uint64_t result;                                                      \
+                                                                          \
+    if (sizeof(itype##_t) >= 4 && float##fsz##_is_normal(x) &&             \
+        vfp_to_fixed((float##fsz)x, fsz, TYPE_WIDTH(itype##_t),            \
+                     TYPE_SIGNED(itype##_t), shift, ROUND, fpst, &result)) { \
+        return result;                                                    \
+    }                                                                     \
     if (unlikely(float##fsz##_is_any_nan(x))) {                           \
         float_raise(float_flag_invalid, fpst);                            \
         return 0;                                                         \
