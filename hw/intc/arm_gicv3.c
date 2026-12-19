@@ -146,44 +146,15 @@ static uint32_t gicr_int_pending(GICv3CPUState *cs)
     return pend;
 }
 
-static bool gicv3_get_priority(GICv3CPUState *cs, bool is_redist, int irq,
-                               uint8_t *prio)
-{
-    uint32_t nmi = 0x0;
-
-    if (is_redist) {
-        nmi = extract32(cs->gicr_inmir0, irq, 1);
-    } else {
-        nmi = gicv3_gicd_nmi_test(cs->gic, irq);
-    }
-
-    if (nmi) {
-        /* DS = 0 & Non-secure NMI */
-        if (!(cs->gic->gicd_ctlr & GICD_CTLR_DS) &&
-            ((is_redist && extract32(cs->gicr_igroupr0, irq, 1)) ||
-             (!is_redist && gicv3_gicd_group_test(cs->gic, irq)))) {
-            *prio = 0x80;
-        } else {
-            *prio = 0x0;
-        }
-
-        return true;
-    }
-
-    if (is_redist) {
-        *prio = cs->gicr_ipriorityr[irq];
-    } else {
-        *prio = cs->gic->gicd_ipriority[irq];
-    }
-
-    return false;
-}
-
 /* Consider an eligible SGI, PPI or SPI. */
-static bool gicv3_update_hppi(GICv3CPUState *cs, int irq)
+static inline bool gicv3_update_hppi(GICv3CPUState *cs, int irq,
+                                     uint8_t prio, bool nmi)
 {
-    uint8_t prio;
-    bool nmi = gicv3_get_priority(cs, irq < GIC_INTERNAL, irq, &prio);
+    if (nmi) {
+        /* Only non-secure NMIs with two security states use priority 0x80. */
+        prio = !(cs->gic->gicd_ctlr & GICD_CTLR_DS) &&
+               gicv3_irq_group(cs->gic, cs, irq) == GICV3_G1NS ? 0x80 : 0;
+    }
 
     if (!irqbetter(cs, irq, prio, nmi)) {
         return false;
@@ -202,7 +173,10 @@ static bool gicv3_scan_redist(GICv3CPUState *cs)
     bool seenbetter = false;
 
     while (pend) {
-        seenbetter |= gicv3_update_hppi(cs, ctz32(pend));
+        int irq = ctz32(pend);
+
+        seenbetter |= gicv3_update_hppi(cs, irq, cs->gicr_ipriorityr[irq],
+                                        cs->gicr_inmir0 & BIT32_MASK(irq));
         pend &= pend - 1;
     }
 
@@ -216,16 +190,19 @@ static bool gicv3_scan_redist(GICv3CPUState *cs)
     return seenbetter;
 }
 
-/* Scan [start, end), optionally restricting the search to one CPU. */
-static void gicv3_scan_spis(GICv3State *s, int start, int end,
-                            GICv3CPUState *only)
+/* Specialize the target filter for single-CPU and shared SPI scans. */
+static inline QEMU_ALWAYS_INLINE
+void gicv3_scan_spis(GICv3State *s, int start, int end,
+                     GICv3CPUState *only, bool marked_only)
 {
     for (int base = start & ~31; base < end; base += 32) {
         uint32_t pend = gicd_int_pending(s, base);
+        uint32_t nmis;
 
         if (!pend) {
             continue;
         }
+        nmis = *gic_bmp_ptr32(s->nmi, base);
         if (base < start) {
             pend &= UINT32_MAX << (start - base);
         }
@@ -237,8 +214,10 @@ static void gicv3_scan_spis(GICv3State *s, int start, int end,
             GICv3CPUState *cs = s->gicd_irouter_target[irq];
 
             pend &= pend - 1;
-            if (cs && (!only || cs == only)) {
-                gicv3_update_hppi(cs, irq);
+            if (cs && (!only || cs == only) &&
+                (!marked_only || cs->seenbetter)) {
+                gicv3_update_hppi(cs, irq, s->gicd_ipriority[irq],
+                                  nmis & BIT32_MASK(irq));
             }
         }
     }
@@ -250,8 +229,46 @@ static void gicv3_full_update_cpu_noirqset(GICv3CPUState *cs)
 
     cs->hppi.prio = 0xff;
     cs->hppi.nmi = false;
-    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, cs);
+    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, cs, false);
     gicv3_scan_redist(cs);
+}
+
+/*
+ * At least one CPU lost its previous HPPI. Share a single SPI scan if
+ * several CPUs need new winners, for instance after a bitmap write.
+ */
+static void gicv3_rescan_marked(GICv3State *s)
+{
+    GICv3CPUState *single = NULL;
+    unsigned int count = 0;
+
+    for (int i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *cs = &s->cpu[i];
+
+        if (cs->seenbetter) {
+            single = cs;
+            count++;
+        }
+    }
+    if (count == 1) {
+        gicv3_full_update_cpu_noirqset(single);
+        return;
+    }
+
+    for (int i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *cs = &s->cpu[i];
+
+        if (cs->seenbetter) {
+            cs->hppi.prio = 0xff;
+            cs->hppi.nmi = false;
+        }
+    }
+    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, NULL, count < s->num_cpu);
+    for (int i = 0; i < s->num_cpu; i++) {
+        if (s->cpu[i].seenbetter) {
+            gicv3_scan_redist(&s->cpu[i]);
+        }
+    }
 }
 
 static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
@@ -262,25 +279,23 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
          cs->hppi.irq >= GICV3_LPI_INTID_START)) {
         GICv3State *s = cs->gic;
 
-        gicv3_full_update_cpu_noirqset(cs);
+        cs->seenbetter = true;
+        gicv3_rescan_marked(s);
+        /* Other marked CPUs still need a line refresh. */
         cs->seenbetter = false;
-        for (int i = 0; i < s->num_cpu; i++) {
-            GICv3CPUState *other = &s->cpu[i];
+        if (!(s->gicd_ctlr & GICD_CTLR_DS)) {
+            /*
+             * A CPU without EL3 maps G1S to G0 in gicv3_cpuif_update().
+             * Restore the distributor group as a global rescan would.
+             */
+            for (int i = 0; i < s->num_cpu; i++) {
+                GICv3CPUState *other = &s->cpu[i];
 
-            if (other == cs) {
-                continue;
-            }
-            if (other->seenbetter) {
-                /* Keep the flag until we also refresh this CPU's lines. */
-                gicv3_full_update_cpu_noirqset(other);
-            } else if (!(s->gicd_ctlr & GICD_CTLR_DS) &&
-                       other->hppi.prio != 0xff &&
-                       other->hppi.grp == GICV3_G0) {
-                /*
-                 * A CPU without EL3 maps G1S to G0 in gicv3_cpuif_update().
-                 * Restore the distributor group as a global rescan would.
-                 */
-                other->hppi.grp = gicv3_irq_group(s, other, other->hppi.irq);
+                if (other != cs && other->hppi.prio != 0xff &&
+                    other->hppi.grp == GICV3_G0) {
+                    other->hppi.grp = gicv3_irq_group(s, other,
+                                                      other->hppi.irq);
+                }
             }
         }
     }
@@ -301,7 +316,8 @@ static bool gicv3_update_spi(GICv3State *s, GICv3CPUState *cs, int irq)
 {
     return s->gicd_irouter_target[irq] == cs &&
            (gicd_int_pending(s, irq & ~31) & BIT32_MASK(irq)) &&
-           gicv3_update_hppi(cs, irq);
+           gicv3_update_hppi(cs, irq, s->gicd_ipriority[irq],
+                             gicv3_gicd_nmi_test(s, irq));
 }
 
 /*
@@ -327,7 +343,7 @@ static bool gicv3_update_noirqset(GICv3State *s, int start, int len)
             winner = cs;
         }
     } else {
-        gicv3_scan_spis(s, start, end, NULL);
+        gicv3_scan_spis(s, start, end, NULL, false);
     }
 
     for (int i = 0; i < s->num_cpu; i++) {
@@ -345,13 +361,7 @@ static bool gicv3_update_noirqset(GICv3State *s, int start, int len)
     }
 
     if (invalidated) {
-        for (int i = 0; i < s->num_cpu; i++) {
-            GICv3CPUState *cs = &s->cpu[i];
-
-            if (cs->seenbetter) {
-                gicv3_full_update_cpu_noirqset(cs);
-            }
-        }
+        gicv3_rescan_marked(s);
     }
     return invalidated;
 }
@@ -379,17 +389,11 @@ void gicv3_update(GICv3State *s, int start, int len)
 
 void gicv3_full_update_noirqset(GICv3State *s)
 {
-    /* A global change needs just one distributor scan across all CPUs. */
+    /* An incoming migration also refreshes the routing cache later. */
     for (int i = 0; i < s->num_cpu; i++) {
-        s->cpu[i].hppi.prio = 0xff;
-        s->cpu[i].hppi.nmi = false;
-        /* An incoming migration also refreshes the routing cache later. */
         s->cpu[i].seenbetter = true;
     }
-    gicv3_scan_spis(s, GIC_INTERNAL, s->num_irq, NULL);
-    for (int i = 0; i < s->num_cpu; i++) {
-        gicv3_scan_redist(&s->cpu[i]);
-    }
+    gicv3_rescan_marked(s);
 }
 
 void gicv3_full_update(GICv3State *s)
