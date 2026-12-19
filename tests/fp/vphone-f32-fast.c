@@ -1,138 +1,296 @@
 /*
- * vphone-linux: check target/arm/tcg/vec-f32-fast.h against softfloat.
- *
- * For each operation (add, sub, mul, fused multiply-add and -subtract, with
- * and without a by-element operand) on 64-, 128- and 256-bit vectors, random
- * inputs drawn to hit every edge vf32_fast() must refuse (NaN, infinity,
- * denormal, overflow, underflow, inexact zero) run through vf32_fast() and
- * through softfloat lane by lane, as the generic helpers do. Wherever
- * vf32_fast() accepts a vector, its lanes must equal softfloat's bit for bit,
- * and softfloat must have raised no flag the status did not already hold.
- * Where it refuses, the host's MXCSR must be as it was (with native FP the
- * MXCSR flags are the guest's), and with MXCSR not rounding to nearest (the
- * guest's FPCR.RMode under native FP) it must refuse everything.
+ * Differential test of the ARM helper fast paths against integer softfloat.
+ * Build for baseline x86-64 and run with and without CPU FMA support.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "../../target/arm/tcg/vec-f32-fast.h"
 
-static uint64_t rng = 0x9e3779b97f4a7c15ULL;
+typedef union {
+    uint32_t s[68];
+    uint64_t d[34];
+} Vec;
 
-static uint32_t rnd32(void)
+static const char *const names[] = {
+    "add", "sub", "mul", "fma", "fms", "div", "abd",
+};
+
+static uint64_t rng = 0x9e3779b97f4a7c15ULL;
+static long run[2][ARRAY_SIZE(names)], taken[2][ARRAY_SIZE(names)];
+static int failures;
+static bool enabled, fma_available;
+
+static uint64_t random_bits(void)
 {
     rng ^= rng << 13;
     rng ^= rng >> 7;
     rng ^= rng << 17;
-    return rng >> 16;
+    return rng;
 }
 
-/* An input lane: mostly ordinary normals, often an edge case. */
-static uint32_t pick(void)
+static uint64_t lane(const Vec *v, bool wide, int i)
 {
-    uint32_t sign = rnd32() & 0x80000000u;
+    return wide ? v->d[i] : v->s[i];
+}
 
-    switch (rnd32() % 16) {
-    case 0:  return sign;                                   /* +-0 */
-    case 1:  return sign | (rnd32() & 0x007fffffu);         /* denormal */
-    case 2:  return sign | 0x7f800000u;                     /* infinity */
-    case 3:  return 0x7fc00000u | (rnd32() & 0x3fffff);     /* NaN */
-    case 4:  return sign | ((1 + rnd32() % 24) << 23) | (rnd32() & 0x7fffff); /* tiny normal */
-    case 5:  return sign | ((230 + rnd32() % 25) << 23) | (rnd32() & 0x7fffff); /* huge */
-    case 6:  return sign | (127u << 23);                    /* +-1 */
-    default: return sign | ((100 + rnd32() % 56) << 23) | (rnd32() & 0x7fffff);
+static void put(Vec *v, bool wide, int i, uint64_t x)
+{
+    if (wide) {
+        v->d[i] = x;
+    } else {
+        v->s[i] = x;
     }
 }
 
-static const char *const names[] = { "add", "sub", "mul", "fma", "fms" };
+static uint64_t sign_bit(bool wide)
+{
+    return 1ULL << (wide ? 63 : 31);
+}
+
+static uint64_t magnitude(uint64_t x, bool wide)
+{
+    return x & (sign_bit(wide) - 1);
+}
+
+/* Both signs of each entry are used, including the two kinds of NaN. */
+static const uint64_t edges[][2] = {
+    { 0, 0 },
+    { 1, 1 },
+    { 0x007fffff, 0x000fffffffffffff },
+    { 0x00800000, 0x0010000000000000 },
+    { 0x00800001, 0x0010000000000001 },
+    { 0x3f000000, 0x3fe0000000000000 },
+    { 0x3f7fffff, 0x3fefffffffffffff },
+    { 0x3f800000, 0x3ff0000000000000 },
+    { 0x3f800001, 0x3ff0000000000001 },
+    { 0x40000000, 0x4000000000000000 },
+    { 0x40400000, 0x4008000000000000 },
+    { 0x7f7fffff, 0x7fefffffffffffff },
+    { 0x7f800000, 0x7ff0000000000000 },
+    { 0x7f800001, 0x7ff0000000000001 },
+    { 0x7fc00001, 0x7ff8000000000001 },
+};
+
+static uint64_t edge(unsigned i, bool wide)
+{
+    return edges[i / 2][wide] | (i & 1 ? sign_bit(wide) : 0);
+}
+
+static uint64_t pick(bool wide)
+{
+    uint64_t x = random_bits();
+    int shift = wide ? 52 : 23;
+
+    switch (x & 7) {
+    case 0:
+    case 1:
+        return edge(random_bits() % (2 * ARRAY_SIZE(edges)), wide);
+    case 2:
+    case 3:
+        return random_bits();
+    default:
+        /* Concentrate the remaining exponents around 1. */
+        return (random_bits() & (sign_bit(wide) | ((1ULL << shift) - 1))) |
+               (((wide ? 992 : 96) + ((x >> 3) & 63)) << shift);
+    }
+}
+
+static bool fused(int op)
+{
+    return op == VF32_FMA || op == VF32_FMS;
+}
+
+static uint64_t reference(int op, bool wide, uint64_t n, uint64_t m,
+                          uint64_t a, float_status *s)
+{
+#define SOFT(fn, ...) (wide ? float64_##fn(__VA_ARGS__, s) \
+                            : float32_##fn(__VA_ARGS__, s))
+    switch (op) {
+    case VF32_ADD:
+        return SOFT(add, n, m);
+    case VF32_SUB:
+        return SOFT(sub, n, m);
+    case VF32_MUL:
+        return SOFT(mul, n, m);
+    case VF32_FMS:
+        n ^= sign_bit(wide);
+        /* fall through */
+    case VF32_FMA:
+        return SOFT(muladd, n, m, a, 0);
+    case VF32_DIV:
+        return SOFT(div, n, m);
+    case VF32_ABD:
+        return magnitude(SOFT(sub, n, m), wide);
+    default:
+        abort();
+    }
+#undef SOFT
+}
+
+/* Scalar acceptance oracle, independent of the packed exponent tests. */
+static bool accept_lane(int op, bool wide, uint64_t n, uint64_t m,
+                        uint64_t a, uint64_t r)
+{
+    uint64_t min = wide ? 0x0010000000000000 : 0x00800000;
+    uint64_t inf = wide ? 0x7ff0000000000000 : 0x7f800000;
+
+    n = magnitude(n, wide);
+    m = magnitude(m, wide);
+    a = magnitude(a, wide);
+    r = magnitude(r, wide);
+    if ((n && n < min) || n >= inf || (m && m < min) || m >= inf ||
+        (fused(op) && ((a && a < min) || a >= inf)) ||
+        (op == VF32_DIV && !m)) {
+        return false;
+    }
+    if (r) {
+        return r > min && r < inf;
+    }
+    if (fused(op) || op == VF32_MUL) {
+        return !n || !m;
+    }
+    return op != VF32_DIV || !n;
+}
+
+static void check(int op, bool wide, int bytes, int idx, int alias,
+                  Vec *n, Vec *m, Vec *a, unsigned csr, unsigned options)
+{
+    Vec dest, before, ref;
+    Vec *d = (Vec *[]){ &dest, n, m, a }[alias];
+    int size = wide ? 8 : 4;
+    int segment = 16 / size;
+    float_status s = { 0 };
+    bool ok, expect;
+    unsigned now;
+
+    set_default_nan_mode(true, &s);
+    set_float_default_nan_pattern(0x40, &s);
+    set_float_2nan_prop_rule(float_2nan_prop_s_ab, &s);
+    set_float_3nan_prop_rule(float_3nan_prop_s_cab, &s);
+    set_float_infzeronan_rule(float_infzeronan_dnan_never, &s);
+    set_float_rounding_mode(options & 1 ? float_round_to_zero
+                                        : float_round_nearest_even, &s);
+    set_float_exception_flags(options & 2 ? 0 : float_flag_inexact, &s);
+    set_flush_to_zero(options & 4, &s);
+    set_flush_inputs_to_zero(options & 8, &s);
+    set_float_detect_tininess(options & 16, &s);
+
+    float_status fs = s, rs = s;
+    expect = enabled && !(options & 3) && (csr & ~63) == 0x1f80 &&
+             (!fused(op) || fma_available);
+    memset(&dest, 0x5a, bytes + 16);
+    memcpy(&before, d, bytes + 16);
+    memcpy(&ref, d, bytes + 16);
+    for (int i = 0; i < bytes / size; i++) {
+        int j = idx < 0 ? i : i / segment * segment + idx;
+        uint64_t x = lane(n, wide, i), y = lane(m, wide, j);
+        uint64_t z = lane(a, wide, i);
+        uint64_t r = reference(op, wide, x, y, z, &rs);
+
+        put(&ref, wide, i, r);
+        expect &= accept_lane(op, wide, x, y, z, r);
+    }
+    expect &= get_float_exception_flags(&rs) == get_float_exception_flags(&s);
+
+    _mm_setcsr(csr);
+    ok = wide ? vf64_fast(d, n, m, fused(op) ? a : NULL, &fs, bytes, op, idx)
+              : vf32_fast(d, n, m, fused(op) ? a : NULL, &fs, bytes, op, idx);
+    now = vf_csr();
+    _mm_setcsr(0x1f80);
+    run[wide][op]++;
+    taken[wide][op] += ok;
+    if (ok != expect || memcmp(d, ok ? &ref : &before, bytes + 16) ||
+        memcmp(&s, &fs, sizeof(s)) ||
+        (now != csr && (!ok || now != (csr | _MM_EXCEPT_INEXACT)))) {
+        if (failures++ < 8) {
+            printf("%s%u bytes=%d idx=%d alias=%d opts=%#x MXCSR=%#x->%#x "
+                   "taken=%d expected=%d flags=%#x->%#x\n",
+                   names[op], size * 8, bytes, idx, alias, options, csr, now,
+                   ok, expect, get_float_exception_flags(&s),
+                   get_float_exception_flags(&rs));
+            for (int i = 0; i < bytes / size; i++) {
+                printf("  lane %d got=%016" PRIx64 " soft=%016" PRIx64 "\n",
+                       i, lane(d, wide, i), lane(&ref, wide, i));
+            }
+        }
+    }
+}
+
+static void boundaries(bool wide)
+{
+    unsigned count = 2 * ARRAY_SIZE(edges);
+    Vec n = { 0 }, m = { 0 }, a = { 0 };
+
+    for (int op = 0; op < ARRAY_SIZE(names); op++) {
+        for (int i = 0; i < count; i++) {
+            for (int j = 0; j < count; j++) {
+                for (int k = 0; k < (fused(op) ? count : 1); k++) {
+                    for (int l = 0; l < (wide ? 2 : 4); l++) {
+                        put(&n, wide, l, edge(i, wide));
+                        put(&m, wide, l, edge(j, wide));
+                        put(&a, wide, l, edge(k, wide));
+                    }
+                    check(op, wide, 16, -1, (i + j + k) % 4,
+                          &n, &m, &a, 0x1f85, 0);
+                }
+            }
+        }
+    }
+    /* The first segment raises inexact, the last has an SNaN. */
+    for (int i = 0; i < (wide ? 32 : 64); i++) {
+        put(&n, wide, i, wide ? 0x3ff0000000000000 : 0x3f800000);
+        put(&m, wide, i, wide ? 0x4008000000000000 : 0x40400000);
+    }
+    put(&m, wide, wide ? 31 : 63, wide ? 0x7ff0000000000001 : 0x7f800001);
+    check(VF32_DIV, wide, 256, -1, 2, &n, &m, &a, 0x1f89, 0);
+}
 
 int main(int argc, char **argv)
 {
-    long trials = argc > 1 ? atol(argv[1]) : 2000000;
-    long accepted[5] = { 0 }, run[5] = { 0 };
-    int failures = 0;
+    long trials = argc > 1 ? atol(argv[1]) : 5000000;
+    const char *e = getenv("VPHONE_FAST_F32");
+    Vec n = { 0 }, m = { 0 }, a = { 0 };
 
+    enabled = !e || *e != '0';
+    fma_available = __builtin_cpu_supports("fma");
+    softfloat_hardfloat_disabled = true;
+    boundaries(false);
+    boundaries(true);
     for (long t = 0; t < trials; t++) {
-        int op = rnd32() % 5;
-        intptr_t oprsz = (intptr_t[]){ 8, 16, 32 }[rnd32() % 3];
-        intptr_t idx = rnd32() % 2 ? -1 : (intptr_t)(rnd32() % (oprsz == 8 ? 2 : 4));
-        uint32_t n[16], m[16], a[16], d[16], ref[16];
-        float_status s = { 0 };
+        bool wide = random_bits() & 1;
+        int op = random_bits() % ARRAY_SIZE(names);
+        int bytes = (int[]){ wide ? 16 : 8, 16, 16, 32 }[random_bits() % 4];
+        int lanes = MAX(bytes, 16) / (wide ? 8 : 4);
+        int idx = -1;
+        unsigned options = random_bits() & 31;
+        unsigned csr = 0x1f80 | (random_bits() & 63);
 
-        set_float_rounding_mode(rnd32() % 8 ? float_round_nearest_even
-                                             : float_round_to_zero, &s);
-        set_float_exception_flags(rnd32() % 8 ? float_flag_inexact : 0, &s);
-        set_default_nan_mode(true, &s);
-        set_float_default_nan_pattern(0b01000000, &s);   /* as target/arm/cpu.c */
-        set_float_2nan_prop_rule(float_2nan_prop_s_ab, &s);
-        set_float_3nan_prop_rule(float_3nan_prop_s_cab, &s);
-        set_float_infzeronan_rule(float_infzeronan_dnan_never, &s);
-        for (int i = 0; i < 16; i++) {
-            n[i] = pick();
-            m[i] = pick();
-            a[i] = pick();
-            /* exact cancellations, for the zero rules */
-            if (rnd32() % 8 == 0) {
-                m[i] = op == VF32_SUB ? n[i] : n[i] ^ 0x80000000u;
-            }
-            if (rnd32() % 8 == 0 && op >= VF32_FMA) {
-                float_status x = s;
-                a[i] = float32_mul(n[i], m[i], &x) ^ (op == VF32_FMS ? 0 : 0x80000000u);
-            }
-            d[i] = ref[i] = 0xdeadbeef;
+        if (random_bits() % 4) {
+            options &= ~3;
         }
-
-        /* softfloat, lane by lane, as the generic helpers do */
-        float_status rs = s;
-        int seg = (oprsz < 16 ? oprsz : 16) / 4;
-        for (int i = 0; i < oprsz / 4; i++) {
-            uint32_t mm = idx >= 0 ? m[(i / seg) * seg + idx] : m[i];
-            switch (op) {
-            case VF32_ADD: ref[i] = float32_add(n[i], mm, &rs); break;
-            case VF32_SUB: ref[i] = float32_sub(n[i], mm, &rs); break;
-            case VF32_MUL: ref[i] = float32_mul(n[i], mm, &rs); break;
-            case VF32_FMA: ref[i] = float32_muladd(n[i], mm, a[i], 0, &rs); break;
-            case VF32_FMS: ref[i] = float32_muladd(n[i] ^ 0x80000000u, mm, a[i], 0, &rs); break;
-            }
+        if (random_bits() % 8 == 0) {
+            csr |= (1 + random_bits() % 3) << 13;
         }
-        if (idx >= 0 && op != VF32_MUL && op < VF32_FMA) {
-            continue;   /* by-element add/sub do not exist */
+        if (random_bits() % 32 == 0) {
+            csr |= random_bits() & 1 ? _MM_FLUSH_ZERO_ON : _MM_DENORMALS_ZERO_ON;
         }
-
-        float_status fs = s;
-        unsigned csr = 0x1f80 | (rnd32() % 16 == 0 ? (1 + rnd32() % 3) << 13 : 0);
-        bool ok;
-
-        _mm_setcsr(csr);
-        run[op]++;
-        ok = vf32_fast(d, n, m, op >= VF32_FMA ? a : NULL, &fs, oprsz, op, idx);
-        if ((!ok && _mm_getcsr() != csr) || (ok && (csr & 0x6000))) {
-            if (failures++ < 10) {
-                printf("MXCSR %s: %#x -> %#x, %s\n", names[op], csr,
-                       _mm_getcsr(), ok ? "taken" : "refused");
-            }
+        if ((op == VF32_MUL || fused(op)) && random_bits() % 2) {
+            idx = random_bits() % (wide ? 2 : 4);
         }
-        _mm_setcsr(0x1f80);
-        if (!ok) {
-            continue;
+        for (int i = 0; i < lanes; i++) {
+            put(&n, wide, i, pick(wide));
+            put(&m, wide, i, pick(wide));
+            put(&a, wide, i, pick(wide));
         }
-        accepted[op]++;
-        bool bad = memcmp(d, ref, oprsz) != 0 ||
-                   get_float_exception_flags(&rs) != get_float_exception_flags(&s);
-        if (bad && failures++ < 10) {
-            printf("MISMATCH %s oprsz %ld idx %ld flags %#x -> soft %#x\n", names[op],
-                   (long)oprsz, (long)idx, get_float_exception_flags(&s),
-                   get_float_exception_flags(&rs));
-            for (int i = 0; i < oprsz / 4; i++) {
-                printf("  lane %d: n %08x m %08x a %08x fast %08x soft %08x\n",
-                       i, n[i], m[i], a[i], d[i], ref[i]);
-            }
-        }
+        check(op, wide, bytes, idx, random_bits() % 4, &n, &m, &a,
+              csr, options);
     }
-    for (int op = 0; op < 5; op++) {
-        printf("%s: %ld vectors, %ld taken by the fast path\n", names[op], run[op],
-               accepted[op]);
+    printf("enabled=%d FMA=%d random=%ld\n", enabled, fma_available, trials);
+    for (int op = 0; op < ARRAY_SIZE(names); op++) {
+        printf("%s 32=%ld/%ld 64=%ld/%ld\n", names[op], taken[0][op],
+               run[0][op], taken[1][op], run[1][op]);
     }
-    printf("%s: %d mismatch(es)\n", failures ? "FAIL" : "OK", failures);
+    printf("%s %d mismatch(es)\n", failures ? "FAIL" : "OK", failures);
     return failures != 0;
 }

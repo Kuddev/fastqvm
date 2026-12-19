@@ -1511,61 +1511,54 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)
     return float32_div(op1, float32_two, stat);
 }
 
-#define DO_3OP(NAME, FUNC, TYPE) \
+#define DO_3OP_FAST(NAME, FUNC, TYPE, FAST)                                \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
                   float_status *stat, uint32_t desc)                       \
 {                                                                          \
     intptr_t i, oprsz = simd_oprsz(desc);                                  \
     TYPE *d = vd, *n = vn, *m = vm;                                        \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {                           \
-        d[i] = FUNC(n[i], m[i], stat);                                     \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-/* The float32 forms try vf32_fast() first. */
-#define DO_3OP_F32(NAME, FUNC, OP)                                         \
-void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
-                  float_status *stat, uint32_t desc)                       \
-{                                                                          \
-    intptr_t i, oprsz = simd_oprsz(desc);                                  \
-    float32 *d = vd, *n = vn, *m = vm;                                     \
-    if (!vf32_fast(vd, vn, vm, NULL, stat, oprsz, OP, -1)) {               \
-        for (i = 0; i < oprsz / sizeof(float32); i++) {                    \
+    if (!(FAST)) {                                                         \
+        for (i = 0; i < oprsz / sizeof(TYPE); i++) {                       \
             d[i] = FUNC(n[i], m[i], stat);                                 \
         }                                                                  \
     }                                                                      \
     clear_tail(d, oprsz, simd_maxsz(desc));                                \
 }
 
+#define DO_3OP(NAME, FUNC, TYPE)                                           \
+    DO_3OP_FAST(NAME, FUNC, TYPE, false)
+#define DO_3OP_FP(NAME, FUNC, BITS, OP)                                    \
+    DO_3OP_FAST(NAME, FUNC, float##BITS,                                   \
+        vf##BITS##_fast(vd, vn, vm, NULL, stat, oprsz, VF##BITS##_##OP, -1))
+
 DO_3OP(gvec_fadd_b16, bfloat16_add, float16)
 DO_3OP(gvec_fadd_h, float16_add, float16)
-DO_3OP_F32(gvec_fadd_s, float32_add, VF32_ADD)
-DO_3OP(gvec_fadd_d, float64_add, float64)
+DO_3OP_FP(gvec_fadd_s, float32_add, 32, ADD)
+DO_3OP_FP(gvec_fadd_d, float64_add, 64, ADD)
 DO_3OP(gvec_bfadd, bfloat16_add, bfloat16)
 
 DO_3OP(gvec_fsub_b16, bfloat16_sub, float16)
 DO_3OP(gvec_fsub_h, float16_sub, float16)
-DO_3OP_F32(gvec_fsub_s, float32_sub, VF32_SUB)
-DO_3OP(gvec_fsub_d, float64_sub, float64)
+DO_3OP_FP(gvec_fsub_s, float32_sub, 32, SUB)
+DO_3OP_FP(gvec_fsub_d, float64_sub, 64, SUB)
 DO_3OP(gvec_bfsub, bfloat16_sub, bfloat16)
 
 DO_3OP(gvec_fmul_b16, bfloat16_mul, float16)
 DO_3OP(gvec_fmul_h, float16_mul, float16)
-DO_3OP_F32(gvec_fmul_s, float32_mul, VF32_MUL)
-DO_3OP(gvec_fmul_d, float64_mul, float64)
+DO_3OP_FP(gvec_fmul_s, float32_mul, 32, MUL)
+DO_3OP_FP(gvec_fmul_d, float64_mul, 64, MUL)
 
 DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
 DO_3OP(gvec_ftsmul_s, float32_ftsmul, float32)
 DO_3OP(gvec_ftsmul_d, float64_ftsmul, float64)
 
 DO_3OP(gvec_fabd_h, float16_abd, float16)
-DO_3OP(gvec_fabd_s, float32_abd, float32)
-DO_3OP(gvec_fabd_d, float64_abd, float64)
+DO_3OP_FP(gvec_fabd_s, float32_abd, 32, ABD)
+DO_3OP_FP(gvec_fabd_d, float64_abd, 64, ABD)
 
 DO_3OP(gvec_ah_fabd_h, float16_ah_abd, float16)
-DO_3OP(gvec_ah_fabd_s, float32_ah_abd, float32)
-DO_3OP(gvec_ah_fabd_d, float64_ah_abd, float64)
+DO_3OP_FP(gvec_ah_fabd_s, float32_ah_abd, 32, ABD)
+DO_3OP_FP(gvec_ah_fabd_d, float64_ah_abd, 64, ABD)
 
 DO_3OP(gvec_fceq_h, float16_ceq, float16)
 DO_3OP(gvec_fceq_s, float32_ceq, float32)
@@ -1611,8 +1604,8 @@ DO_3OP(gvec_rsqrts_nf_s, float32_rsqrts_nf, float32)
 
 #ifdef TARGET_AARCH64
 DO_3OP(gvec_fdiv_h, float16_div, float16)
-DO_3OP(gvec_fdiv_s, float32_div, float32)
-DO_3OP(gvec_fdiv_d, float64_div, float64)
+DO_3OP_FP(gvec_fdiv_s, float32_div, 32, DIV)
+DO_3OP_FP(gvec_fdiv_d, float64_div, 64, DIV)
 
 DO_3OP(gvec_fmulx_h, helper_advsimd_mulxh, float16)
 DO_3OP(gvec_fmulx_s, helper_vfp_mulxs, float32)
@@ -1650,6 +1643,8 @@ DO_3OP(gvec_ah_fmax_b16, helper_sme2_ah_fmax_b16, bfloat16)
 DO_3OP(gvec_ah_fmin_b16, helper_sme2_ah_fmin_b16, bfloat16)
 
 #endif
+#undef DO_3OP_FP
+#undef DO_3OP_FAST
 #undef DO_3OP
 
 /* Non-fused multiply-add (unlike float16_muladd etc, which are fused) */
@@ -1750,32 +1745,25 @@ static float64 float64_ah_mulsub_f(float64 dest, float64 op1, float64 op2,
     return float64_muladd(op1, op2, dest, float_muladd_negate_product, stat);
 }
 
-#define DO_MULADD(NAME, FUNC, TYPE)                                        \
+#define DO_MULADD_FAST(NAME, FUNC, TYPE, FAST)                             \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
                   float_status *stat, uint32_t desc)                       \
 {                                                                          \
     intptr_t i, oprsz = simd_oprsz(desc);                                  \
     TYPE *d = vd, *n = vn, *m = vm;                                        \
-    for (i = 0; i < oprsz / sizeof(TYPE); i++) {                           \
-        d[i] = FUNC(d[i], n[i], m[i], stat);                               \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-/* d = d + n * m (FMA) or d - n * m (FMS), fused: vf32_fast() first. */
-#define DO_MULADD_F32(NAME, FUNC, OP)                                      \
-void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
-                  float_status *stat, uint32_t desc)                       \
-{                                                                          \
-    intptr_t i, oprsz = simd_oprsz(desc);                                  \
-    float32 *d = vd, *n = vn, *m = vm;                                     \
-    if (!vf32_fast(vd, vn, vm, vd, stat, oprsz, OP, -1)) {                 \
-        for (i = 0; i < oprsz / sizeof(float32); i++) {                    \
+    if (!(FAST)) {                                                         \
+        for (i = 0; i < oprsz / sizeof(TYPE); i++) {                       \
             d[i] = FUNC(d[i], n[i], m[i], stat);                           \
         }                                                                  \
     }                                                                      \
     clear_tail(d, oprsz, simd_maxsz(desc));                                \
 }
+
+#define DO_MULADD(NAME, FUNC, TYPE)                                        \
+    DO_MULADD_FAST(NAME, FUNC, TYPE, false)
+#define DO_MULADD_FP(NAME, FUNC, BITS, OP)                                 \
+    DO_MULADD_FAST(NAME, FUNC, float##BITS,                                \
+        vf##BITS##_fast(vd, vn, vm, vd, stat, oprsz, VF##BITS##_##OP, -1))
 
 DO_MULADD(gvec_fmla_nf_h, float16_muladd_nf, float16)
 DO_MULADD(gvec_fmla_nf_s, float32_muladd_nf, float32)
@@ -1784,13 +1772,13 @@ DO_MULADD(gvec_fmls_nf_h, float16_mulsub_nf, float16)
 DO_MULADD(gvec_fmls_nf_s, float32_mulsub_nf, float32)
 
 DO_MULADD(gvec_vfma_h, float16_muladd_f, float16)
-DO_MULADD_F32(gvec_vfma_s, float32_muladd_f, VF32_FMA)
-DO_MULADD(gvec_vfma_d, float64_muladd_f, float64)
+DO_MULADD_FP(gvec_vfma_s, float32_muladd_f, 32, FMA)
+DO_MULADD_FP(gvec_vfma_d, float64_muladd_f, 64, FMA)
 DO_MULADD(gvec_bfmla, bfloat16_muladd_f, bfloat16)
 
 DO_MULADD(gvec_vfms_h, float16_mulsub_f, float16)
-DO_MULADD_F32(gvec_vfms_s, float32_mulsub_f, VF32_FMS)
-DO_MULADD(gvec_vfms_d, float64_mulsub_f, float64)
+DO_MULADD_FP(gvec_vfms_s, float32_mulsub_f, 32, FMS)
+DO_MULADD_FP(gvec_vfms_d, float64_mulsub_f, 64, FMS)
 DO_MULADD(gvec_bfmls, bfloat16_mulsub_f, bfloat16)
 
 DO_MULADD(gvec_ah_vfms_h, float16_ah_mulsub_f, float16)
@@ -1798,6 +1786,8 @@ DO_MULADD(gvec_ah_vfms_s, float32_ah_mulsub_f, float32)
 DO_MULADD(gvec_ah_vfms_d, float64_ah_mulsub_f, float64)
 DO_MULADD(gvec_ah_bfmls, bfloat16_ah_mulsub_f, bfloat16)
 
+#undef DO_MULADD_FP
+#undef DO_MULADD_FAST
 #undef DO_MULADD
 
 /*
@@ -1875,7 +1865,7 @@ DO_MUL_IDX(d, uint64_t, H8, IDX_PRODUCT)
 #undef IDX_MLA
 #undef IDX_MLS
 
-#define DO_FMUL_IDX(NAME, ADD, MUL, TYPE, H)                               \
+#define DO_FMUL_IDX_FAST(NAME, ADD, MUL, TYPE, H, FAST)                    \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
                   float_status *stat, uint32_t desc)                       \
 {                                                                          \
@@ -1883,38 +1873,28 @@ void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
     intptr_t segment = MIN(16, oprsz) / sizeof(TYPE);                      \
     intptr_t idx = simd_data(desc);                                        \
     TYPE *d = vd, *n = vn, *m = vm;                                        \
-    for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {                  \
-        TYPE mm = m[H(i + idx)];                                           \
-        for (j = 0; j < segment; j++) {                                    \
-            d[i + j] = ADD(d[i + j], MUL(n[i + j], mm, stat), stat);       \
+    if (!(FAST)) {                                                         \
+        for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {              \
+            TYPE mm = m[H(i + idx)];                                       \
+            for (j = 0; j < segment; j++) {                                \
+                d[i + j] = ADD(d[i + j], MUL(n[i + j], mm, stat), stat);   \
+            }                                                              \
         }                                                                  \
     }                                                                      \
     clear_tail(d, oprsz, simd_maxsz(desc));                                \
 }
 
+#define DO_FMUL_IDX(NAME, ADD, MUL, TYPE, H)                               \
+    DO_FMUL_IDX_FAST(NAME, ADD, MUL, TYPE, H, false)
+
 #define nop(N, M, S) (M)
 
 DO_FMUL_IDX(gvec_fmul_idx_b16, nop, bfloat16_mul, float16, H2)
 DO_FMUL_IDX(gvec_fmul_idx_h, nop, float16_mul, float16, H2)
-void HELPER(gvec_fmul_idx_s)(void *vd, void *vn, void *vm,
-                             float_status *stat, uint32_t desc)
-{
-    intptr_t i, j, oprsz = simd_oprsz(desc);
-    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
-    intptr_t idx = simd_data(desc);
-    float32 *d = vd, *n = vn, *m = vm;
-
-    if (!vf32_fast(vd, vn, vm, NULL, stat, oprsz, VF32_MUL, idx)) {
-        for (i = 0; i < oprsz / sizeof(float32); i += segment) {
-            float32 mm = m[H4(i + idx)];
-            for (j = 0; j < segment; j++) {
-                d[i + j] = float32_mul(n[i + j], mm, stat);
-            }
-        }
-    }
-    clear_tail(d, oprsz, simd_maxsz(desc));
-}
-DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
+DO_FMUL_IDX_FAST(gvec_fmul_idx_s, nop, float32_mul, float32, H4,
+    vf32_fast(vd, vn, vm, NULL, stat, oprsz, VF32_MUL, idx))
+DO_FMUL_IDX_FAST(gvec_fmul_idx_d, nop, float64_mul, float64, H8,
+    vf64_fast(vd, vn, vm, NULL, stat, oprsz, VF64_MUL, idx))
 
 #ifdef TARGET_AARCH64
 
@@ -1935,9 +1915,10 @@ DO_FMUL_IDX(gvec_fmla_nf_idx_s, float32_add, float32_mul, float32, H4)
 DO_FMUL_IDX(gvec_fmls_nf_idx_h, float16_sub, float16_mul, float16, H2)
 DO_FMUL_IDX(gvec_fmls_nf_idx_s, float32_sub, float32_mul, float32, H4)
 
+#undef DO_FMUL_IDX_FAST
 #undef DO_FMUL_IDX
 
-#define DO_FMLA_IDX(NAME, TYPE, H, NEGX, NEGF)                             \
+#define DO_FMLA_IDX_FAST(NAME, TYPE, H, NEGX, NEGF, FAST)                  \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
                   float_status *stat, uint32_t desc)                       \
 {                                                                          \
@@ -1945,45 +1926,33 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
     intptr_t segment = MIN(16, oprsz) / sizeof(TYPE);                      \
     intptr_t idx = simd_data(desc);                                        \
     TYPE *d = vd, *n = vn, *m = vm, *a = va;                               \
-    for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {                  \
-        TYPE mm = m[H(i + idx)];                                           \
-        for (j = 0; j < segment; j++) {                                    \
-            d[i + j] = TYPE##_muladd(n[i + j] ^ NEGX, mm,                  \
-                                     a[i + j], NEGF, stat);                \
-        }                                                                  \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-DO_FMLA_IDX(gvec_fmla_idx_h, float16, H2, 0, 0)
-/* The float32 forms try vf32_fast() first. */
-#define DO_FMLA_IDX_F32(NAME, NEGX, OP)                                    \
-void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
-                  float_status *stat, uint32_t desc)                       \
-{                                                                          \
-    intptr_t i, j, oprsz = simd_oprsz(desc);                               \
-    intptr_t segment = MIN(16, oprsz) / sizeof(float32);                   \
-    intptr_t idx = simd_data(desc);                                        \
-    float32 *d = vd, *n = vn, *m = vm, *a = va;                            \
-    if (!vf32_fast(vd, vn, vm, va, stat, oprsz, OP, idx)) {                \
-        for (i = 0; i < oprsz / sizeof(float32); i += segment) {           \
-            float32 mm = m[H4(i + idx)];                                   \
+    if (!(FAST)) {                                                         \
+        for (i = 0; i < oprsz / sizeof(TYPE); i += segment) {              \
+            TYPE mm = m[H(i + idx)];                                       \
             for (j = 0; j < segment; j++) {                                \
-                d[i + j] = float32_muladd(n[i + j] ^ NEGX, mm,             \
-                                          a[i + j], 0, stat);              \
+                d[i + j] = TYPE##_muladd(n[i + j] ^ NEGX, mm,              \
+                                         a[i + j], NEGF, stat);            \
             }                                                              \
         }                                                                  \
     }                                                                      \
     clear_tail(d, oprsz, simd_maxsz(desc));                                \
 }
 
-DO_FMLA_IDX_F32(gvec_fmla_idx_s, 0, VF32_FMA)
-DO_FMLA_IDX(gvec_fmla_idx_d, float64, H8, 0, 0)
+#define DO_FMLA_IDX(NAME, TYPE, H, NEGX, NEGF)                             \
+    DO_FMLA_IDX_FAST(NAME, TYPE, H, NEGX, NEGF, false)
+
+DO_FMLA_IDX(gvec_fmla_idx_h, float16, H2, 0, 0)
+DO_FMLA_IDX_FAST(gvec_fmla_idx_s, float32, H4, 0, 0,
+    vf32_fast(vd, vn, vm, va, stat, oprsz, VF32_FMA, idx))
+DO_FMLA_IDX_FAST(gvec_fmla_idx_d, float64, H8, 0, 0,
+    vf64_fast(vd, vn, vm, va, stat, oprsz, VF64_FMA, idx))
 DO_FMLA_IDX(gvec_bfmla_idx, bfloat16, H2, 0, 0)
 
 DO_FMLA_IDX(gvec_fmls_idx_h, float16, H2, INT16_MIN, 0)
-DO_FMLA_IDX_F32(gvec_fmls_idx_s, INT32_MIN, VF32_FMS)
-DO_FMLA_IDX(gvec_fmls_idx_d, float64, H8, INT64_MIN, 0)
+DO_FMLA_IDX_FAST(gvec_fmls_idx_s, float32, H4, INT32_MIN, 0,
+    vf32_fast(vd, vn, vm, va, stat, oprsz, VF32_FMS, idx))
+DO_FMLA_IDX_FAST(gvec_fmls_idx_d, float64, H8, INT64_MIN, 0,
+    vf64_fast(vd, vn, vm, va, stat, oprsz, VF64_FMS, idx))
 DO_FMLA_IDX(gvec_bfmls_idx, bfloat16, H2, INT16_MIN, 0)
 
 DO_FMLA_IDX(gvec_ah_fmls_idx_h, float16, H2, 0, float_muladd_negate_product)
@@ -1991,6 +1960,7 @@ DO_FMLA_IDX(gvec_ah_fmls_idx_s, float32, H4, 0, float_muladd_negate_product)
 DO_FMLA_IDX(gvec_ah_fmls_idx_d, float64, H8, 0, float_muladd_negate_product)
 DO_FMLA_IDX(gvec_ah_bfmls_idx, bfloat16, H2, 0, float_muladd_negate_product)
 
+#undef DO_FMLA_IDX_FAST
 #undef DO_FMLA_IDX
 
 #define DO_SAT(NAME, WTYPE, TYPEN, TYPEM, OP, MIN, MAX) \
