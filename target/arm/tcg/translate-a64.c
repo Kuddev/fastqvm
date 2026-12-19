@@ -5278,30 +5278,35 @@ static void op_addr_ldst_imm_pre(DisasContext *s, arg_ldst_imm *a,
                                  TCGv_i64 *clean_addr, TCGv_i64 *dirty_addr,
                                  uint64_t offset, bool is_store, MemOp mop)
 {
-    int memidx;
+    TCGv_i64 addr = cpu_reg_sp(s, a->rn);
+    bool tag_checked = a->w || a->rn != 31;
 
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
 
-    *dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
-    if (!a->p) {
-        tcg_gen_addi_i64(*dirty_addr, *dirty_addr, offset);
+    /* As for pairs, keep the base intact until the access succeeds. */
+    if (!a->p && offset) {
+        TCGv_i64 tmp = tcg_temp_new_i64();
+
+        tcg_gen_addi_i64(tmp, addr, offset);
+        addr = tmp;
+    } else if (!is_store && a->w && a->rn != 31 && a->rn == a->rt) {
+        /* Writeback must use the old base even if the load overwrites it. */
+        addr = read_cpu_reg_sp(s, a->rn, 1);
     }
-    memidx = get_a64_user_mem_index(s, a->unpriv);
-    *clean_addr = gen_mte_check1_mmuidx(s, *dirty_addr, is_store,
-                                        a->w || a->rn != 31,
-                                        mop, a->unpriv, memidx);
+    *dirty_addr = addr;
+    *clean_addr = tag_checked && s->mte_active[a->unpriv]
+        ? gen_mte_check1_mmuidx(s, addr, is_store, true, mop, a->unpriv,
+                                get_a64_user_mem_index(s, a->unpriv))
+        : addr;
 }
 
 static void op_addr_ldst_imm_post(DisasContext *s, arg_ldst_imm *a,
                                   TCGv_i64 dirty_addr, uint64_t offset)
 {
     if (a->w) {
-        if (a->p) {
-            tcg_gen_addi_i64(dirty_addr, dirty_addr, offset);
-        }
-        tcg_gen_mov_i64(cpu_reg_sp(s, a->rn), dirty_addr);
+        tcg_gen_addi_i64(cpu_reg_sp(s, a->rn), dirty_addr, a->p ? offset : 0);
     }
 }
 
