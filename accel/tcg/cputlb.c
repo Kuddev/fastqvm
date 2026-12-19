@@ -310,9 +310,11 @@ static inline TLBSection *tlb_ram_lookup(CPUTLBRamCache *cache,
     return NULL;
 }
 
-static TLBSection *tlb_ram_insert(CPUTLBRamCache *cache, AddressSpace *as,
-                                  MemoryRegionSection *s, hwaddr pa,
-                                  hwaddr xlat, uintptr_t host, ram_addr_t ram)
+/* Keep the temporary pin and retranslation off the cache-hit path. */
+static __attribute__((noinline))
+TLBSection *tlb_ram_insert(CPUTLBRamCache *cache, AddressSpace *as,
+                           MemoryRegionSection *s, hwaddr pa,
+                           hwaddr xlat, uintptr_t host, ram_addr_t ram)
 {
     MemoryRegion *mr = s->mr;
     hwaddr base = s->offset_within_address_space;
@@ -2788,6 +2790,11 @@ static inline bool tlb_page_is_clean(ram_addr_t addr)
     unsigned long dirty = BIT_MASK(page);
 
     QEMU_BUILD_BUG_ON(DIRTY_MEMORY_NUM != 3);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 3
+#endif
     for (unsigned i = 0; i < DIRTY_MEMORY_NUM; i++) {
         DirtyMemoryBlocks *blocks = qatomic_rcu_read(&ram_list.dirty_memory[i]);
 
@@ -2913,7 +2920,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     }
 
     /* Note that the tlb is no longer clean.  */
-    tlb->c.dirty |= 1 << mmu_idx;
+    tlb->c.dirty |= (MMUIdxMap)1 << mmu_idx;
 
     /* Make sure there's no cached translation for the new page.  */
     if (desc->vindex) {
@@ -2954,33 +2961,45 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
      * subtract here is that of the page base, and not the same as the
      * vaddr we add back in io_prepare()/get_page_addr_code().
      */
-    desc->fulltlb[index] = *full;
-    full = &desc->fulltlb[index];
-    full->xlat_offset = iotlb - addr_page;
-    full->section = section;
-    full->phys_addr = paddr_page;
-    full->tlb_fill_flags &= ~TLB_FILL_TTBR1_GLOBAL;
+    CPUTLBEntryFull *dst = &desc->fulltlb[index];
+    *dst = (CPUTLBEntryFull) {
+        .xlat_offset = iotlb - addr_page,
+        .section = section,
+        .phys_addr = paddr_page,
+        .attrs = full->attrs,
+        .prot = full->prot,
+        .lg_page_size = full->lg_page_size,
+        .tlb_fill_flags = full->tlb_fill_flags & ~TLB_FILL_TTBR1_GLOBAL,
+        .extra = full->extra,
+    };
 
-    /* Now calculate the new entry */
     tn.addend = addend - addr_page;
 
-    tlb_set_compare(full, &tn, addr_page, read_flags,
-                    MMU_INST_FETCH, prot & PAGE_EXEC);
+    /* write_flags includes every read flag, even on ROMD. The initializer
+     * above has already cleared all three slow_flags. */
+    if (likely(!(write_flags | wp_flags | (prot & PAGE_WRITE_INV)))) {
+        tn.addr_read = prot & PAGE_READ ? addr_page : -1;
+        tn.addr_write = prot & PAGE_WRITE ? addr_page : -1;
+        tn.addr_code = prot & PAGE_EXEC ? addr_page : -1;
+    } else {
+        tlb_set_compare(dst, &tn, addr_page, read_flags,
+                        MMU_INST_FETCH, prot & PAGE_EXEC);
 
-    if (wp_flags & BP_MEM_READ) {
-        read_flags |= TLB_WATCHPOINT;
-    }
-    tlb_set_compare(full, &tn, addr_page, read_flags,
-                    MMU_DATA_LOAD, prot & PAGE_READ);
+        if (wp_flags & BP_MEM_READ) {
+            read_flags |= TLB_WATCHPOINT;
+        }
+        tlb_set_compare(dst, &tn, addr_page, read_flags,
+                        MMU_DATA_LOAD, prot & PAGE_READ);
 
-    if (prot & PAGE_WRITE_INV) {
-        write_flags |= TLB_INVALID_MASK;
+        if (prot & PAGE_WRITE_INV) {
+            write_flags |= TLB_INVALID_MASK;
+        }
+        if (wp_flags & BP_MEM_WRITE) {
+            write_flags |= TLB_WATCHPOINT;
+        }
+        tlb_set_compare(dst, &tn, addr_page, write_flags,
+                        MMU_DATA_STORE, prot & PAGE_WRITE);
     }
-    if (wp_flags & BP_MEM_WRITE) {
-        write_flags |= TLB_WATCHPOINT;
-    }
-    tlb_set_compare(full, &tn, addr_page, write_flags,
-                    MMU_DATA_STORE, prot & PAGE_WRITE);
 
     if (global || fast->linear_seed || fast->linear.r_limit) {
         bool eligible = global && fast->linear_enabled && slot &&
