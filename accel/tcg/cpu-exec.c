@@ -544,11 +544,15 @@ const void *HELPER(vphone_xpage_slow)(CPUArchState *env, uint64_t pc,
  * statistics on (helper_vphone_ibc_hit). Misses: no TB cached yet; the
  * target's code TLB entry absent or of another page ('tlb'); its host address
  * not the cached TB's (another target: 'host'); the keys differ or the TB is
- * invalid ('keys'). fill: the site's TB replaced.
+ * invalid ('keys'). 'uncached' counts lookups without a trainable TB.
+ * 'way2' and 'jcache' are subsets of 'hit'. 'fill' counts slot updates.
  */
-enum { IBC_HIT, IBC_EMPTY, IBC_TLB, IBC_HOST, IBC_KEYS, IBC_FILL, IBC_N };
+enum {
+    IBC_HIT, IBC_EMPTY, IBC_TLB, IBC_HOST, IBC_KEYS, IBC_FILL,
+    IBC_WAY2, IBC_JCACHE, IBC_UNCACHED, IBC_N,
+};
 static const char *const vphone_ibc_names[IBC_N] = {
-    "hit", "empty", "tlb", "host", "keys", "fill",
+    "hit", "empty", "tlb", "host", "keys", "fill", "way2", "jcache", "uncached",
 };
 static __thread uint64_t vphone_ibc_counts[IBC_N];
 static __thread uint64_t vphone_ibc_events;
@@ -609,6 +613,12 @@ void HELPER(vphone_ibc_hit)(void)
     vphone_ibc_count(IBC_HIT);
 }
 
+void HELPER(vphone_ibc_alt_hit)(uint32_t jcache)
+{
+    vphone_ibc_counts[jcache ? IBC_JCACHE : IBC_WAY2]++;
+    vphone_ibc_count(IBC_HIT);
+}
+
 /*
  * Site predictions carry TB pointers only. A valid code TLB entry and live
  * TB keys are required on every inline use. The last direct-exit slot is
@@ -631,6 +641,9 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
                      TB_JMP_OFFSET_INVALID);
     tc_ptr = vphone_lookup_slot(env, pc, src->cs_base, src->flags, cflags, &t);
     if (unlikely(!t)) {
+        if (vphone_ibc_stats()) {
+            vphone_ibc_count(IBC_UNCACHED);
+        }
         return tc_ptr;
     }
 
@@ -664,6 +677,9 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
     }
     if (unlikely(!t->vphone_host || tb_cflags(t) != cflags ||
                  t->cs_base != src->cs_base || t->flags != src->flags)) {
+        if (stats) {
+            vphone_ibc_count(IBC_UNCACHED);
+        }
         return tc_ptr;
     }
     vphone_tlb_fill_code(env_cpu(env), pc);
@@ -710,7 +726,7 @@ static __thread uint64_t vphone_ras_rets;
 /* VPHONE_RAS_STATS: 1 logs every 2^24 returns, a value from 10 to 40 every 2^value */
 static __thread int vphone_ras_stats_shift = -1;
 
-static bool vphone_ras_stats(void)
+static int vphone_ras_stats(void)
 {
     if (unlikely(vphone_ras_stats_shift < 0)) {
         const char *e = getenv("VPHONE_RAS_STATS");
@@ -727,7 +743,7 @@ static void vphone_ras_count(int what)
     if (what == RAS_FILL) {
         return;
     }
-    if (!(++vphone_ras_rets & ((1ull << vphone_ras_stats_shift) - 1))) {
+    if (!(++vphone_ras_rets & ((1ull << vphone_ras_stats()) - 1))) {
         g_autoptr(GString) line = g_string_new("rasstat");
         g_string_append_printf(line, " cpu=%d",
                                current_cpu ? current_cpu->cpu_index : -1);

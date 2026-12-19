@@ -905,16 +905,29 @@ static void vphone_gen_ibc_candidate(TCGv_ptr candidate, TCGv_ptr slot)
     tcg_gen_ld_ptr(candidate, slot, offsetof(CPUJumpCache, array[0].tb));
 }
 
-/* Emit the checks in both paths. Joining them before the checks forces
+typedef enum VphoneIbcProbe {
+    VPHONE_IBC_FIRST,
+    VPHONE_IBC_SECOND,
+    VPHONE_IBC_JCACHE,
+} VphoneIbcProbe;
+
+/* Emit the checks in each path. Joining them before the checks forces
  * the common single-target case to spill and reload its TB pointer. */
 static void vphone_gen_ibc_target(TranslationBlock *tb, TCGv_ptr rtb,
-                                   uint32_t cflags, TCGLabel *miss)
+                                   uint32_t cflags, TCGLabel *miss,
+                                   VphoneIbcProbe probe)
 {
     TCGv_ptr code = tcg_temp_new_ptr();
 
     vphone_gen_check_keys(tb, rtb, cflags, miss);
     if (vphone_ibc_stats_on()) {
-        tcg_gen_vphone_ibc_hit();
+        if (probe == VPHONE_IBC_FIRST) {
+            tcg_gen_vphone_ibc_hit();
+        } else {
+            bool jcache = probe == VPHONE_IBC_JCACHE;
+
+            gen_helper_vphone_ibc_alt_hit(tcg_constant_i32(jcache));
+        }
     }
     tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
     tcg_gen_goto_ptr(code);
@@ -957,7 +970,7 @@ static void vphone_gen_ibc(DisasContext *s)
     tcg_gen_add_i64(host, t, cpu_pc);
     tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
     tcg_gen_brcond_i64(TCG_COND_NE, host, t2, second);
-    vphone_gen_ibc_target(tb, rtb, cflags, miss);
+    vphone_gen_ibc_target(tb, rtb, cflags, miss, VPHONE_IBC_FIRST);
 
     if (two_way) {
         uintptr_t *slot = &tb->vphone_jmp_host[TB_JMP_SLOTS - 1];
@@ -969,7 +982,7 @@ static void vphone_gen_ibc(DisasContext *s)
         tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
         tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
         tcg_gen_brcond_i64(TCG_COND_NE, host, t2, other);
-        vphone_gen_ibc_target(tb, rtb, cflags, miss);
+        vphone_gen_ibc_target(tb, rtb, cflags, miss, VPHONE_IBC_SECOND);
     }
 
     if (other != miss) {
@@ -980,7 +993,7 @@ static void vphone_gen_ibc(DisasContext *s)
 
         gen_set_label(other);
         /* A polymorphic site need not overwrite another vCPU's prediction.
-         * Use the per-CPU jump cache only as a second TB prediction. Never
+         * Use the per-CPU jump cache only as a fallback prediction. Never
          * take an unchecked tc_ptr from it: even a stale entry must match
          * the live code TLB translation and all keys, including CF_PCREL.
          * Two-page TBs have no vphone_host. */
@@ -993,7 +1006,7 @@ static void vphone_gen_ibc(DisasContext *s)
         tcg_gen_ld_i64(predicted, candidate,
                        offsetof(TranslationBlock, vphone_host));
         tcg_gen_brcond_i64(TCG_COND_NE, host, predicted, miss);
-        vphone_gen_ibc_target(tb, candidate, cflags, miss);
+        vphone_gen_ibc_target(tb, candidate, cflags, miss, VPHONE_IBC_JCACHE);
     }
 
     gen_set_label(miss);
