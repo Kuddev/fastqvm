@@ -9046,16 +9046,18 @@ static bool arm_cpu_do_interrupt_el1(ARMCPU *cpu)
     uint32_t old_mode;
     vaddr addr;
 
-    /* Also exclude a guarded destination: SP selection can change at entry. */
+    /*
+     * Exclude a guarded destination as SP selection can change at entry.
+     * A64 EL0 -> EL1 cannot narrow SVE or SME here: both use the EL1
+     * length controls and CPACR_EL1 can only grant more access at EL1.
+     * Same-EL entry also preserves the vector length. The shared PSTATE
+     * and hflags updates handle TCO, BTYPE and extension traps.
+     */
     if (unlikely(!is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
                  arm_feature(env, ARM_FEATURE_EL2) ||
                  arm_feature(env, ARM_FEATURE_EL3) ||
                  ((env->gxf.gxf_status_el[0] |
                    env->gxf.gxf_status_el[1]) & 1) ||
-                 cpu_isar_feature(aa64_sve, cpu) ||
-                 cpu_isar_feature(aa64_sme, cpu) ||
-                 cpu_isar_feature(aa64_mte, cpu) ||
-                 cpu_isar_feature(aa64_bti, cpu) ||
                  FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
                  arm_pre_el_change_hooks_needed(cpu) ||
                  arm_el_change_hooks_needed(cpu))) {
@@ -10149,9 +10151,28 @@ void aarch64_sve_change_el(CPUARMState *env, int old_el,
     int old_len, new_len;
     bool old_a64, new_a64, sm;
 
-    /* Nothing to do if no SVE.  */
-    if (!cpu_isar_feature(aa64_sve, cpu)) {
+    /* Same-EL entry and return use identical width and length controls. */
+    if (old_el == new_el || !cpu_isar_feature(aa64_sve, cpu)) {
         return;
+    }
+
+    /*
+     * A64 EL0 and EL1 share ZCR_EL1 and SMCR_EL1 in this regime. Only
+     * ZEN/SMEN == 1 can disable the active vector mode on return to EL0.
+     * Keep that case below to clear any newly inaccessible register bits.
+     */
+    if (el0_a64 && old_el <= 1 && new_el <= 1 &&
+        arm_feature(env, ARM_FEATURE_AARCH64) &&
+        !arm_feature(env, ARM_FEATURE_EL2) &&
+        !arm_feature(env, ARM_FEATURE_EL3)) {
+        uint64_t cpacr = env->cp15.cpacr_el1;
+        unsigned int en = REG_FIELD_EX64(env->svcr, SVCR, SM) ?
+            REG_FIELD_EX64(cpacr, CPACR_EL1, SMEN) :
+            REG_FIELD_EX64(cpacr, CPACR_EL1, ZEN);
+
+        if (new_el == 1 || en != 1) {
+            return;
+        }
     }
 
     /* Nothing to do if FP is disabled in either EL.  */
