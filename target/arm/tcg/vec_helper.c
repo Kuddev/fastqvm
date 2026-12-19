@@ -2607,56 +2607,6 @@ DO_FMLA_IDX(gvec_ah_bfmls_idx, bfloat16, H2, 0, float_muladd_negate_product)
 #undef DO_FMLA_IDX_FAST
 #undef DO_FMLA_IDX
 
-#define DO_SAT(NAME, WTYPE, TYPEN, TYPEM, OP, MIN, MAX) \
-void HELPER(NAME)(void *vd, void *vq, void *vn, void *vm, uint32_t desc)   \
-{                                                                          \
-    intptr_t i, oprsz = simd_oprsz(desc);                                  \
-    TYPEN *d = vd, *n = vn; TYPEM *m = vm;                                 \
-    bool q = false;                                                        \
-    for (i = 0; i < oprsz / sizeof(TYPEN); i++) {                          \
-        WTYPE dd = (WTYPE)n[i] OP m[i];                                    \
-        if (dd < MIN) {                                                    \
-            dd = MIN;                                                      \
-            q = true;                                                      \
-        } else if (dd > MAX) {                                             \
-            dd = MAX;                                                      \
-            q = true;                                                      \
-        }                                                                  \
-        d[i] = dd;                                                         \
-    }                                                                      \
-    if (q) {                                                               \
-        uint32_t *qc = vq;                                                 \
-        qc[0] = 1;                                                         \
-    }                                                                      \
-    clear_tail(d, oprsz, simd_maxsz(desc));                                \
-}
-
-DO_SAT(gvec_uqadd_b, int, uint8_t, uint8_t, +, 0, UINT8_MAX)
-DO_SAT(gvec_uqadd_h, int, uint16_t, uint16_t, +, 0, UINT16_MAX)
-DO_SAT(gvec_uqadd_s, int64_t, uint32_t, uint32_t, +, 0, UINT32_MAX)
-
-DO_SAT(gvec_sqadd_b, int, int8_t, int8_t, +, INT8_MIN, INT8_MAX)
-DO_SAT(gvec_sqadd_h, int, int16_t, int16_t, +, INT16_MIN, INT16_MAX)
-DO_SAT(gvec_sqadd_s, int64_t, int32_t, int32_t, +, INT32_MIN, INT32_MAX)
-
-DO_SAT(gvec_uqsub_b, int, uint8_t, uint8_t, -, 0, UINT8_MAX)
-DO_SAT(gvec_uqsub_h, int, uint16_t, uint16_t, -, 0, UINT16_MAX)
-DO_SAT(gvec_uqsub_s, int64_t, uint32_t, uint32_t, -, 0, UINT32_MAX)
-
-DO_SAT(gvec_sqsub_b, int, int8_t, int8_t, -, INT8_MIN, INT8_MAX)
-DO_SAT(gvec_sqsub_h, int, int16_t, int16_t, -, INT16_MIN, INT16_MAX)
-DO_SAT(gvec_sqsub_s, int64_t, int32_t, int32_t, -, INT32_MIN, INT32_MAX)
-
-DO_SAT(gvec_usqadd_b, int, uint8_t, int8_t, +, 0, UINT8_MAX)
-DO_SAT(gvec_usqadd_h, int, uint16_t, int16_t, +, 0, UINT16_MAX)
-DO_SAT(gvec_usqadd_s, int64_t, uint32_t, int32_t, +, 0, UINT32_MAX)
-
-DO_SAT(gvec_suqadd_b, int, int8_t, uint8_t, +, INT8_MIN, INT8_MAX)
-DO_SAT(gvec_suqadd_h, int, int16_t, uint16_t, +, INT16_MIN, INT16_MAX)
-DO_SAT(gvec_suqadd_s, int64_t, int32_t, uint32_t, +, INT32_MIN, INT32_MAX)
-
-#undef DO_SAT
-
 /* Saturating doubleword add/sub with explicit guest overflow detection. */
 #if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
 static inline HostVector QEMU_ALWAYS_INLINE
@@ -2702,6 +2652,179 @@ sat64_vec(HostVector n, HostVector m, bool sign, bool sub, HostVector *qc)
 #endif
 }
 #endif
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector QEMU_ALWAYS_INLINE
+sat_vec(HostVector n, HostVector m, int bits, bool sn, bool sm, bool sub,
+        HostVector *qc)
+{
+#ifdef HAVE_A64_NEON
+#define SAT_CASE(B, N)                                                     \
+    case B: {                                                              \
+        typedef uint##B##x##N##_t U;                                       \
+        typedef int##B##x##N##_t S;                                        \
+        U wrap = sub ? (U)n - (U)m : (U)n + (U)m;                          \
+        U r;                                                               \
+        if (sn != sm) {                                                    \
+            r = sn ? (U)vuqaddq_s##B((S)n, (U)m)                          \
+                   : vsqaddq_u##B((U)n, (S)m);                             \
+        } else if (sn) {                                                   \
+            r = sub ? (U)vqsubq_s##B((S)n, (S)m)                          \
+                    : (U)vqaddq_s##B((S)n, (S)m);                         \
+        } else {                                                           \
+            r = sub ? vqsubq_u##B((U)n, (U)m) : vqaddq_u##B((U)n, (U)m);  \
+        }                                                                  \
+        *qc |= (HostVector)(r ^ wrap);                                     \
+        return (HostVector)r;                                              \
+    }
+    switch (bits) {
+    SAT_CASE(8, 16)
+    SAT_CASE(16, 8)
+    SAT_CASE(32, 4)
+    SAT_CASE(64, 2)
+    default:
+        g_assert_not_reached();
+    }
+#undef SAT_CASE
+#else
+    __m128i bias = _mm_setzero_si128();
+    __m128i r, wrap;
+
+    /*
+     * Translate the accumulator into the second operand's signedness.
+     * XOR with the sign bit shifts both clamp bounds by half the range.
+     */
+    if (sn != sm) {
+        switch (bits) {
+        case 8:
+            bias = _mm_set1_epi8(INT8_MIN);
+            break;
+        case 16:
+            bias = _mm_set1_epi16(INT16_MIN);
+            break;
+        case 32:
+            bias = _mm_set1_epi32(INT32_MIN);
+            break;
+        default:
+            bias = _mm_set1_epi64x(INT64_MIN);
+            break;
+        }
+        n ^= bias;
+    }
+    if (bits == 8) {
+        wrap = sub ? _mm_sub_epi8(n, m) : _mm_add_epi8(n, m);
+        if (sm) {
+            r = sub ? _mm_subs_epi8(n, m) : _mm_adds_epi8(n, m);
+        } else {
+            r = sub ? _mm_subs_epu8(n, m) : _mm_adds_epu8(n, m);
+        }
+        *qc |= ~_mm_cmpeq_epi8(r, wrap);
+    } else if (bits == 16) {
+        wrap = sub ? _mm_sub_epi16(n, m) : _mm_add_epi16(n, m);
+        if (sm) {
+            r = sub ? _mm_subs_epi16(n, m) : _mm_adds_epi16(n, m);
+        } else {
+            r = sub ? _mm_subs_epu16(n, m) : _mm_adds_epu16(n, m);
+        }
+        *qc |= ~_mm_cmpeq_epi16(r, wrap);
+    } else if (bits == 32) {
+        __m128i sat, limit;
+
+        wrap = sub ? _mm_sub_epi32(n, m) : _mm_add_epi32(n, m);
+        if (sm) {
+            sat = _mm_srai_epi32((n ^ wrap) & (sub ? n ^ m : ~(n ^ m)), 31);
+            limit = _mm_srai_epi32(n, 31) ^ _mm_set1_epi32(INT32_MAX);
+        } else {
+            __m128i top = _mm_set1_epi32(INT32_MIN);
+
+            sat = _mm_cmpgt_epi32((sub ? m : n) ^ top,
+                                  (sub ? n : wrap) ^ top);
+            limit = _mm_set1_epi32(sub ? 0 : -1);
+        }
+        *qc |= sat;
+        r = (limit & sat) | _mm_andnot_si128(sat, wrap);
+    } else {
+        r = sat64_vec(n, m, sm, sub, qc);
+    }
+    return r ^ bias;
+#endif
+}
+
+#define DO_SAT(NAME, WTYPE, TYPEN, TYPEM, OP, MIN, MAX)                    \
+void HELPER(NAME)(void *vd, void *vq, void *vn, void *vm, uint32_t desc)   \
+{                                                                          \
+    intptr_t size = simd_oprsz(desc);                                      \
+    HostVector qc = { 0 };                                                 \
+    for (intptr_t i = 0; i < size; i += 16) {                              \
+        bool half = size == 8;                                             \
+        HostVector n = load_vec(vn + i, half);                             \
+        HostVector m = load_vec(vm + i, half);                             \
+        HostVector r = sat_vec(n, m, sizeof(TYPEN) * 8, TYPE_SIGNED(TYPEN),\
+                               TYPE_SIGNED(TYPEM), (0 OP 1) < 0, &qc);     \
+        store_vec(vd + i, r, half);                                        \
+    }                                                                      \
+    if (any_sat(qc)) {                                                     \
+        *(uint32_t *)vq = 1;                                               \
+    }                                                                      \
+    clear_tail(vd, size, simd_maxsz(desc));                                \
+}
+#else
+#define DO_SAT(NAME, WTYPE, TYPEN, TYPEM, OP, MIN, MAX) \
+void HELPER(NAME)(void *vd, void *vq, void *vn, void *vm, uint32_t desc)   \
+{                                                                          \
+    intptr_t i, oprsz = simd_oprsz(desc);                                  \
+    TYPEN *d = vd, *n = vn; TYPEM *m = vm;                                 \
+    bool q = false;                                                        \
+    for (i = 0; i < oprsz / sizeof(TYPEN); i++) {                          \
+        WTYPE dd = (WTYPE)n[i] OP m[i];                                    \
+        if (dd < MIN) {                                                    \
+            dd = MIN;                                                      \
+            q = true;                                                      \
+        } else if (dd > MAX) {                                             \
+            dd = MAX;                                                      \
+            q = true;                                                      \
+        }                                                                  \
+        d[i] = dd;                                                         \
+    }                                                                      \
+    if (q) {                                                               \
+        uint32_t *qc = vq;                                                 \
+        qc[0] = 1;                                                         \
+    }                                                                      \
+    clear_tail(d, oprsz, simd_maxsz(desc));                                \
+}
+
+#endif
+
+DO_SAT(gvec_uqadd_b, int, uint8_t, uint8_t, +, 0, UINT8_MAX)
+DO_SAT(gvec_uqadd_h, int, uint16_t, uint16_t, +, 0, UINT16_MAX)
+DO_SAT(gvec_uqadd_s, int64_t, uint32_t, uint32_t, +, 0, UINT32_MAX)
+
+DO_SAT(gvec_sqadd_b, int, int8_t, int8_t, +, INT8_MIN, INT8_MAX)
+DO_SAT(gvec_sqadd_h, int, int16_t, int16_t, +, INT16_MIN, INT16_MAX)
+DO_SAT(gvec_sqadd_s, int64_t, int32_t, int32_t, +, INT32_MIN, INT32_MAX)
+
+DO_SAT(gvec_uqsub_b, int, uint8_t, uint8_t, -, 0, UINT8_MAX)
+DO_SAT(gvec_uqsub_h, int, uint16_t, uint16_t, -, 0, UINT16_MAX)
+DO_SAT(gvec_uqsub_s, int64_t, uint32_t, uint32_t, -, 0, UINT32_MAX)
+
+DO_SAT(gvec_sqsub_b, int, int8_t, int8_t, -, INT8_MIN, INT8_MAX)
+DO_SAT(gvec_sqsub_h, int, int16_t, int16_t, -, INT16_MIN, INT16_MAX)
+DO_SAT(gvec_sqsub_s, int64_t, int32_t, int32_t, -, INT32_MIN, INT32_MAX)
+
+DO_SAT(gvec_usqadd_b, int, uint8_t, int8_t, +, 0, UINT8_MAX)
+DO_SAT(gvec_usqadd_h, int, uint16_t, int16_t, +, 0, UINT16_MAX)
+DO_SAT(gvec_usqadd_s, int64_t, uint32_t, int32_t, +, 0, UINT32_MAX)
+
+DO_SAT(gvec_suqadd_b, int, int8_t, uint8_t, +, INT8_MIN, INT8_MAX)
+DO_SAT(gvec_suqadd_h, int, int16_t, uint16_t, +, INT16_MIN, INT16_MAX)
+DO_SAT(gvec_suqadd_s, int64_t, int32_t, uint32_t, +, INT32_MIN, INT32_MAX)
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+DO_SAT(gvec_usqadd_d, void, uint64_t, int64_t, +, 0, UINT64_MAX)
+DO_SAT(gvec_suqadd_d, void, int64_t, uint64_t, +, INT64_MIN, INT64_MAX)
+#endif
+
+#undef DO_SAT
 
 static inline bool QEMU_ALWAYS_INLINE
 sat64_lane(void *vd, void *vn, void *vm, bool sign, bool sub)
@@ -2783,6 +2906,7 @@ DO_SAT64(gvec_sqsub_d, true, true)
 
 #undef DO_SAT64
 
+#if !defined(HAVE_A64_NEON) && !defined(HAVE_X86_SSE2)
 void HELPER(gvec_usqadd_d)(void *vd, void *vq, void *vn,
                            void *vm, uint32_t desc)
 {
@@ -2796,7 +2920,7 @@ void HELPER(gvec_usqadd_d)(void *vd, void *vq, void *vn,
         uint64_t dd = nn + mm;
 
         if (mm < 0) {
-            if (nn < (uint64_t)-mm) {
+            if (nn < -(uint64_t)mm) {
                 dd = 0;
                 q = true;
             }
@@ -2827,7 +2951,7 @@ void HELPER(gvec_suqadd_d)(void *vd, void *vq, void *vn,
         uint64_t mm = m[i];
         int64_t dd = nn + mm;
 
-        if (mm > (uint64_t)(INT64_MAX - nn)) {
+        if (mm > (uint64_t)INT64_MAX - nn) {
             dd = INT64_MAX;
             q = true;
         }
@@ -2839,6 +2963,8 @@ void HELPER(gvec_suqadd_d)(void *vd, void *vq, void *vn,
     }
     clear_tail(d, oprsz, simd_maxsz(desc));
 }
+
+#endif
 
 #if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
 static inline HostVector QEMU_ALWAYS_INLINE
@@ -4594,6 +4720,43 @@ void HELPER(gvec_ah_bfmlsl_idx)(void *vd, void *vn, void *vm, void *va,
     do_bfmlal_idx(vd, vn, vm, va, stat, desc, 0, float_muladd_negate_product);
 }
 
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+#ifdef HAVE_X86_SSE2
+/* The top bit of the borrow gives an unsigned 64-bit comparison on SSE2. */
+static inline __m128i clamp_lt64(__m128i x, __m128i y, bool sign)
+{
+    __m128i bias = _mm_set1_epi64x(sign ? INT64_MIN : 0);
+    __m128i borrow = (~(x ^ bias) & (y ^ bias)) |
+                     (~(x ^ y) & _mm_sub_epi64(x, y));
+
+    return _mm_srai_epi32(_mm_shuffle_epi32(borrow, _MM_SHUFFLE(3, 3, 1, 1)), 31);
+}
+#define CLAMP_LT(X, Y, TYPE)                                               \
+    (sizeof(TYPE) == 8 ? clamp_lt64((HostVector)(X), (HostVector)(Y),      \
+                                   TYPE_SIGNED(TYPE))                     \
+                       : (HostVector)((X) < (Y)))
+#else
+#define CLAMP_LT(X, Y, TYPE) ((HostVector)((X) < (Y)))
+#endif
+#define DO_CLAMP(NAME, TYPE)                                               \
+void HELPER(NAME)(void *d, void *n, void *m, void *a, uint32_t desc)       \
+{                                                                          \
+    typedef TYPE Vec __attribute__((vector_size(16)));                     \
+    intptr_t size = simd_oprsz(desc);                                      \
+    for (intptr_t i = 0; i < size; i += 16) {                              \
+        bool half = size == 8;                                             \
+        Vec x = (Vec)load_vec(a + i, half);                                \
+        Vec lo = (Vec)load_vec(n + i, half);                               \
+        Vec hi = (Vec)load_vec(m + i, half);                               \
+        Vec mask = (Vec)CLAMP_LT(x, lo, TYPE);                             \
+        x = (mask & lo) | (~mask & x);                                     \
+        mask = (Vec)CLAMP_LT(hi, x, TYPE);                                 \
+        x = (mask & hi) | (~mask & x);                                     \
+        store_vec(d + i, (HostVector)x, half);                             \
+    }                                                                      \
+    clear_tail(d, size, simd_maxsz(desc));                                 \
+}
+#else
 #define DO_CLAMP(NAME, TYPE) \
 void HELPER(NAME)(void *d, void *n, void *m, void *a, uint32_t desc)    \
 {                                                                       \
@@ -4608,6 +4771,8 @@ void HELPER(NAME)(void *d, void *n, void *m, void *a, uint32_t desc)    \
     clear_tail(d, opr_sz, simd_maxsz(desc));                            \
 }
 
+#endif
+
 DO_CLAMP(gvec_sclamp_b, int8_t)
 DO_CLAMP(gvec_sclamp_h, int16_t)
 DO_CLAMP(gvec_sclamp_s, int32_t)
@@ -4617,6 +4782,9 @@ DO_CLAMP(gvec_uclamp_b, uint8_t)
 DO_CLAMP(gvec_uclamp_h, uint16_t)
 DO_CLAMP(gvec_uclamp_s, uint32_t)
 DO_CLAMP(gvec_uclamp_d, uint64_t)
+
+#undef DO_CLAMP
+#undef CLAMP_LT
 
 #ifdef HAVE_X86_SSE2
 static void __attribute__((target("ssse3")))
