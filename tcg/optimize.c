@@ -750,19 +750,22 @@ static int do_constant_folding_cond_eq(TCGCond c)
     assert_not_reached();
 }
 
-/* Reuse the comparison that produced a boolean or a sign mask. */
-static void fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
-                             TCGArg *p2, TCGArg *pcond)
+/*
+ * Reuse a predicate or a bit test. Return 0 or 1 for a constant outcome,
+ * otherwise leave the (possibly rewritten) comparison for normal folding.
+ */
+static int fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
+                            TCGArg *p2, TCGArg *pcond)
 {
     TCGOp *def = available_def(ctx, *p1);
     TCGCond cond = *pcond;
     uint64_t val, mask;
     bool f, t;
 
-    if (!def || !arg_is_const(*p2) || arg_temp(*p2)->type != ctx->type ||
+    if (!def || arg_temp(*p2)->type != ctx->type ||
         (op->opc != INDEX_op_brcond &&
          arg_temp(op->args[0])->type != ctx->type)) {
-        return;
+        return -1;
     }
     val = arg_const_val(*p2);
     switch (def->opc) {
@@ -770,7 +773,10 @@ static void fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
     case INDEX_op_negsetcond:
         /* Evaluate the consumer on both possible values of its input. */
         mask = def->opc == INDEX_op_setcond ? 1 : UINT64_MAX;
-        if (ctx->type == TCG_TYPE_I32) {
+        if (val == 0 && (cond == TCG_COND_EQ || cond == TCG_COND_NE)) {
+            f = cond == TCG_COND_EQ;
+            t = !f;
+        } else if (ctx->type == TCG_TYPE_I32) {
             f = do_constant_folding_cond_32(0, val, cond);
             t = do_constant_folding_cond_32(mask, val, cond);
         } else {
@@ -778,7 +784,7 @@ static void fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
             t = do_constant_folding_cond_64(mask, val, cond);
         }
         if (f == t) {
-            return;
+            return f;
         }
         cond = def->args[3];
         if (f) {
@@ -788,16 +794,17 @@ static void fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
     case INDEX_op_and:
         if (!TCG_TARGET_HAS_tst || val != 0 ||
             (cond != TCG_COND_EQ && cond != TCG_COND_NE)) {
-            return;
+            return -1;
         }
         cond = cond == TCG_COND_EQ ? TCG_COND_TSTEQ : TCG_COND_TSTNE;
         break;
     default:
-        return;
+        return -1;
     }
     *p1 = def->args[1];
     *p2 = def->args[2];
     *pcond = cond;
+    return -1;
 }
 
 /*
@@ -906,8 +913,11 @@ static int do_constant_folding_cond1(OptContext *ctx, TCGOp *op, TCGArg dest,
     if (swap) {
         *pcond = tcg_swap_cond(*pcond);
     }
-    if (ctx->extra) {
-        fold_compare_def(ctx, op, p1, p2, pcond);
+    if (ctx->extra && arg_info(*p1)->def && arg_is_const(*p2)) {
+        r = fold_compare_def(ctx, op, p1, p2, pcond);
+        if (r >= 0) {
+            return r;
+        }
     }
     cond = *pcond;
 
@@ -1171,8 +1181,8 @@ static bool reassociate(OptContext *ctx, TCGOp *op, TCGOpcode opc,
         return false;
     }
 
-    /* Unsigned arithmetic, with the usual I32 truncation and sign extension. */
-    val = do_constant_folding(opc, ctx->type, imm1, imm2);
+    /* arg_new_constant truncates and sign-extends the unsigned result. */
+    val = do_constant_folding_2(opc, ctx->type, imm1, imm2);
     op->opc = opc;
     op->args[1] = def->args[1];
     op->args[2] = arg_new_constant(ctx, val);
@@ -1184,7 +1194,8 @@ static bool fold_associative(OptContext *ctx, TCGOp *op)
     if (fold_const2_commutative(ctx, op)) {
         return true;
     }
-    if (ctx->extra && arg_is_const(op->args[2]) &&
+    if (ctx->extra && arg_info(op->args[1])->def &&
+        arg_is_const(op->args[2]) &&
         arg_temp(op->args[2])->type == ctx->type) {
         reassociate(ctx, op, op->opc, arg_const_val(op->args[2]));
     }
@@ -1417,7 +1428,8 @@ static bool finish_add(OptContext *ctx, TCGOp *op)
         uint64_t val = arg_const_val(op->args[2]);
 
         /* Combine the signed offsets before interning a new constant. */
-        if (ctx->extra && arg_temp(op->args[2])->type == ctx->type &&
+        if (ctx->extra && arg_info(op->args[1])->def &&
+            arg_temp(op->args[2])->type == ctx->type &&
             reassociate(ctx, op, INDEX_op_add, sub ? -val : val)) {
             val = arg_const_val(op->args[2]);
         } else if (sub) {
