@@ -12,6 +12,7 @@
 #include "exec/translation-block.h"
 #include "accel/tcg/cpu-ops.h"
 #include "cpregs.h"
+#include "translate.h"
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
@@ -300,6 +301,16 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
     }
 
     sctlr = regime_sctlr(env, stage1);
+
+    if (el == 0 && !arm_feature(env, ARM_FEATURE_EL2)) {
+        /* Match gt_counter_access, aa64_zva_access and ctr_el0_access.
+         * With no EL2 the controlling registers are always EL1's. */
+        uint64_t sctlr_el1 = env->cp15.sctlr_el[1];
+
+        DP_TBFLAG_A64(flags, EL0_CNT, env->cp15.c14_cntkctl & 3);
+        DP_TBFLAG_A64(flags, EL0_DZE, !!(sctlr_el1 & SCTLR_DZE));
+        DP_TBFLAG_A64(flags, EL0_UCT, !!(sctlr_el1 & SCTLR_UCT));
+    }
 
     if (aprofile_require_alignment(env, el, sctlr)) {
         DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);

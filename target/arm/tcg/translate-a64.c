@@ -3413,8 +3413,7 @@ static void gen_sysreg_undef(DisasContext *s, bool isread,
  * CNTPCTSS_EL0) are ARM_CP_IO, so each one took the BQL around its readfn and
  * ended the TB with an exit to the main loop. Outside icount neither is needed: the readfn reads
  * env and the virtual clock (a seqlock reader). VPHONE_FAST_CNT=1 reads them
- * through helper_vphone_cnt_read without the BQL and keeps the TB going;
- * 0 restores the generic path. The access check is unchanged.
+ * without the BQL and keeps the TB going. 0 restores the generic IO path.
  */
 static bool vphone_fast_cnt(DisasContext *s, const ARMCPRegInfo *ri, bool isread)
 {
@@ -3519,6 +3518,50 @@ static void vphone_gen_zva(DisasContext *s, TCGv_i64 va)
     for (int i = 0; i < len; i += 16) {
         tcg_gen_addi_i64(addr, base, i);
         tcg_gen_qemu_st_i128(z, addr, midx, MO_128 | MO_ATOM_NONE);
+    }
+}
+
+/*
+ * Called after cp_access_ok. Specialize only the architectural encodings
+ * whose remaining accessfn conditions are represented in this TB's key.
+ * Keep EL2 (including VHE), FGT and denied accesses on the exception path.
+ */
+static bool a64_sysreg_access_granted(DisasContext *s, const ARMCPRegInfo *ri,
+                                      bool isread)
+{
+    CPUARMTBFlags flags = arm_tbflags_from_tb(s->base.tb);
+    bool priv = s->current_el == 1;
+    unsigned cnt = EX_TBFLAG_A64(flags, EL0_CNT);
+
+    if (s->current_el > 1 || arm_dc_feature(s, ARM_FEATURE_EL2) ||
+        s->fgt_active || ri->orig_accessfn || ri->opaque) {
+        return false;
+    }
+    if (!isread) {
+        return (ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_DC_ZVA &&
+               (priv || EX_TBFLAG_A64(flags, EL0_DZE));
+    }
+    if (ri->opc0 != 3 || ri->opc1 != 3 || ri->crm != 0) {
+        return false;
+    }
+    if (ri->crn == 0 && ri->opc2 == 1 && (ri->type & ARM_CP_CONST)) {
+        return priv || EX_TBFLAG_A64(flags, EL0_UCT); /* CTR_EL0 */
+    }
+    if (ri->crn != 14) {
+        return false;
+    }
+    switch (ri->opc2) {
+    case 0: /* CNTFRQ_EL0 is readable if either counter is enabled. */
+        return ri->fieldoffset == offsetof(CPUARMState, cp15.c14_cntfrq) &&
+               (priv || cnt != 0);
+    case 1: case 5: /* CNTPCT_EL0, CNTPCTSS_EL0 */
+        return vphone_is_counter_read(ri) &&
+               (priv || (cnt & (1 << GTIMER_PHYS)));
+    case 2: case 6: /* CNTVCT_EL0, CNTVCTSS_EL0 */
+        return vphone_is_counter_read(ri) &&
+               (priv || (cnt & (1 << GTIMER_VIRT)));
+    default:
+        return false;
     }
 }
 
@@ -3634,9 +3677,7 @@ static void handle_sys(DisasContext *s, bool isread,
     }
 
     if ((ri->accessfn || (ri->fgt && s->fgt_active)) &&
-        !((ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_DC_ZVA && !isread &&
-          s->current_el == 1 && !arm_dc_feature(s, ARM_FEATURE_EL2) &&
-          !(ri->fgt && s->fgt_active) && vphone_inline_zva(s))) {
+        !a64_sysreg_access_granted(s, ri, isread)) {
         /* Emit code to perform further access permissions checks at
          * runtime; this may result in an exception.
          */
@@ -3814,11 +3855,29 @@ static void handle_sys(DisasContext *s, bool isread,
         tcg_debug_assert_not_reached();
     }
 
+    if (isread && ri->fgt == FGT_DCZID_EL0 && !s->fgt_active &&
+        !arm_dc_feature(s, ARM_FEATURE_EL2) && !ri->accessfn && ri->readfn &&
+        !(ri->type & ARM_CP_CONST) && s->current_el <= 1) {
+        /* DCZID.DZP reports whether DC ZVA would trap. Reading it is legal
+         * even with DZE clear. Block size is fixed by the CPU model. */
+        bool dzp = s->current_el == 0 &&
+                   !EX_TBFLAG_A64(arm_tbflags_from_tb(s->base.tb), EL0_DZE);
+
+        tcg_gen_movi_i64(cpu_reg(s, rt), s->dcz_blocksize | (dzp << 4));
+        return;
+    }
+
     if (vphone_fast_cnt(s, ri, isread)) {
         if (!tcg_ri) {
-            tcg_ri = gen_lookup_cp_reg(key);
+            /* vphone_is_counter_read accepts only gt_[virt_]cnt_read.
+             * Both ignore ri and have the vphone_cnt_read call ABI. Use
+             * the function address, never a translating CPU's cpreg entry. */
+            tcg_gen_call2(ri->readfn, &helper_info_vphone_cnt_read,
+                          tcgv_i64_temp(cpu_reg(s, rt)), tcgv_ptr_temp(tcg_env),
+                          tcgv_ptr_temp(tcg_constant_ptr(NULL)));
+        } else {
+            gen_helper_vphone_cnt_read(cpu_reg(s, rt), tcg_env, tcg_ri);
         }
-        gen_helper_vphone_cnt_read(cpu_reg(s, rt), tcg_env, tcg_ri);
         return;
     }
 

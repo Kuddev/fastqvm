@@ -2,6 +2,19 @@
 #define TARGET_ARM_TRANSLATE_H
 
 #include "cpu.h"
+
+/* A64 flags2 continues after FPCR.FIZ in cpu.h. Only EL0 without EL2
+ * specializes on these controls. They participate in the full cs_base key. */
+REG_FIELD(TBFLAG_A64, EL0_CNT, 45, 2)
+REG_FIELD(TBFLAG_A64, EL0_DZE, 47, 1)
+REG_FIELD(TBFLAG_A64, EL0_UCT, 48, 1)
+QEMU_BUILD_BUG_ON(R_TBFLAG_A64_FIZ_SHIFT + R_TBFLAG_A64_FIZ_LENGTH >
+                  R_TBFLAG_A64_EL0_CNT_SHIFT);
+QEMU_BUILD_BUG_ON(R_TBFLAG_A64_EL0_UCT_SHIFT + R_TBFLAG_A64_EL0_UCT_LENGTH >
+                  sizeof(((CPUARMTBFlags *)0)->flags2) * CHAR_BIT);
+
+/* hflags.c is shared between ARM targets and has no target_long. */
+#ifdef COMPILING_PER_TARGET
 #include "tcg/tcg-op.h"
 #include "tcg/tcg-op-gvec.h"
 #include "exec/translator.h"
@@ -883,4 +896,5 @@ static inline void gen_restore_rmode(TCGv_i32 old, TCGv_ptr fpst)
         return dc_isar_feature(FEAT, s) && FUNC(s, __VA_ARGS__);  \
     }
 
+#endif /* COMPILING_PER_TARGET */
 #endif /* TARGET_ARM_TRANSLATE_H */
