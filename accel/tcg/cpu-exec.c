@@ -306,11 +306,12 @@ static inline TranslationBlock *tb_lookup_ptr(CPUState *cpu,
     return tb;
 }
 
-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+static inline TranslationBlock *tb_lookup(CPUState *cpu,
+                                          const TCGTBCPUState *s, uint32_t h)
 {
     const void *tc_ptr;
 
-    return tb_lookup_ptr(cpu, &s, tb_jmp_cache_hash_func(s.pc), &tc_ptr);
+    return tb_lookup_ptr(cpu, s, h, &tc_ptr);
 }
 
 /*
@@ -575,31 +576,36 @@ const void *HELPER(vphone_xpage_slow)(CPUArchState *env, uint64_t pc,
     CPUState *cpu = env_cpu(env);
     TranslationBlock *src = opaque;
     uint32_t cflags = tb_cflags(src) & ~CF_INVALID;
-    CPUTLBDescFast *f = &cpu->neg.tlb.f[fi];
-    uintptr_t off = (pc >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & f->mask;
-    CPUTLBEntry *entry = (CPUTLBEntry *)((char *)f->table + off);
-    const void *tc_ptr;
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    uint32_t h = tb_jmp_cache_hash_func(pc);
+    TCGTBCPUState s = { .pc = pc, .cs_base = src->cs_base,
+                        .flags = src->flags, .cflags = cflags };
+    TranslationBlock *dst;
 
-    if (qatomic_read(&entry->addr_code) == (pc & TARGET_PAGE_MASK)) {
-        CPUJumpCache *jc = cpu->tb_jmp_cache;
-        uint32_t h = tb_jmp_cache_hash_func(pc);
-        TranslationBlock *dst = qatomic_read(&jc->array[h].tb);
+    cpu->neg.can_do_io = true;
+    if (unlikely(!vphone_lookup_ready(cpu, jc, cflags))) {
+        return lookup_tb_ptr(env, pc, h, NULL);
+    }
 
-        if (dst && dst->vphone_host && dst->vphone_host == entry->addend + pc &&
-            tb_cflags(dst) == cflags && dst->flags == src->flags &&
-            dst->cs_base == src->cs_base) {
-            cpu->neg.can_do_io = true;
+    dst = qatomic_read(&jc->array[h].tb);
+    if (dst && dst->vphone_host && tb_matches(dst, &s)) {
+        CPUTLBDescFast *f = &cpu->neg.tlb.f[fi];
+        uintptr_t index = (pc >> TARGET_PAGE_BITS) &
+                          (f->mask >> CPU_TLB_ENTRY_BITS);
+        CPUTLBEntry *entry = &f->table[index];
+
+        if (qatomic_read(&entry->addr_code) == (pc & TARGET_PAGE_MASK)) {
+            if (dst->vphone_host == entry->addend + pc) {
+                return dst->tc.ptr;
+            }
+        } else if (jc->array[h].pc == pc && tb_jmp_cache_current(jc, h)) {
+            /* Only a generation hit can bypass the fetch probe below. */
+            vphone_tlb_fill_code(cpu, pc);
             return dst->tc.ptr;
         }
-        return HELPER(lookup_tb_ptr)(env);
     }
-
-    /* A jump cache hit alone does not refill the fetch TLB after TLBI. */
-    tc_ptr = HELPER(vphone_lookup_fast)(env, pc, src->cs_base, src->flags, cflags);
-    if (likely(tc_ptr != tcg_code_gen_epilogue)) {
-        vphone_tlb_fill_code(cpu, pc);
-    }
-    return tc_ptr;
+    return vphone_lookup_miss(env, pc, src->cs_base, src->flags, cflags,
+                              h, NULL, NULL);
 }
 
 /*
@@ -1066,7 +1072,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
          * Any breakpoint for this insn will have been recognized earlier.
          */
 
-        tb = tb_lookup(cpu, s);
+        tb = tb_lookup(cpu, &s, tb_jmp_cache_hash_func(s.pc));
         if (tb == NULL) {
             tb = generate_tb(cpu, s);
         }
@@ -1131,12 +1137,20 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
         return;
     }
 #endif
-    qemu_thread_jit_write();
     assert(n < ARRAY_SIZE(tb->jmp_list_next));
-    qemu_spin_lock(&tb_next->jmp_lock);
+    /* Temporary and two-page TBs have no host address. A claimed exit
+     * or a different fixed mapping cannot benefit from the target lock. */
+    if (!host || qatomic_read(&tb->jmp_dest[n])) {
+        return;
+    }
+    old = qatomic_read(&tb->vphone_jmp_host[n]);
+    if (old && old != host) {
+        return;
+    }
 
-    /* make sure the destination TB is valid */
-    if (!host || (tb_next->cflags & CF_INVALID)) {
+    qemu_thread_jit_write();
+    qemu_spin_lock(&tb_next->jmp_lock);
+    if (tb_next->cflags & CF_INVALID) {
         goto out_unlock_next;
     }
     /*
@@ -1145,9 +1159,11 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
      * destination fixed across relinks. A different mapping uses the
      * per-CPU lookup, even if it raced the very first link.
      */
-    old = qatomic_cmpxchg(&tb->vphone_jmp_host[n], 0, host);
-    if (old && old != host) {
-        goto out_unlock_next;
+    if (!old) {
+        old = qatomic_cmpxchg(&tb->vphone_jmp_host[n], 0, host);
+        if (old && old != host) {
+            goto out_unlock_next;
+        }
     }
     /* Atomically claim the jump destination slot only if it was NULL */
     old = qatomic_cmpxchg(&tb->jmp_dest[n], 0, tb_link_ref(tb_next));
@@ -1453,7 +1469,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * have CF_INVALID set, -1 is a convenient invalid value that
              * does not require tcg headers for cpu_common_reset.
              */
-            if (s.cflags == -1) {
+            if (likely(s.cflags == -1)) {
                 s.cflags = curr_cflags(cpu);
             } else {
                 cpu->cflags_next_tb = -1;
@@ -1463,34 +1479,16 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 break;
             }
 
-            tb = tb_lookup(cpu, s);
-            if (tb == NULL) {
-                CPUJumpCache *jc;
-                uint32_t h;
-
+            uint32_t h = tb_jmp_cache_hash_func(s.pc);
+            tb = tb_lookup(cpu, &s, h);
+            if (unlikely(!tb)) {
                 tb = generate_tb(cpu, s);
-
-                /*
-                 * We add the TB in the virtual pc hash table
-                 * for the fast lookup
-                 */
-                h = tb_jmp_cache_hash_func(s.pc);
-                jc = cpu->tb_jmp_cache;
-                tb_jmp_cache_fill(jc, h, s.pc, tb);
+                /* MMIO translations are valid for one execution only. */
+                if (likely(tb_page_addr0(tb) != -1)) {
+                    tb_jmp_cache_fill(cpu->tb_jmp_cache, h, s.pc, tb);
+                }
             }
 
-            /*
-             * We don't take care of direct jumps when address mapping
-             * changes in system emulation.  So it's not safe to make a
-             * direct jump to a TB spanning two pages because the mapping
-             * for the second page can change.
-             */
-            if (tb_page_addr1(tb) != -1) {
-                last_tb = NULL;
-            }
-
-            /* Single-page TBs already carry the exact code host address.
-             * No extra TLB probe or RAMBlock scan is needed for linking. */
             if (last_tb) {
                 tb_add_jump(last_tb, tb_exit, tb);
             }
