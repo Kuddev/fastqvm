@@ -2716,20 +2716,20 @@ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
    so that it is no longer dirty */
 static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 {
-    int mmu_idx;
-
     assert_cpu_is_self(cpu);
 
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
-    }
+    /* As in tlb_reset_dirty, a clean mode has no live tags. A victim
+     * may still match even when the direct table is empty. */
+    for (MMUIdxMap work = cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+        int mmu_idx = ctz32(work);
+        CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+        size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
 
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        int k;
-        for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
+        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
+        for (size_t k = 0; k < vlimit; k++) {
+            tlb_set_dirty1_locked(&d->vtable[k], addr);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
