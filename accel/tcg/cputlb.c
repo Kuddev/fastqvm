@@ -115,7 +115,9 @@ typedef struct CPUTLBRamCache {
     MemoryRegion *main_ram;
     bool stats;
     uintptr_t peak;
-    uint64_t samples, probes, reads, writes, invalidations, revokes;
+    uint64_t samples, probes, reads, writes, invalidations;
+    /* Remote resetters serialize under c.lock. Reports run unlocked. */
+    aligned_uint64_t revokes;
 } CPUTLBRamCache;
 
 /* The owner changes the interval only under c.lock. A remote dirty reset
@@ -156,7 +158,9 @@ static inline void physmap_reset_dirty(CPUTLBDescFast *fast, uintptr_t start,
         fast->seed_write = false;
         qatomic_set(&m->w_limit, 0);
         if (unlikely(fast->ram_cache->stats)) {
-            fast->ram_cache->revokes++;
+            CPUTLBRamCache *cache = fast->ram_cache;
+
+            qatomic_set_u64(&cache->revokes, cache->revokes + 1);
         }
     }
 }
@@ -223,7 +227,7 @@ static void physmap_report(CPUState *cpu, CPUTLBRamCache *cache)
                 " invalidations=%" PRIu64 " revokes=%" PRIu64,
                 cpu->cpu_index, cache->samples, cache->peak, cache->probes,
                 cache->reads, cache->writes, cache->invalidations,
-                cache->revokes);
+                qatomic_read_u64(&cache->revokes));
 }
 
 static inline void *physmap_host(CPUState *cpu, int idx, vaddr addr,
@@ -239,12 +243,12 @@ static inline void *physmap_host(CPUState *cpu, int idx, vaddr addr,
         return NULL;
     }
     cache = fast->ram_cache;
-    limit = type == MMU_DATA_STORE ? qatomic_read(&m->w_limit) : m->r_limit;
     if (unlikely(cache->stats)) {
         if ((++cache->probes & 0xfffff) == 0) {
             physmap_report(cpu, cache);
         }
     }
+    limit = type == MMU_DATA_STORE ? qatomic_read(&m->w_limit) : m->r_limit;
     if (off >= limit || size > limit - off ||
         size > -(addr | TARGET_PAGE_MASK) ||
         !QTAILQ_EMPTY(&cpu->watchpoints) || cpu->singlestep_enabled ||
