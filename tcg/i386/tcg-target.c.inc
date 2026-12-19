@@ -3081,9 +3081,27 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     return ldst;
 }
 
+/*
+ * R13 as SIB base requires a displacement even at offset zero. With
+ * scale one the addend can be the base instead. Keep the original VA
+ * for the dynamic VMOVDQA alignment test on Intel hosts.
+ */
+static inline TCGReg tcg_ldst_short_sib(HostAddress *h)
+{
+    TCGReg addr = h->base;
+
+    if (TCG_TARGET_REG_BITS == 64 && addr == TCG_REG_R13 &&
+        h->index >= 0 && h->ofs == 0) {
+        h->base = h->index;
+        h->index = addr;
+    }
+    return addr;
+}
+
 static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, TCGType type, MemOp memop)
 {
+    TCGReg addr = tcg_ldst_short_sib(&h);
     bool use_movbe = false;
     int rexw = (type == TCG_TYPE_I32 ? 0 : P_REXW);
     int movop = OPC_MOVL_GvEv;
@@ -3221,7 +3239,7 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
             TCGLabel *l2 = gen_new_label();
             int jcc;
 
-            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, h.base, 15, true, false);
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
             tcg_out_jxx(s, jcc, l1, true);
 
             tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_VxWx + h.seg,
@@ -3290,6 +3308,7 @@ static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
 static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, MemOp memop)
 {
+    TCGReg addr = tcg_ldst_short_sib(&h);
     bool use_movbe = false;
     int movop = OPC_MOVL_EvGv;
 
@@ -3376,7 +3395,7 @@ static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
             TCGLabel *l2 = gen_new_label();
             int jcc;
 
-            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, h.base, 15, true, false);
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
             tcg_out_jxx(s, jcc, l1, true);
 
             tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_WxVx + h.seg,
