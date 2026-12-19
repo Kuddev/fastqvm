@@ -259,12 +259,11 @@ void qemu_aio_coroutine_enter(AioContext *ctx, Coroutine *co)
 {
     QSIMPLEQ_HEAD(, Coroutine) pending = QSIMPLEQ_HEAD_INITIALIZER(pending);
     Coroutine *from = qemu_coroutine_self();
+    Coroutine *to = co;
 
-    QSIMPLEQ_INSERT_TAIL(&pending, co, co_queue_next);
-
-    /* Run co and any queued coroutines */
-    while (!QSIMPLEQ_EMPTY(&pending)) {
-        Coroutine *to = QSIMPLEQ_FIRST(&pending);
+    /* The first coroutine needs no round trip through the pending queue. */
+    QSIMPLEQ_NEXT(to, co_queue_next) = NULL;
+    for (;;) {
         CoroutineAction ret;
 
         /*
@@ -274,8 +273,6 @@ void qemu_aio_coroutine_enter(AioContext *ctx, Coroutine *co)
         smp_read_barrier_depends();
 
         const char *scheduled = qatomic_read(&to->scheduled);
-
-        QSIMPLEQ_REMOVE_HEAD(&pending, co_queue_next);
 
         trace_qemu_aio_coroutine_enter(ctx, from, to, to->entry_arg);
 
@@ -320,6 +317,12 @@ void qemu_aio_coroutine_enter(AioContext *ctx, Coroutine *co)
         default:
             abort();
         }
+
+        to = QSIMPLEQ_FIRST(&pending);
+        if (likely(!to)) {
+            break;
+        }
+        QSIMPLEQ_REMOVE_HEAD(&pending, co_queue_next);
     }
 }
 

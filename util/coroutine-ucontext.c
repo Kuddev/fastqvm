@@ -337,8 +337,13 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
 Coroutine *qemu_coroutine_self(void)
 {
     Coroutine *self = get_current();
-    CoroutineUContext *leaderp = get_ptr_leader();
+    CoroutineUContext *leaderp;
 
+    if (likely(self) && !IS_ENABLED(CONFIG_TSAN)) {
+        return self;
+    }
+
+    leaderp = get_ptr_leader();
     if (!self) {
         self = &leaderp->base;
         set_current(self);
