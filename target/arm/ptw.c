@@ -77,7 +77,7 @@ typedef struct S1Translate {
      * may be suppressed for debug or AT insns.
      */
     uint8_t in_prot_check;
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
     ARMPTWCache *ram_cache;
     bool may_write;
 #endif
@@ -590,9 +590,12 @@ static bool fault_s1ns(ARMSecuritySpace space, ARMMMUIdx s2_mmu_idx)
         && s2_mmu_idx == ARMMMUIdx_Stage2_S;
 }
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
+uint64_t arm_pwc_global_gen;
+
 void arm_ptw_drop_ram(ARMPTWCache *cache)
 {
+    cache->pwc_local_gen++;
     for (unsigned i = 0; i < ARRAY_SIZE(cache->ram); i++) {
         address_space_cache_destroy(&cache->ram[i]);
     }
@@ -660,6 +663,7 @@ static bool ptw_ram_fill(CPUARMState *env, S1Translate *ptw,
     hwaddr base, len, off;
     int64_t mapped;
 
+    RCU_READ_LOCK_GUARD();
     if (!s || !s->mr || !s->fv || !ptw->out_host || !ptw->out_rw ||
         ptw->out_phys != ptw->out_virt || ptw->out_space != ARMSS_NonSecure ||
         full->attrs.secure || full->lg_page_size != TARGET_PAGE_BITS ||
@@ -687,7 +691,6 @@ static bool ptw_ram_fill(CPUARMState *env, S1Translate *ptw,
         return false;
     }
 
-    RCU_READ_LOCK_GUARD();
     if (s->fv != address_space_to_flatview(as) ||
         (cache->ram[0].fv && cache->ram[0].fv != s->fv)) {
         return false;
@@ -699,7 +702,11 @@ static bool ptw_ram_fill(CPUARMState *env, S1Translate *ptw,
         address_space_cache_destroy(&map);
         return false;
     }
-    address_space_cache_destroy(&cache->ram[cache->next_ram]);
+    if (cache->ram[cache->next_ram].fv) {
+        /* PWC entries may point into the section being replaced. */
+        cache->pwc_local_gen++;
+        address_space_cache_destroy(&cache->ram[cache->next_ram]);
+    }
     cache->ram[cache->next_ram] = map;
     cache->next_ram = (cache->next_ram + 1) % ARRAY_SIZE(cache->ram);
     return true;
@@ -745,7 +752,7 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
         CPUTLBEntryFull *full;
         int flags;
 
-#ifdef CONFIG_SOFTMMU
+#ifdef ARM_PTW_FAST
         if (ptw->ram_cache && ptw_ram_lookup(ptw, addr)) {
             ptw->out_be = regime_translation_big_endian(env, mmu_idx);
             return true;
@@ -764,7 +771,7 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
         ptw->out_rw = full->prot & PAGE_WRITE;
         pte_attrs = full->extra.arm.pte_attrs;
         ptw->out_space = full->attrs.space;
-#ifdef CONFIG_SOFTMMU
+#ifdef ARM_PTW_FAST
         if (ptw->ram_cache && (flags || !ptw_ram_fill(env, ptw, full))) {
             /* A non-RAM level can have side effects, including remapping. */
             ptw->ram_cache = NULL;
@@ -1717,7 +1724,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
     return prot_rw | PAGE_EXEC;
 }
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
 static ARMVAParameters ptw_va_parameters(CPUARMState *env, S1Translate *ptw,
                                          uint64_t va, uint64_t tcr, bool data,
                                          bool el1_is_aa32)
@@ -1755,7 +1762,7 @@ static ARMVAParameters ptw_va_parameters(CPUARMState *env, S1Translate *ptw,
     if (!data && param.tbi) {
         param.tbi = !(aa64_va_parameter_tbid(tcr, idx) & (1 << param.select));
     }
-#ifdef CONFIG_DEBUG_TCG
+#if defined(CONFIG_DEBUG_TCG) && !defined(NDEBUG)
     ARMVAParameters ref = aa64_va_parameters(env, va, idx, data, el1_is_aa32);
 
     assert(param.tsz == ref.tsz && param.ps == ref.ps && param.sh == ref.sh &&
@@ -1959,6 +1966,89 @@ static bool lpae_block_desc_valid(ARMCPU *cpu, bool ds,
     }
 }
 
+#ifdef ARM_PTW_FAST
+/*
+ * A hit resumes at the L3 descriptor load. All checks on the input VA and
+ * TTBR have already run. Only the low 56 bits can affect the table indices.
+ * Snapshot both generations before reading any upper-level descriptor.
+ * Return the slot to fill on a miss, or NULL on a hit.
+ */
+static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
+                               ARMPWCEntry *key, uint64_t va, uint64_t ttbr,
+                               uint64_t tcr, int level, int stride)
+{
+    ARMPTWCache *cache = ptw->ram_cache;
+    ARMMMUIdx idx = ptw->in_mmu_idx;
+    uint64_t prefix = extract64(va, 0, 56) >> (2 * stride + 3);
+    uint16_t asid = 0;
+    unsigned hash;
+    ARMPWCEntry *entry;
+
+    if (regime_has_2_ranges(idx)) {
+        /* A1 controls the ASID source independently of VA[55]. */
+        asid = regime_ttbr(env, idx, !!(tcr & TTBCR_A1)) >> 48;
+        if (!(tcr & TTBCR_AS)) {
+            asid &= 0xff;
+        }
+    }
+    hash = prefix ^ (prefix >> 8) ^ (ttbr >> 12) ^ asid ^ idx;
+    entry = &cache->pwc[hash % ARRAY_SIZE(cache->pwc)];
+    key->local_gen = cache->pwc_local_gen;
+    key->global_gen = qatomic_load_acquire(&arm_pwc_global_gen);
+    key->mmu_idx = idx;
+    key->prefix = prefix;
+    key->ttbr = ttbr;
+    key->tcr = tcr;
+    key->asid = asid;
+    key->stride = stride;
+    key->start_level = level;
+    key->be = regime_translation_big_endian(env, idx);
+
+    if (entry->local_gen == key->local_gen &&
+        entry->global_gen == key->global_gen && entry->mmu_idx == idx &&
+        entry->prefix == prefix && entry->ttbr == ttbr && entry->tcr == tcr &&
+        entry->asid == asid && entry->stride == stride &&
+        entry->start_level == level && entry->be == key->be) {
+        hwaddr off = (va >> stride) & MAKE_64BIT_MASK(3, stride);
+
+        ptw->out_virt = ptw->out_phys = entry->table + off;
+        ptw->out_host = entry->host + off;
+        ptw->out_space = ARMSS_NonSecure;
+        ptw->out_be = entry->be;
+        ptw->out_rw = true;
+        key->tableattrs = entry->tableattrs;
+        return NULL;
+    }
+    return entry;
+}
+
+static void pwc_fill(S1Translate *ptw, ARMPWCEntry *entry,
+                     ARMPWCEntry *key, uint32_t tableattrs, hwaddr mask)
+{
+    ARMPTWCache *cache = ptw->ram_cache;
+    hwaddr table = ptw->out_phys & ~mask;
+
+    if (!cache || cache->pwc_local_gen != key->local_gen ||
+        qatomic_load_acquire(&arm_pwc_global_gen) != key->global_gen) {
+        return;
+    }
+    /* The whole L3 table must fit in one pinned RAM section. */
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->ram); i++) {
+        MemoryRegionCache *ram = &cache->ram[i];
+        hwaddr off = table - ram->mrs.offset_within_address_space;
+
+        if (off < ram->len && ram->len - off > mask &&
+            (ram->is_write || !ptw->may_write)) {
+            key->table = table;
+            key->host = ram->ptr + off;
+            key->tableattrs = tableattrs;
+            *entry = *key;
+            return;
+        }
+    }
+}
+#endif
+
 static bool nv_nv1_enabled(CPUARMState *env, S1Translate *ptw)
 {
     uint64_t hcr = arm_hcr_el2_eff_secstate(env, ptw->in_space);
@@ -2006,12 +2096,16 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     uint64_t descriptor, new_descriptor;
     ARMSecuritySpace out_space;
     bool device;
+#ifdef ARM_PTW_FAST
+    ARMPWCEntry *pwc = NULL;
+    ARMPWCEntry key;
+#endif
 
     /* TODO: This code does not support shareability levels. */
     if (aarch64) {
         int ps;
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
         param = ptw_va_parameters(env, ptw, address, tcr,
                                   access_type != MMU_INST_FETCH,
                                   !arm_el_is_aa64(env, 1));
@@ -2174,9 +2268,20 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     descaddrmask &= ~indexmask_grainsize;
     tableattrs = 0;
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
     ptw->ram_cache = ptw_ram_cache(env, ptw);
     ptw->may_write = param.ha && !ptw->in_at;
+    if (ptw->ram_cache && aarch64 && !ptw->in_at && level < 3 &&
+        (stride == 9 || stride == 11) &&
+        /* FEAT_HAFT may require updates to table descriptors. */
+        FIELD_EX64_IDREG(&cpu->isar, ID_AA64MMFR1, HAFDBS) < 3) {
+        pwc = pwc_lookup(env, ptw, &key, address, ttbr, tcr, level, stride);
+        if (!pwc) {
+            tableattrs = key.tableattrs;
+            level = 3;
+            goto load_descriptor;
+        }
+    }
 #endif
 
  next_level:
@@ -2205,6 +2310,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     if (!S1_ptw_translate(env, ptw, descaddr, fi)) {
         goto do_fault;
     }
+#ifdef ARM_PTW_FAST
+ load_descriptor:
+#endif
     descriptor = arm_ldq_ptw(env, ptw, fi);
     if (fi->type != ARMFault_None) {
         goto do_fault;
@@ -2602,6 +2710,11 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
          mmu_idx == ARMMMUIdx_Stage1_GE1_PAN);
     result->f.phys_addr = descaddr;
     result->f.lg_page_size = ctz64(page_size);
+#ifdef ARM_PTW_FAST
+    if (pwc && level == 3) {
+        pwc_fill(ptw, pwc, &key, tableattrs, indexmask_grainsize);
+    }
+#endif
     return false;
 
  do_translation_fault:

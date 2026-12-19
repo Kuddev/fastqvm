@@ -46,12 +46,23 @@ static CPAccessResult access_ttlbos(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+/* Publish the invalidation before dispatching the SoftMMU work. */
+static void tlbi_pwc_broadcast(CPUARMState *env)
+{
+#ifdef ARM_PTW_FAST
+    if (env_archcpu(env)->ptw_cache) {
+        qatomic_inc(&arm_pwc_global_gen);
+    }
+#endif
+}
+
 /* IS variants of TLB operations must affect all cores */
 static void tlbiall_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_all_cpus_synced(cs);
 }
 
@@ -60,6 +71,7 @@ static void tlbiasid_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_all_cpus_synced(cs);
 }
 
@@ -68,6 +80,7 @@ static void tlbimva_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
 }
 
@@ -76,6 +89,7 @@ static void tlbimvaa_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
 }
 
@@ -96,8 +110,10 @@ static void tlbiall_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_all_cpus_synced(cs);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush(cs);
     }
 }
@@ -110,8 +126,10 @@ static void tlbimva_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     value &= TARGET_PAGE_MASK;
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_page_all_cpus_synced(cs, value);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_page(cs, value);
     }
 }
@@ -123,8 +141,10 @@ static void tlbiasid_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_all_cpus_synced(cs);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush(cs);
     }
 }
@@ -137,8 +157,10 @@ static void tlbimvaa_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     value &= TARGET_PAGE_MASK;
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_page_all_cpus_synced(cs, value);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_page(cs, value);
     }
 }
@@ -149,6 +171,7 @@ static void tlbimva_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     uint64_t pageaddr = value & ~MAKE_64BIT_MASK(0, 12);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_page_by_mmuidx(cs, pageaddr, ARMMMUIdxBit_E2 |
                                            ARMMMUIdxBit_GE2);
 }
@@ -159,6 +182,7 @@ static void tlbimva_hyp_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     uint64_t pageaddr = value & ~MAKE_64BIT_MASK(0, 12);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr,
                                              ARMMMUIdxBit_E2 |
                                              ARMMMUIdxBit_GE2);
@@ -170,6 +194,7 @@ static void tlbiipas2_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     uint64_t pageaddr = (value & MAKE_64BIT_MASK(0, 28)) << 12;
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_page_by_mmuidx(cs, pageaddr, ARMMMUIdxBit_Stage2);
 }
 
@@ -179,6 +204,7 @@ static void tlbiipas2is_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     uint64_t pageaddr = (value & MAKE_64BIT_MASK(0, 28)) << 12;
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr, ARMMMUIdxBit_Stage2);
 }
 
@@ -187,6 +213,7 @@ static void tlbiall_nsnh_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_by_mmuidx(cs, alle1_tlbmask(env));
 }
 
@@ -195,6 +222,7 @@ static void tlbiall_nsnh_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_by_mmuidx_all_cpus_synced(cs, alle1_tlbmask(env));
 }
 
@@ -204,6 +232,7 @@ static void tlbiall_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_by_mmuidx(cs, ARMMMUIdxBit_GE2 | ARMMMUIdxBit_E2);
 }
 
@@ -212,6 +241,7 @@ static void tlbiall_hyp_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_E2 |
                                             ARMMMUIdxBit_GE2);
 }
@@ -316,6 +346,7 @@ static void tlbi_aa64_vmalle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
 }
 
@@ -326,8 +357,10 @@ static void tlbi_aa64_vmalle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int mask = vae1_tlbmask(env);
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_by_mmuidx(cs, mask);
     }
 }
@@ -353,6 +386,7 @@ static void tlbi_aa64_aside1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     MMUIdxMap ng_mask = ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
                         ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_asid_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_E10_0,
                                              ng_mask, asid);
 }
@@ -372,9 +406,11 @@ static void tlbi_aa64_aside1_write(CPUARMState *env, const ARMCPRegInfo *ri,
                         ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN;
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_asid_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_E10_0,
                                                  ng_mask, asid);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_asid_by_mmuidx(cs, ARMMMUIdxBit_E10_0, ng_mask, asid);
     }
 }
@@ -396,6 +432,7 @@ static void tlbi_aa64_alle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = alle1_tlbmask(env);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_by_mmuidx(cs, mask);
 }
 
@@ -405,6 +442,7 @@ static void tlbi_aa64_alle2_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = e2_tlbmask(env);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_by_mmuidx(cs, mask);
 }
 
@@ -414,6 +452,7 @@ static void tlbi_aa64_alle3_write(CPUARMState *env, const ARMCPRegInfo *ri,
     ARMCPU *cpu = env_archcpu(env);
     CPUState *cs = CPU(cpu);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_by_mmuidx(cs, ARMMMUIdxBit_E3 | ARMMMUIdxBit_GE3);
 }
 
@@ -423,6 +462,12 @@ static void tlbi_aa64_alle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = alle1_tlbmask(env);
 
+    /* Local VMALLS12E1 shares the broader SoftMMU flush with IS and OS. */
+    if (ri->crm == 7) {
+        arm_pwc_invalidate(env_archcpu(env));
+    } else {
+        tlbi_pwc_broadcast(env);
+    }
     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
 }
 
@@ -432,6 +477,7 @@ static void tlbi_aa64_alle2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = env_cpu(env);
     int mask = e2_tlbmask(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
 }
 
@@ -440,6 +486,7 @@ static void tlbi_aa64_alle3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_E3);
 }
 
@@ -456,6 +503,7 @@ static void tlbi_aa64_vae2_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae2_tlbbits(env, pageaddr);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_page_bits_by_mmuidx(cs, pageaddr, mask, bits);
 }
 
@@ -471,6 +519,7 @@ static void tlbi_aa64_vae3_write(CPUARMState *env, const ARMCPRegInfo *ri,
     CPUState *cs = CPU(cpu);
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush_page_by_mmuidx(cs, pageaddr, ARMMMUIdxBit_E3);
 }
 
@@ -482,6 +531,7 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae1_tlbbits(env, pageaddr);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
 }
 
@@ -500,8 +550,10 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int bits = vae1_tlbbits(env, pageaddr);
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_page_bits_by_mmuidx(cs, pageaddr, mask, bits);
     }
 }
@@ -514,6 +566,7 @@ static void tlbi_aa64_vae2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = vae2_tlbbits(env, pageaddr);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr, mask, bits);
 }
 
@@ -524,6 +577,7 @@ static void tlbi_aa64_vae3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
     int bits = tlbbits_for_regime(env, ARMMMUIdx_E3, pageaddr);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_bits_by_mmuidx_all_cpus_synced(cs, pageaddr,
                                                   ARMMMUIdxBit_E3, bits);
 }
@@ -549,8 +603,10 @@ static void tlbi_aa64_ipas2e1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
 
     if (tlb_force_broadcast(env)) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr, mask);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_page_by_mmuidx(cs, pageaddr, mask);
     }
 }
@@ -562,6 +618,7 @@ static void tlbi_aa64_ipas2e1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     int mask = ipas2e1_tlbmask(env, value);
     uint64_t pageaddr = sextract64(value << 12, 0, 56);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr, mask);
 }
 
@@ -939,12 +996,14 @@ static void do_rvae_write(CPUARMState *env, uint64_t value,
     bits = tlbbits_for_regime(env, one_idx, range.base);
 
     if (synced) {
+        tlbi_pwc_broadcast(env);
         tlb_flush_range_by_mmuidx_all_cpus_synced(env_cpu(env),
                                                   range.base,
                                                   range.length,
                                                   idxmap,
                                                   bits);
     } else {
+        arm_pwc_invalidate(env_archcpu(env));
         tlb_flush_range_by_mmuidx(env_cpu(env), range.base,
                                   range.length, idxmap, bits);
     }
@@ -1291,6 +1350,7 @@ static void tlbi_aa64_paall_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    arm_pwc_invalidate(env_archcpu(env));
     tlb_flush(cs);
 }
 
@@ -1299,6 +1359,7 @@ static void tlbi_aa64_paallos_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     CPUState *cs = env_cpu(env);
 
+    tlbi_pwc_broadcast(env);
     tlb_flush_all_cpus_synced(cs);
 }
 
@@ -1326,6 +1387,12 @@ static const ARMCPRegInfo tlbi_rme_reginfo[] = {
       .access = PL3_W, .type = ARM_CP_NO_RAW,
       .writefn = tlbi_aa64_paallos_write },
 };
+
+static void tlbi_ipaos_pwc_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                 uint64_t value)
+{
+    tlbi_pwc_broadcast(env);
+}
 
 void define_tlb_insn_regs(ARMCPU *cpu)
 {
@@ -1358,7 +1425,17 @@ void define_tlb_insn_regs(ARMCPU *cpu)
         define_arm_cp_regs(cpu, tlbirange_reginfo);
     }
     if (cpu_isar_feature(aa64_tlbios, cpu)) {
-        define_arm_cp_regs(cpu, tlbios_reginfo);
+        for (unsigned i = 0; i < ARRAY_SIZE(tlbios_reginfo); i++) {
+            ARMCPRegInfo reg = tlbios_reginfo[i];
+
+            /* The four IPA OS encodings are otherwise SoftMMU no-ops. */
+            if (cpu->ptw_cache &&
+                (reg.type & ARM_CP_SPECIAL_MASK) == ARM_CP_NOP) {
+                reg.type = (reg.type & ~ARM_CP_SPECIAL_MASK) | ARM_CP_NO_RAW;
+                reg.writefn = tlbi_ipaos_pwc_write;
+            }
+            define_one_arm_cp_reg(cpu, &reg);
+        }
     }
     if (cpu_isar_feature(aa64_rme, cpu)) {
         define_arm_cp_regs(cpu, tlbi_rme_reginfo);

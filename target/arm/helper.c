@@ -72,6 +72,13 @@ void raw_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
     }
 }
 
+static void vmsa_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    arm_ptw_invalidate(env_archcpu(env));
+    raw_write(env, ri, value);
+}
+
 static void *raw_ptr(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     return (char *)env + ri->fieldoffset;
@@ -942,6 +949,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
      * and so don't need to care about memory attributes.
      */
     { .name = "MAIR_EL1", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .fgt = FGT_MAIR_EL1,
@@ -949,6 +957,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.mair_el[1]),
       .resetvalue = 0 },
     { .name = "MAIR_EL3", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 6, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL3_RW, .fieldoffset = offsetof(CPUARMState, cp15.mair_el[3]),
       .resetvalue = 0 },
@@ -962,12 +971,14 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       * handled in the field definitions.
       */
     { .name = "MAIR0", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .bank_fieldoffsets = { offsetof(CPUARMState, cp15.mair0_s),
                              offsetof(CPUARMState, cp15.mair0_ns) },
       .resetfn = arm_cp_reset_ignore },
     { .name = "MAIR1", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 1,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .bank_fieldoffsets = { offsetof(CPUARMState, cp15.mair1_s),
@@ -2639,13 +2650,6 @@ static const ARMCPRegInfo pmsav5_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.c6_region[7]) },
 };
 
-static void vmsa_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
-                           uint64_t value)
-{
-    arm_ptw_invalidate(env_archcpu(env));
-    raw_write(env, ri, value);
-}
-
 static void vmsa_ttbcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
@@ -2935,6 +2939,8 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint64_t changed = cpreg_field_is_64bit(ri) ? raw_read(env, ri) ^ value : 0;
     bool asid_changed = extract64(changed, 48, 16) != 0;
 
+    /* A same-ASID write can replace the root without a SoftMMU flush. */
+    arm_pwc_invalidate(env_archcpu(env));
     if (el1 && ri->opc2 == 1 && changed) {
         /* A new TTBR1 base need not change the ASID. */
         env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
@@ -3001,6 +3007,7 @@ static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         tlb_flush_by_mmuidx(env_cpu(env), mask);
     }
+    arm_pwc_invalidate(env_archcpu(env));
     raw_write(env, ri, value);
 }
 
@@ -3017,6 +3024,7 @@ static void vttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     if (extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
         tlb_flush_by_mmuidx(cs, alle1_tlbmask(env));
     }
+    arm_pwc_invalidate(env_archcpu(env));
     raw_write(env, ri, value);
 }
 
@@ -3555,6 +3563,7 @@ static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
     }
 
+    arm_ptw_invalidate(cpu);
     if (raw_read(env, ri) == value) {
         /*
          * Skip the TLB flush if nothing actually changed; Linux likes
@@ -3565,7 +3574,6 @@ static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     raw_write(env, ri, value);
 
-    arm_ptw_invalidate(cpu);
     /* This may enable/disable the MMU, so do a TLB flush.  */
     tlb_flush(CPU(cpu));
 }
@@ -4282,10 +4290,12 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.cptr_el[2]),
       .readfn = cptr_el2_read, .writefn = cptr_el2_write },
     { .name = "MAIR_EL2", .state = ARM_CP_STATE_BOTH,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 4, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL2_RW, .fieldoffset = offsetof(CPUARMState, cp15.mair_el[2]),
       .resetvalue = 0 },
     { .name = "HMAIR1", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 4, .crn = 10, .crm = 2, .opc2 = 1,
       .access = PL2_RW, .type = ARM_CP_ALIAS,
       .fieldoffset = offsetofhigh32(CPUARMState, cp15.mair_el[2]) },
@@ -4349,6 +4359,7 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .writefn = vmsa_tcr_ttbr_el2_write, .raw_writefn = raw_write,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[2]) },
     { .name = "HTTBR", .cp = 15, .opc1 = 4, .crm = 2,
+      .writefn = vmsa_reg_write,
       .access = PL2_RW, .type = ARM_CP_64BIT | ARM_CP_ALIAS,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[2]) },
     { .name = "CNTHCTL_EL2", .state = ARM_CP_STATE_BOTH,
@@ -4427,6 +4438,7 @@ static CPAccessResult sel2_access(CPUARMState *env, const ARMCPRegInfo *ri,
 
 static const ARMCPRegInfo el2_sec_cp_reginfo[] = {
     { .name = "VSTTBR_EL2", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 6, .opc2 = 0,
       .access = PL2_RW, .accessfn = sel2_access,
       .nv2_redirect_offset = 0x30,
@@ -4533,6 +4545,7 @@ static const ARMCPRegInfo el3_cp_reginfo[] = {
       .writefn = vbar_write, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.mvbar) },
     { .name = "TTBR0_EL3", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 6, .crn = 2, .crm = 0, .opc2 = 0,
       .access = PL3_RW, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[3]) },

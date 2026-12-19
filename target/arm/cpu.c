@@ -247,10 +247,10 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
     if (cpu->ptw_cache) {
         arm_ptw_drop_ram(cpu->ptw_cache);
-        arm_ptw_invalidate(cpu);
+        cpu->ptw_cache->va_param_valid = 0;
     }
 #endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
@@ -1427,7 +1427,7 @@ static void arm_cpu_finalizefn(Object *obj)
     ARMCPU *cpu = ARM_CPU(obj);
     ARMELChangeHook *hook, *next;
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+#ifdef ARM_PTW_FAST
     if (cpu->ptw_cache) {
         arm_ptw_drop_ram(cpu->ptw_cache);
         g_free(cpu->ptw_cache);
@@ -2004,8 +2004,8 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         arm_register_el_change_hook(cpu, &gt_rme_post_el_change, 0);
     }
 
-#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
-    if (tcg_enabled() && arm_feature(env, ARM_FEATURE_AARCH64)) {
+#ifdef ARM_PTW_FAST
+    if (tcg_enabled() && !arm_feature(env, ARM_FEATURE_M)) {
         const char *fast = getenv("FASTQVM_PTW_FAST");
 
         if (!fast || strcmp(fast, "0") != 0) {
