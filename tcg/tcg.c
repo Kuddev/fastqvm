@@ -2046,6 +2046,17 @@ void tcg_prologue_init(void)
     tcg_region_prologue_set(s);
 }
 
+/*
+ * Like tcg_ctx, this table belongs to the translating thread. Each slot
+ * holds a temp index plus one. Never evict within a TB: a colliding key
+ * must always go to const_table to preserve constant identity.
+ */
+enum { SCALAR_CONST_BITS = 6 };
+static __thread struct {
+    TCGContext *owner;
+    uint16_t slot[1 << SCALAR_CONST_BITS];
+} scalar_constants;
+
 void tcg_func_start(TCGContext *s)
 {
     tcg_pool_reset(s);
@@ -2055,6 +2066,8 @@ void tcg_func_start(TCGContext *s)
     tcg_temp_ebb_reset_freed(s);
 
     /* No constant temps have been previously allocated. */
+    scalar_constants.owner = s;
+    memset(scalar_constants.slot, 0, sizeof(scalar_constants.slot));
     for (int i = 0; i < TCG_TYPE_COUNT; ++i) {
         if (s->const_table[i]) {
             g_hash_table_remove_all(s->const_table[i]);
@@ -2396,11 +2409,39 @@ void tcg_temp_free_vec(TCGv_vec arg)
     tcg_temp_free_internal(tcgv_vec_temp(arg));
 }
 
+static void init_constant(TCGTemp *ts, TCGType type, int64_t val)
+{
+    ts->base_type = type;
+    ts->type = type;
+    ts->kind = TEMP_CONST;
+    ts->temp_allocated = 1;
+    ts->val = val;
+}
+
 TCGTemp *tcg_constant_internal(TCGType type, int64_t val)
 {
     TCGContext *s = tcg_ctx;
     GHashTable *h = s->const_table[type];
     TCGTemp *ts;
+
+    if (type <= TCG_TYPE_REG && scalar_constants.owner == s) {
+        /* Mix aligned offsets as well as small consecutive constants. */
+        uint64_t hash = (uint64_t)val * 0x9e3779b97f4a7c15ull;
+        unsigned slot = (hash >> (64 - SCALAR_CONST_BITS)) ^ type;
+        unsigned idx = scalar_constants.slot[slot];
+
+        QEMU_BUILD_BUG_ON(TCG_MAX_TEMPS > UINT16_MAX);
+        if (!idx) {
+            ts = tcg_temp_alloc(s);
+            init_constant(ts, type, val);
+            scalar_constants.slot[slot] = s->nb_temps;
+            return ts;
+        }
+        ts = &s->temps[idx - 1];
+        if (ts->type == type && ts->val == val) {
+            return ts;
+        }
+    }
 
     if (h == NULL) {
         h = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -2438,11 +2479,7 @@ TCGTemp *tcg_constant_internal(TCGType type, int64_t val)
             ts[!HOST_BIG_ENDIAN].val = val >> 32;
             val_ptr = &ts[HOST_BIG_ENDIAN].val;
         } else {
-            ts->base_type = type;
-            ts->type = type;
-            ts->kind = TEMP_CONST;
-            ts->temp_allocated = 1;
-            ts->val = val;
+            init_constant(ts, type, val);
             val_ptr = &ts->val;
         }
         g_hash_table_insert(h, val_ptr, ts);
