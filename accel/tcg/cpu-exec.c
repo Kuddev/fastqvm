@@ -149,42 +149,40 @@ struct tb_desc {
 static inline bool tb_matches(const TranslationBlock *tb,
                               const TCGTBCPUState *s)
 {
-    return tb->cs_base == s->cs_base && tb->flags == s->flags &&
-           tb_cflags(tb) == s->cflags &&
-           ((s->cflags & CF_PCREL) || tb->pc == s->pc);
+    /* Keep the live cflags load atomic even when combining both tests. */
+    uint32_t diff = (tb->flags ^ s->flags) | (tb_cflags(tb) ^ s->cflags);
+
+    return diff == 0 && ((s->cflags & CF_PCREL) || tb->pc == s->pc) &&
+           tb->cs_base == s->cs_base;
 }
 
 static bool tb_lookup_cmp(const void *p, const void *d)
 {
     const TranslationBlock *tb = p;
     const struct tb_desc *desc = d;
+    tb_page_addr_t phys_page1;
 
-    if (tb_matches(tb, desc->s) && tb_page_addr0(tb) == desc->page_addr0) {
-        /* check next page if needed */
-        tb_page_addr_t tb_phys_page1 = tb_page_addr1(tb);
-        if (tb_phys_page1 == -1) {
-            return true;
-        } else {
-            tb_page_addr_t phys_page1;
-            vaddr virt_page1;
-
-            /*
-             * We know that the first page matched, and an otherwise valid TB
-             * encountered an incomplete instruction at the end of that page,
-             * therefore we know that generating a new TB from the current PC
-             * must also require reading from the next page -- even if the
-             * second pages do not match, and therefore the resulting insn
-             * is different for the new TB.  Therefore any exception raised
-             * here by the faulting lookup is not premature.
-             */
-            virt_page1 = TARGET_PAGE_ALIGN(desc->s->pc);
-            phys_page1 = get_page_addr_code(desc->env, virt_page1);
-            if (tb_phys_page1 == phys_page1) {
-                return true;
-            }
-        }
+    if (unlikely(!tb_matches(tb, desc->s) ||
+                 tb_page_addr0(tb) != desc->page_addr0)) {
+        return false;
     }
-    return false;
+
+    phys_page1 = tb_page_addr1(tb);
+    if (likely(phys_page1 == -1)) {
+        return true;
+    }
+
+    /*
+     * We know that the first page matched, and an otherwise valid TB
+     * encountered an incomplete instruction at the end of that page,
+     * therefore we know that generating a new TB from the current PC
+     * must also require reading from the next page -- even if the
+     * second pages do not match, and therefore the resulting insn
+     * is different for the new TB.  Therefore any exception raised
+     * here by the faulting lookup is not premature.
+     */
+    return phys_page1 == get_page_addr_code(desc->env,
+                                            TARGET_PAGE_ALIGN(desc->s->pc));
 }
 
 static TranslationBlock *tb_htable_lookup(CPUState *cpu,
@@ -192,8 +190,14 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu,
                                           tb_page_addr_t phys_pc)
 {
     struct tb_desc desc = { s, cpu_env(cpu), phys_pc };
-    uint32_t h = tb_hash_func(phys_pc, (s->cflags & CF_PCREL ? 0 : s->pc),
-                              s->flags, s->cs_base, s->cflags);
+    uint32_t h;
+
+    /* Fold the two constant PC words out of the PC-relative hash. */
+    if (likely(s->cflags & CF_PCREL)) {
+        h = tb_hash_func(phys_pc, 0, s->flags, s->cs_base, s->cflags);
+    } else {
+        h = tb_hash_func(phys_pc, s->pc, s->flags, s->cs_base, s->cflags);
+    }
 
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
 }
@@ -213,8 +217,9 @@ static bool vphone_victim_enabled(void)
 #endif
 
 /* The primary has already been probed. Only a key match can be renewed. */
-static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
-                                        uint32_t h, TranslationBlock *stale)
+static inline QEMU_ALWAYS_INLINE
+TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
+                                 uint32_t h, TranslationBlock *stale)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     int mmu_idx = cpu_mmu_index(cpu, true);
@@ -253,7 +258,7 @@ static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
     }
 
  translated:
-    if (stale && tb_page_addr1(stale) == -1 &&
+    if (unlikely(stale) && tb_page_addr1(stale) == -1 &&
         tb_page_addr0(stale) == phys_pc && tb_cflags(stale) == s->cflags) {
         tb_jmp_cache_renew(jc, h);
         return stale;
@@ -264,6 +269,17 @@ static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
         tb_jmp_cache_fill(jc, h, s->pc, tb);
     }
     return tb;
+}
+
+/*
+ * Inline the mapping checks into vphone_lookup_miss, which has the keys
+ * in registers. Keep them out of the generic primary probe and exec loop.
+ */
+static __attribute__((noinline))
+TranslationBlock *tb_lookup_fallback(CPUState *cpu, const TCGTBCPUState *s,
+                                     uint32_t h, TranslationBlock *stale)
+{
+    return tb_lookup_slow(cpu, s, h, stale);
 }
 
 /* Only the owner writes keys. Other CPUs may clear the pointer. */
@@ -304,7 +320,7 @@ static inline TranslationBlock *tb_lookup_ptr(CPUState *cpu,
     if (likely(tb && tb_jmp_cache_current(jc, h))) {
         *tc_ptr = jc->array[h].tc_ptr;
     } else {
-        tb = tb_lookup_slow(cpu, s, h, tb);
+        tb = tb_lookup_fallback(cpu, s, h, tb);
         if (tb) {
             *tc_ptr = tb->tc.ptr;
         }
@@ -474,11 +490,11 @@ static const void *lookup_tb_ptr(CPUArchState *env, vaddr pc, uint32_t hash,
     if (target) {
         *target = s.pc == pc ? tb : NULL;
     }
-    if (tb == NULL) {
+    if (unlikely(!tb)) {
         return tcg_code_gen_epilogue;
     }
 
-    if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+    if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC))) {
         log_cpu_exec(s.pc, cpu, tb);
     }
 
@@ -498,33 +514,41 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 static inline bool vphone_lookup_ready(CPUState *cpu, CPUJumpCache *jc,
                                        uint32_t cflags)
 {
-    return qatomic_read(&jc->inval) == jc->inval_seen &&
+    return likely(qatomic_read(&jc->inval) == jc->inval_seen) &&
            QTAILQ_EMPTY(&cpu->breakpoints) && !cpu->singlestep_enabled &&
            cpu->exception_index < 0 && cflags == qatomic_read(&cpu->tcg_cflags);
 }
 
-/* Keep the state object and indirect get_pc call off the primary hit. */
-static const void * __attribute__((noinline))
+/*
+ * Return the training target alongside the code pointer. Only the generic
+ * fallback needs its address, so a primary hit can keep both in registers.
+ */
+typedef struct VphoneLookup {
+    const void *tc_ptr;
+    TranslationBlock *target;
+} VphoneLookup;
+
+static VphoneLookup __attribute__((noinline))
 vphone_lookup_miss(CPUArchState *env, vaddr pc, uint64_t cs_base,
                    uint32_t flags, uint32_t cflags, uint32_t h,
-                   TranslationBlock *stale, TranslationBlock **target)
+                   TranslationBlock *stale)
 {
     CPUState *cpu = env_cpu(env);
     TCGTBCPUState s = { .pc = pc, .cs_base = cs_base, .flags = flags,
                         .cflags = cflags };
     TranslationBlock *tb;
 
-    if (unlikely(cpu_loop_exit_requested(cpu) || cpu->cc->get_pc(cpu) != pc ||
+    if (unlikely(h == TB_JMP_CACHE_SIZE || cpu_loop_exit_requested(cpu) ||
+                 cpu->cc->get_pc(cpu) != pc ||
                  qatomic_read(&one_insn_per_tb) ||
                  qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
                                     CPU_LOG_EXEC))) {
-        return lookup_tb_ptr(env, pc, h, target);
+        const void *ptr = lookup_tb_ptr(env, pc, h, &tb);
+
+        return (VphoneLookup){ ptr, tb };
     }
     tb = tb_lookup_slow(cpu, &s, h, stale);
-    if (target) {
-        *target = tb;
-    }
-    return tb ? tb->tc.ptr : tcg_code_gen_epilogue;
+    return (VphoneLookup){ tb ? tb->tc.ptr : tcg_code_gen_epilogue, tb };
 }
 
 /*
@@ -533,37 +557,37 @@ vphone_lookup_miss(CPUArchState *env, vaddr pc, uint64_t cs_base,
  * One-shot TBs and runtime debug settings need the generic lookup.
  */
 static inline QEMU_ALWAYS_INLINE
-const void *vphone_lookup_slot(CPUArchState *env, uint64_t pc,
-                               uint64_t cs_base, uint32_t flags,
-                               uint32_t cflags, TranslationBlock **target)
+VphoneLookup vphone_lookup_slot(CPUArchState *env, uint64_t pc,
+                                uint64_t cs_base, uint32_t flags,
+                                uint32_t cflags)
 {
     CPUState *cpu = env_cpu(env);
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     uint32_t h = tb_jmp_cache_hash_func(pc);
-    TCGTBCPUState s = { .pc = pc, .cs_base = cs_base, .flags = flags,
-                        .cflags = cflags };
-    TranslationBlock *tb;
+    TranslationBlock *tb = NULL;
+    bool ready;
 
     cpu->neg.can_do_io = true;
-    if (unlikely(!vphone_lookup_ready(cpu, jc, cflags))) {
-        return lookup_tb_ptr(env, pc, h, target);
-    }
+    ready = vphone_lookup_ready(cpu, jc, cflags);
+    if (likely(ready)) {
+        TCGTBCPUState s = { .pc = pc, .cs_base = cs_base, .flags = flags,
+                            .cflags = cflags };
 
-    tb = tb_jmp_cache_probe(jc, &s, h);
-    if (likely(tb && tb_jmp_cache_current(jc, h))) {
-        if (target) {
-            *target = tb;
+        tb = tb_jmp_cache_probe(jc, &s, h);
+        if (likely(tb && tb_jmp_cache_current(jc, h))) {
+            return (VphoneLookup){ jc->array[h].tc_ptr, tb };
         }
-        return jc->array[h].tc_ptr;
     }
-    return vphone_lookup_miss(env, pc, cs_base, flags, cflags, h, tb, target);
+    /* No fast probe means the generic lookup must start with current keys. */
+    return vphone_lookup_miss(env, pc, cs_base, flags, cflags,
+                              ready ? h : TB_JMP_CACHE_SIZE, tb);
 }
 
 const void *HELPER(vphone_lookup_fast)(CPUArchState *env, uint64_t pc,
                                        uint64_t cs_base, uint32_t flags,
                                        uint32_t cflags)
 {
-    return vphone_lookup_slot(env, pc, cs_base, flags, cflags, NULL);
+    return vphone_lookup_slot(env, pc, cs_base, flags, cflags).tc_ptr;
 }
 
 void vphone_tlb_fill_code(CPUState *cpu, vaddr addr);
@@ -611,7 +635,7 @@ const void *HELPER(vphone_xpage_slow)(CPUArchState *env, uint64_t pc,
         }
     }
     return vphone_lookup_miss(env, pc, src->cs_base, src->flags, cflags,
-                              h, NULL, NULL);
+                              h, NULL).tc_ptr;
 }
 
 /*
@@ -635,13 +659,18 @@ static __thread uint64_t vphone_ibc_counts[IBC_N];
 static __thread uint64_t vphone_ibc_events;
 static __thread int vphone_ibc_stats_shift = -1;
 
-static int vphone_ibc_stats(void)
+static int __attribute__((noinline)) vphone_stats_init(const char *name)
+{
+    const char *e = getenv(name);
+    int v = e && *e ? atoi(e) : 0;
+
+    return v <= 0 ? 0 : v >= 10 && v <= 40 ? v : 24;
+}
+
+static inline int vphone_ibc_stats(void)
 {
     if (unlikely(vphone_ibc_stats_shift < 0)) {
-        const char *e = getenv("VPHONE_IBC_STATS");
-        int v = e && *e ? atoi(e) : 0;
-
-        vphone_ibc_stats_shift = v <= 0 ? 0 : v >= 10 && v <= 40 ? v : 24;
+        vphone_ibc_stats_shift = vphone_stats_init("VPHONE_IBC_STATS");
     }
     return vphone_ibc_stats_shift;
 }
@@ -668,21 +697,21 @@ static __thread uint32_t vphone_ibc_other;
 static __thread uint32_t vphone_ibc_replace_n;
 
 /* VPHONE_IBC_REPLACE: a power of two, 1..1024 (default 8) */
-static uint32_t vphone_ibc_replace(void)
+static uint32_t __attribute__((noinline)) vphone_ibc_replace_init(void)
 {
-    if (unlikely(!vphone_ibc_replace_n)) {
-        const char *e = getenv("VPHONE_IBC_REPLACE");
-        int v = e && *e ? atoi(e) : 8;
+    const char *e = getenv("VPHONE_IBC_REPLACE");
+    int v = e && *e ? atoi(e) : 8;
 
-        v = v < 1 ? 1 : v > 1024 ? 1024 : v;
-        vphone_ibc_replace_n = 1u << (31 - __builtin_clz(v));
-    }
-    return vphone_ibc_replace_n;
+    v = v < 1 ? 1 : v > 1024 ? 1024 : v;
+    return 1u << (31 - __builtin_clz(v));
 }
 
-static bool vphone_ibc_skip_replace(void)
+static inline bool vphone_ibc_skip_replace(void)
 {
-    return ++vphone_ibc_other & (vphone_ibc_replace() - 1);
+    if (unlikely(!vphone_ibc_replace_n)) {
+        vphone_ibc_replace_n = vphone_ibc_replace_init();
+    }
+    return ++vphone_ibc_other & (vphone_ibc_replace_n - 1);
 }
 
 void HELPER(vphone_ibc_hit)(void)
@@ -709,31 +738,35 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
     uintptr_t *second = &src->vphone_jmp_host[TB_JMP_SLOTS - 1];
     uint32_t cflags = tb_cflags(src) & ~CF_INVALID;
     TranslationBlock *t, *first, *other, *old;
-    const void *tc_ptr;
+    VphoneLookup result;
     bool stats, use_second = false;
 
     tcg_debug_assert(src->jmp_reset_offset[0] == TB_JMP_OFFSET_INVALID);
     tcg_debug_assert(!two_way ||
                      src->jmp_reset_offset[TB_JMP_SLOTS - 1] ==
                      TB_JMP_OFFSET_INVALID);
-    tc_ptr = vphone_lookup_slot(env, pc, src->cs_base, src->flags, cflags, &t);
+    result = vphone_lookup_slot(env, pc, src->cs_base, src->flags, cflags);
+    t = result.target;
+    stats = vphone_ibc_stats();
     if (unlikely(!t)) {
-        if (vphone_ibc_stats()) {
+        if (unlikely(stats)) {
             vphone_ibc_count(IBC_UNCACHED);
         }
-        return tc_ptr;
+        return result.tc_ptr;
     }
 
-    stats = vphone_ibc_stats();
     first = qatomic_load_acquire(&src->vphone_ibr_tb);
-    other = two_way ? (TranslationBlock *)qatomic_load_acquire(second) : NULL;
+    other = NULL;
+    if (two_way && first != t) {
+        other = (TranslationBlock *)qatomic_load_acquire(second);
+    }
     if (first == t || other == t) {
         /* Same TB, typically a code TLB eviction. Never evict its peer. */
-        if (stats) {
+        if (unlikely(stats)) {
             vphone_ibc_count(IBC_TLB);
         }
         vphone_tlb_fill_code(env_cpu(env), pc);
-        return tc_ptr;
+        return result.tc_ptr;
     }
     if (first && !(tb_cflags(first) & CF_INVALID)) {
         if (two_way && (!other || (tb_cflags(other) & CF_INVALID))) {
@@ -741,10 +774,10 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
         } else {
             /* Sample only when all ways are occupied by live predictions. */
             if (vphone_ibc_skip_replace()) {
-                if (stats) {
+                if (unlikely(stats)) {
                     vphone_ibc_count(IBC_HOST);
                 }
-                return tc_ptr;
+                return result.tc_ptr;
             }
             if (two_way) {
                 replace_second = !replace_second;
@@ -754,13 +787,13 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
     }
     if (unlikely(!t->vphone_host || tb_cflags(t) != cflags ||
                  t->cs_base != src->cs_base || t->flags != src->flags)) {
-        if (stats) {
+        if (unlikely(stats)) {
             vphone_ibc_count(IBC_UNCACHED);
         }
-        return tc_ptr;
+        return result.tc_ptr;
     }
     vphone_tlb_fill_code(env_cpu(env), pc);
-    if (stats) {
+    if (unlikely(stats)) {
         old = use_second ? other : first;
         vphone_ibc_count(!old ? IBC_EMPTY :
                          (tb_cflags(old) != cflags || old->flags != src->flags ||
@@ -772,7 +805,7 @@ const void *vphone_ibc_miss(CPUArchState *env, uint64_t pc,
     } else {
         qatomic_store_release(&src->vphone_ibr_tb, t);
     }
-    return tc_ptr;
+    return result.tc_ptr;
 }
 
 const void *HELPER(vphone_ibc_miss)(CPUArchState *env, uint64_t pc, void *opaque)
@@ -803,13 +836,10 @@ static __thread uint64_t vphone_ras_rets;
 /* VPHONE_RAS_STATS: 1 logs every 2^24 returns, a value from 10 to 40 every 2^value */
 static __thread int vphone_ras_stats_shift = -1;
 
-static int vphone_ras_stats(void)
+static inline int vphone_ras_stats(void)
 {
     if (unlikely(vphone_ras_stats_shift < 0)) {
-        const char *e = getenv("VPHONE_RAS_STATS");
-        int v = e && *e ? atoi(e) : 0;
-
-        vphone_ras_stats_shift = v <= 0 ? 0 : v >= 10 && v <= 40 ? v : 24;
+        vphone_ras_stats_shift = vphone_stats_init("VPHONE_RAS_STATS");
     }
     return vphone_ras_stats_shift;
 }
@@ -857,20 +887,22 @@ const void *HELPER(vphone_ras_miss)(CPUArchState *env, uint64_t pc, void *opaque
     uint64_t top = qatomic_read(&jc->ras_top);
     VphoneRasEntry *e = &jc->ras[top / sizeof(*e)];
     TranslationBlock *t;
-    const void *tc_ptr;
+    VphoneLookup result;
+    bool stats = vphone_ras_stats();
 
-    if (vphone_ras_stats()) {
+    if (unlikely(stats)) {
         int why = !top ? RAS_EXHAUSTED : e->pc != pc ? RAS_PC :
                   !e->slot ? RAS_NOSLOT : !e->tb ? RAS_EMPTY : RAS_KEYS;
 
         vphone_ras_count(why);
     }
 
-    tc_ptr = vphone_lookup_slot(env, pc, src->cs_base, src->flags, cflags, &t);
+    result = vphone_lookup_slot(env, pc, src->cs_base, src->flags, cflags);
+    t = result.target;
 
     /* A lookup can invalidate the stack. Never resurrect an older prefix. */
     if (!top || top != qatomic_read(&jc->ras_top)) {
-        return tc_ptr;
+        return result.tc_ptr;
     }
     qatomic_set(&jc->ras_top, top - sizeof(*e));
     if (e->pc == pc && e->slot && t) {
@@ -884,12 +916,12 @@ const void *HELPER(vphone_ras_miss)(CPUArchState *env, uint64_t pc, void *opaque
             tb_cflags(t) == cflags && caller->vphone_host && t->vphone_host &&
             caller->vphone_host + caller->size == t->vphone_host) {
             qatomic_store_release(e->slot, t);
-            if (vphone_ras_stats()) {
+            if (unlikely(stats)) {
                 vphone_ras_count(RAS_FILL);
             }
         }
     }
-    return tc_ptr;
+    return result.tc_ptr;
 }
 
 /* Return the current PC from CPU, which may be cached in TB. */
@@ -899,6 +931,33 @@ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
         return cpu->cc->get_pc(cpu);
     } else {
         return tb->pc;
+    }
+}
+
+static void __attribute__((noinline))
+cpu_tb_exec_restore(CPUState *cpu, TranslationBlock *tb)
+{
+    /* We didn't start executing this TB (eg because the instruction
+     * counter hit zero); we must restore the guest PC to the address
+     * of the start of the TB.
+     */
+    CPUClass *cc = cpu->cc;
+    const TCGCPUOps *tcg_ops = cc->tcg_ops;
+
+    if (tcg_ops->synchronize_from_tb) {
+        tcg_ops->synchronize_from_tb(cpu, tb);
+    } else {
+        tcg_debug_assert(!(tb_cflags(tb) & CF_PCREL));
+        assert(cc->set_pc);
+        cc->set_pc(cpu, tb->pc);
+    }
+    if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
+        vaddr pc = log_pc(cpu, tb);
+        if (qemu_log_in_addr_range(pc)) {
+            qemu_log("Stopped execution of TB chain before %p [%016"
+                     VADDR_PRIx "]\n",
+                     tb->tc.ptr, pc);
+        }
     }
 }
 
@@ -913,13 +972,13 @@ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
  * affect the impact of CFI in environment with high security requirements
  */
 static inline TranslationBlock * QEMU_DISABLE_CFI
-cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, const void *tb_ptr,
+            int *tb_exit)
 {
     uintptr_t ret;
     TranslationBlock *last_tb;
-    const void *tb_ptr = itb->tc.ptr;
 
-    if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+    if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC))) {
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
     }
 
@@ -934,38 +993,20 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      * If we insist on touching both the RX and the RW pages, we
      * double the host TLB pressure.
      */
-    last_tb = tcg_tb_arena_enabled() ?
-        (TranslationBlock *)(ret & ~TB_EXIT_MASK) :
-        tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
+    last_tb = (TranslationBlock *)(ret & ~TB_EXIT_MASK);
+    /* Zero displacement works for both layouts. Keep debug range checks. */
+    if ((IS_ENABLED(CONFIG_DEBUG_TCG) || unlikely(tcg_splitwx_diff)) &&
+        !tcg_tb_arena_enabled()) {
+        last_tb = tcg_splitwx_to_rw(last_tb);
+    }
     *tb_exit = ret & TB_EXIT_MASK;
 
 #ifdef CONFIG_DEBUG_TCG
     trace_exec_tb_exit(last_tb, *tb_exit);
 #endif
 
-    if (*tb_exit > TB_EXIT_IDXMAX) {
-        /* We didn't start executing this TB (eg because the instruction
-         * counter hit zero); we must restore the guest PC to the address
-         * of the start of the TB.
-         */
-        CPUClass *cc = cpu->cc;
-        const TCGCPUOps *tcg_ops = cc->tcg_ops;
-
-        if (tcg_ops->synchronize_from_tb) {
-            tcg_ops->synchronize_from_tb(cpu, last_tb);
-        } else {
-            tcg_debug_assert(!(tb_cflags(last_tb) & CF_PCREL));
-            assert(cc->set_pc);
-            cc->set_pc(cpu, last_tb->pc);
-        }
-        if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
-            vaddr pc = log_pc(cpu, last_tb);
-            if (qemu_log_in_addr_range(pc)) {
-                qemu_log("Stopped execution of TB chain before %p [%016"
-                         VADDR_PRIx "]\n",
-                         last_tb->tc.ptr, pc);
-            }
-        }
+    if (unlikely(*tb_exit > TB_EXIT_IDXMAX)) {
+        cpu_tb_exec_restore(cpu, last_tb);
     }
 
     /*
@@ -1089,7 +1130,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
 #ifdef CONFIG_DEBUG_TCG
         trace_exec_tb(tb, s.pc);
 #endif
-        cpu_tb_exec(cpu, tb, &tb_exit);
+        cpu_tb_exec(cpu, tb, tb->tc.ptr, &tb_exit);
         cpu_exec_exit(cpu);
     } else {
         /*
@@ -1405,13 +1446,14 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 }
 
 static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
-                                    vaddr pc, TranslationBlock **last_tb,
+                                    const void *tc_ptr, vaddr pc,
+                                    TranslationBlock **last_tb,
                                     int *tb_exit)
 {
 #ifdef CONFIG_DEBUG_TCG
     trace_exec_tb(tb, pc);
 #endif
-    tb = cpu_tb_exec(cpu, tb, tb_exit);
+    tb = cpu_tb_exec(cpu, tb, tc_ptr, tb_exit);
     if (*tb_exit != TB_EXIT_REQUESTED) {
         *last_tb = tb;
         return;
@@ -1486,9 +1528,11 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
             uint32_t h = tb_jmp_cache_hash_func(s.pc);
-            tb = tb_lookup(cpu, &s, h);
+            const void *tc_ptr;
+            tb = tb_lookup_ptr(cpu, &s, h, &tc_ptr);
             if (unlikely(!tb)) {
                 tb = generate_tb(cpu, s);
+                tc_ptr = tb->tc.ptr;
                 /* MMIO translations are valid for one execution only. */
                 if (likely(tb_page_addr0(tb) != -1)) {
                     tb_jmp_cache_fill(cpu->tb_jmp_cache, h, s.pc, tb);
@@ -1499,7 +1543,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 tb_add_jump(last_tb, tb_exit, tb);
             }
 
-            cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+            cpu_loop_exec_tb(cpu, tb, tc_ptr, s.pc, &last_tb, &tb_exit);
 
             /* Try to align the host and virtual clocks
                if the guest is in advance */
