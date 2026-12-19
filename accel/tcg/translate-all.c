@@ -44,19 +44,13 @@ TBContext tb_ctx;
  */
 static uint8_t *encode_sleb128(uint8_t *p, int64_t val)
 {
-    int more, byte;
-
-    do {
-        byte = val & 0x7f;
+    /* The last group holds a signed 7-bit value. Bias in unsigned
+     * arithmetic so that the test also works at both int64_t limits. */
+    while ((uint64_t)val + 64 >= 128) {
+        *p++ = val | 0x80;
         val >>= 7;
-        more = !((val == 0 && (byte & 0x40) == 0)
-                 || (val == -1 && (byte & 0x40) != 0));
-        if (more) {
-            byte |= 0x80;
-        }
-        *p++ = byte;
-    } while (more);
-
+    }
+    *p++ = val & 0x7f;
     return p;
 }
 
@@ -100,24 +94,22 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
     uint8_t *highwater = tcg_ctx->code_gen_highwater;
     uint64_t *insn_data = tcg_ctx->gen_insn_data;
     uint16_t *insn_end_off = tcg_ctx->gen_insn_end_off;
+    uint64_t prev[INSN_START_WORDS] = { 0 };
+    int prev_end = 0;
     uint8_t *p = block;
     int i, j, n;
 
+    if (!(tb_cflags(tb) & CF_PCREL)) {
+        prev[0] = tb->pc;
+    }
     for (i = 0, n = tb->icount; i < n; ++i) {
-        uint64_t prev, curr;
-
         for (j = 0; j < INSN_START_WORDS; ++j) {
-            if (i == 0) {
-                prev = (!(tb_cflags(tb) & CF_PCREL) && j == 0 ? tb->pc : 0);
-            } else {
-                prev = insn_data[(i - 1) * INSN_START_WORDS + j];
-            }
-            curr = insn_data[i * INSN_START_WORDS + j];
-            p = encode_sleb128(p, curr - prev);
+            uint64_t curr = *insn_data++;
+            p = encode_sleb128(p, curr - prev[j]);
+            prev[j] = curr;
         }
-        prev = (i == 0 ? 0 : insn_end_off[i - 1]);
-        curr = insn_end_off[i];
-        p = encode_sleb128(p, curr - prev);
+        p = encode_sleb128(p, insn_end_off[i] - prev_end);
+        prev_end = insn_end_off[i];
 
         /* Test for (pending) buffer overflow.  The assumption is that any
            one row beginning below the high water mark cannot overrun
