@@ -1742,7 +1742,9 @@ static TCGv_i64 a64_nzcv_result(A64NZCV *f)
     } else {
         tcg_gen_add_i64(f->res, f->lhs, f->rhs);
     }
-    if (!f->sf) {
+    /* W flag consumers use only the low word. Keep their input
+     * independent of the zero extension required for GPR writeback. */
+    if (!f->sf && !a64_ir_opt) {
         tcg_gen_ext32u_i64(f->res, f->res);
     }
     return f->res;
@@ -1754,7 +1756,14 @@ static void a64_defer_nzcv(DisasContext *s, A64NZCVKind kind, bool sf,
     /* A full writer kills the previous pending flags without a flush. */
     s->nzcv = (A64NZCV) { .kind = kind, .sf = sf, .lhs = lhs, .rhs = rhs };
     if (rd != 31) {
-        tcg_gen_mov_i64(cpu_X[rd], a64_nzcv_result(&s->nzcv));
+        TCGv_i64 res = a64_nzcv_result(&s->nzcv);
+
+        /* addsub_cv already returns a zero-extended W result. */
+        if (!sf && a64_ir_opt && !s->nzcv.cf) {
+            tcg_gen_ext32u_i64(cpu_X[rd], res);
+        } else {
+            tcg_gen_mov_i64(cpu_X[rd], res);
+        }
     }
 }
 
@@ -1838,7 +1847,6 @@ static void a64_flush_imm(A64NZCV *f, int32_t imm)
         } else {
             tcg_gen_addi_i32(cpu_NF, lhs, sub ? -imm : imm);
         }
-        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
         if (sub) {
             tcg_gen_setcondi_i32(TCG_COND_GEU, cpu_CF, lhs, imm);
             tcg_gen_andc_i32(cpu_VF, lhs, cpu_NF);
@@ -1846,6 +1854,8 @@ static void a64_flush_imm(A64NZCV *f, int32_t imm)
             tcg_gen_setcond_i32(TCG_COND_LTU, cpu_CF, cpu_NF, lhs);
             tcg_gen_andc_i32(cpu_VF, cpu_NF, lhs);
         }
+        /* The last use can hand NF's register to a branch on ZF. */
+        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
     }
 }
 
