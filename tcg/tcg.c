@@ -7363,6 +7363,24 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     }
 
 #ifndef CONFIG_TCG_INTERPRETER
+#ifdef HOST_AARCH64
+    /*
+     * Resolve the initial goto_tb branches while the code is still private.
+     * The reset target is in this TB, always within B's 26-bit range.
+     * One cache flush below covers the whole block including these writes.
+     */
+    for (i = 0; i < TB_JMP_SLOTS; ++i) {
+        if (tb->jmp_reset_offset[i] != TB_JMP_OFFSET_INVALID) {
+            const void *dest = tb->tc.ptr + tb->jmp_reset_offset[i];
+            void *src = (void *)s->code_buf + tb->jmp_insn_offset[i];
+
+            tb->jmp_target_addr[i] = (uintptr_t)dest;
+            if (!reloc_pc26(src, dest)) {
+                return -2;
+            }
+        }
+    }
+#endif
     /* flush instruction cache */
     flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
                         (uintptr_t)s->code_buf,

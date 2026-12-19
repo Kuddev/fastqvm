@@ -487,12 +487,18 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->vphone_host = (tb_page_addr0(tb) != -1 && tb_page_addr1(tb) == -1) ?
                       (uintptr_t)host_pc : 0;
 
-    /* init original jump addresses which have been set during tcg_gen_code() */
+    /*
+     * AArch64 resolves the initial branches before flushing the I-cache.
+     * Compact x86-64 already emits the reset displacement (zero).
+     */
+#if (!defined(HOST_AARCH64) || defined(CONFIG_TCG_INTERPRETER)) && \
+    !defined(SINAPIS_X64_COMPACT_TB)
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
         if (tb->jmp_reset_offset[n] != TB_JMP_OFFSET_INVALID) {
             tb_reset_jump(tb, n);
         }
     }
+#endif
 
     /*
      * Insert TB into the corresponding region tree before publishing it
