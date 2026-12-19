@@ -482,7 +482,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->vphone_ret_tb = NULL;
     tb->vphone_ibr_tb = NULL;
 #endif
-    tb->vphone_host = (phys_pc != -1 && tb_page_addr1(tb) == -1) ?
+    /* A fetch from a second, MMIO page can make the TB temporary
+     * after the initial RAM lookup. Only link the final single-page TB. */
+    tb->vphone_host = (tb_page_addr0(tb) != -1 && tb_page_addr1(tb) == -1) ?
                       (uintptr_t)host_pc : 0;
 
     /* init original jump addresses which have been set during tcg_gen_code() */
