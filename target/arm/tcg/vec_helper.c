@@ -30,6 +30,9 @@
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL)
+#include <sys/auxv.h>
+#endif
 #elif defined(__x86_64__)
 #include "host/cpuinfo.h"
 #include <immintrin.h>
@@ -875,49 +878,295 @@ void HELPER(sve2_sqrdmulh_idx_d)(void *vd, void *vn, void *vm, uint32_t desc)
  * All elements are treated equally, no matter where they are.
  */
 
-#ifdef __x86_64__
+#ifdef HAVE_A64_NEON
+#if defined(__ARM_FEATURE_DOTPROD)
+#define have_dotprod true
+#elif defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL) && defined(HWCAP_ASIMDDP)
+static bool have_dotprod;
+
+static void __attribute__((constructor)) init_dotprod(void)
+{
+    have_dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+}
+#else
+#define have_dotprod false
+#endif
+
+static HostVector __attribute__((target("+dotprod")))
+sdot_4b(HostVector a, HostVector n, HostVector m)
+{
+    return vreinterpretq_u8_s32(vdotq_s32(vreinterpretq_s32_u8(a),
+                                          vreinterpretq_s8_u8(n),
+                                          vreinterpretq_s8_u8(m)));
+}
+
+static HostVector __attribute__((target("+dotprod")))
+udot_4b(HostVector a, HostVector n, HostVector m)
+{
+    return vreinterpretq_u8_u32(vdotq_u32(vreinterpretq_u32_u8(a), n, m));
+}
+
+static inline HostVector dot_4b(HostVector a, HostVector n, HostVector m,
+                                bool ns, bool ms)
+{
+    uint32x4_t sum;
+    int16x8_t lo, hi;
+
+    if (ns && !ms) {
+        /* SUDOT is USDOT with exchanged operands, after broadcasting. */
+        HostVector tmp = n;
+
+        n = m;
+        m = tmp;
+        ns = false;
+        ms = true;
+    }
+    if (!ms) {
+        if (have_dotprod) {
+            return udot_4b(a, n, m);
+        }
+        sum = vpaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(n), vget_low_u8(m))),
+                         vpaddlq_u16(vmull_high_u8(n, m)));
+    } else {
+        int8x16_t x = vreinterpretq_s8_u8(n), y = vreinterpretq_s8_u8(m);
+
+        if (ns) {
+            if (have_dotprod) {
+                return sdot_4b(a, n, m);
+            }
+            lo = vmull_s8(vget_low_s8(x), vget_low_s8(y));
+            hi = vmull_high_s8(x, y);
+        } else {
+            /* Each unsigned by signed byte product fits in int16_t. */
+            lo = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(n))),
+                           vmovl_s8(vget_low_s8(y)));
+            hi = vmulq_s16(vreinterpretq_s16_u16(vmovl_high_u8(n)),
+                           vmovl_high_s8(y));
+        }
+        sum = vreinterpretq_u32_s32(vpaddq_s32(vpaddlq_s16(lo),
+                                               vpaddlq_s16(hi)));
+    }
+    return vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a), sum));
+}
+
+static inline HostVector dot_h(HostVector a, HostVector n, HostVector m,
+                               bool sign, bool four)
+{
+    uint32x4_t lo, hi;
+
+    if (sign) {
+        int16x8_t x = vreinterpretq_s16_u8(n), y = vreinterpretq_s16_u8(m);
+
+        lo = vreinterpretq_u32_s32(vmull_s16(vget_low_s16(x), vget_low_s16(y)));
+        hi = vreinterpretq_u32_s32(vmull_high_s16(x, y));
+    } else {
+        uint16x8_t x = vreinterpretq_u16_u8(n), y = vreinterpretq_u16_u8(m);
+
+        lo = vmull_u16(vget_low_u16(x), vget_low_u16(y));
+        hi = vmull_high_u16(x, y);
+    }
+    if (four) {
+        uint64x2_t sum;
+
+        if (sign) {
+            int64x2_t l = vpaddlq_s32(vreinterpretq_s32_u32(lo));
+            int64x2_t h = vpaddlq_s32(vreinterpretq_s32_u32(hi));
+
+            sum = vreinterpretq_u64_s64(vpaddq_s64(l, h));
+        } else {
+            sum = vpaddq_u64(vpaddlq_u32(lo), vpaddlq_u32(hi));
+        }
+        return vreinterpretq_u8_u64(vaddq_u64(vreinterpretq_u64_u8(a), sum));
+    }
+    return vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a),
+                                          vpaddq_u32(lo, hi)));
+}
+
+static inline HostVector dot_mmla(HostVector a, HostVector n, HostVector m,
+                                  bool ns, bool ms)
+{
+    uint64x2_t rows = vreinterpretq_u64_u8(n);
+    HostVector r0 = vreinterpretq_u8_u64(vdupq_laneq_u64(rows, 0));
+    HostVector r1 = vreinterpretq_u8_u64(vdupq_laneq_u64(rows, 1));
+    HostVector x = dot_4b(vdupq_n_u8(0), r0, m, ns, ms);
+    HostVector y = dot_4b(vdupq_n_u8(0), r1, m, ns, ms);
+    uint32x4_t sum = vpaddq_u32(vreinterpretq_u32_u8(x),
+                                vreinterpretq_u32_u8(y));
+
+    return vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a), sum));
+}
+#elif defined(HAVE_X86_SSE2)
 /*
- * Split even and odd bytes in each halfword before PMADDWD. Its pair
- * sums are 32 bits, avoiding the 16-bit saturation of PMADDUBSW.
+ * Split even and odd bytes before PMADDWD. PMADDUBSW would saturate
+ * pairs such as 255 * 127 + 255 * 127 before the 32-bit reduction.
  */
-__attribute__((target("sse2")))
-static inline void dot_4b_sse2(void *vd, const void *vn, const void *vm,
-                              const void *va, intptr_t size,
-                              bool n_signed, bool m_signed)
+static inline __m128i dot_4b(__m128i a, __m128i n, __m128i m, bool ns, bool ms)
 {
-    const __m128i mask = _mm_set1_epi16(0xff);
+    __m128i mask = _mm_set1_epi16(255);
+    __m128i ne = ns ? _mm_srai_epi16(_mm_slli_epi16(n, 8), 8)
+                    : _mm_and_si128(n, mask);
+    __m128i me = ms ? _mm_srai_epi16(_mm_slli_epi16(m, 8), 8)
+                    : _mm_and_si128(m, mask);
+    __m128i no = ns ? _mm_srai_epi16(n, 8) : _mm_srli_epi16(n, 8);
+    __m128i mo = ms ? _mm_srai_epi16(m, 8) : _mm_srli_epi16(m, 8);
 
+    return _mm_add_epi32(_mm_add_epi32(a, _mm_madd_epi16(ne, me)),
+                         _mm_madd_epi16(no, mo));
+}
+
+static void __attribute__((target("avx2")))
+dot_4b_avx2(void *vd, const void *vn, const void *vm, const void *va,
+            intptr_t size, int idx, bool ns, bool ms)
+{
+    __m256i mask = _mm256_set1_epi16(255);
+
+    for (intptr_t i = 0; i < size; i += 32) {
+        __m256i n = _mm256_loadu_si256(vn + i);
+        __m256i m = _mm256_loadu_si256(vm + i);
+        __m256i a = _mm256_loadu_si256(va + i);
+        __m256i ne, me, no, mo;
+
+        if (idx >= 0) {
+            /* VPSHUFB broadcasts independently in each 128-bit segment. */
+            __m256i sel = _mm256_set1_epi32(0x03020100 + idx * 0x04040404);
+
+            m = _mm256_shuffle_epi8(m, sel);
+        }
+        ne = ns ? _mm256_srai_epi16(_mm256_slli_epi16(n, 8), 8)
+                : _mm256_and_si256(n, mask);
+        me = ms ? _mm256_srai_epi16(_mm256_slli_epi16(m, 8), 8)
+                : _mm256_and_si256(m, mask);
+        no = ns ? _mm256_srai_epi16(n, 8) : _mm256_srli_epi16(n, 8);
+        mo = ms ? _mm256_srai_epi16(m, 8) : _mm256_srli_epi16(m, 8);
+        a = _mm256_add_epi32(a, _mm256_madd_epi16(ne, me));
+        a = _mm256_add_epi32(a, _mm256_madd_epi16(no, mo));
+        _mm256_storeu_si256(vd + i, a);
+    }
+}
+
+static inline __m128i pair_add_s(__m128i lo, __m128i hi)
+{
+    __m128 x = _mm_castsi128_ps(lo), y = _mm_castsi128_ps(hi);
+
+    return _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(x, y, 0x88)),
+                         _mm_castps_si128(_mm_shuffle_ps(x, y, 0xdd)));
+}
+
+static inline __m128i sum_4s(__m128i v, bool sign)
+{
+    __m128i ext = sign ? _mm_srai_epi32(v, 31) : _mm_setzero_si128();
+
+    return _mm_add_epi64(_mm_unpacklo_epi32(v, ext),
+                         _mm_unpackhi_epi32(v, ext));
+}
+
+static inline __m128i dot_h(__m128i a, __m128i n, __m128i m,
+                            bool sign, bool four)
+{
+    __m128i lo, hi, x, y;
+
+    if (sign && !four) {
+        return _mm_add_epi32(a, _mm_madd_epi16(n, m));
+    }
+    lo = _mm_mullo_epi16(n, m);
+    hi = sign ? _mm_mulhi_epi16(n, m) : _mm_mulhi_epu16(n, m);
+    x = _mm_unpacklo_epi16(lo, hi);
+    y = _mm_unpackhi_epi16(lo, hi);
+    if (four) {
+        /* Widen before adding, even two INT16_MIN squared need 33 bits. */
+        x = sum_4s(x, sign);
+        y = sum_4s(y, sign);
+        return _mm_add_epi64(a, _mm_add_epi64(_mm_unpacklo_epi64(x, y),
+                                              _mm_unpackhi_epi64(x, y)));
+    }
+    return _mm_add_epi32(a, pair_add_s(x, y));
+}
+
+static inline __m128i dot_mmla(__m128i a, __m128i n, __m128i m, bool ns, bool ms)
+{
+    __m128i zero = _mm_setzero_si128();
+    __m128i x = dot_4b(zero, _mm_unpacklo_epi64(n, n), m, ns, ms);
+    __m128i y = dot_4b(zero, _mm_unpackhi_epi64(n, n), m, ns, ms);
+
+    return _mm_add_epi32(a, pair_add_s(x, y));
+}
+#endif
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline HostVector dot_index(const void *p, bool wide, int idx)
+{
+#ifdef HAVE_A64_NEON
+    if (wide) {
+        return vreinterpretq_u8_u64(vld1q_dup_u64((const uint64_t *)p + idx));
+    }
+    return vreinterpretq_u8_u32(vld1q_dup_u32((const uint32_t *)p + idx));
+#else
+    return wide ? _mm_set1_epi64x(((const uint64_t *)p)[idx])
+                : _mm_set1_epi32(((const uint32_t *)p)[idx]);
+#endif
+}
+
+static inline void QEMU_ALWAYS_INLINE
+dot_blocks(void *vd, void *vn, void *vm, void *va, uint32_t desc,
+           bool ns, bool ms, int bits, int count, bool indexed)
+{
+    intptr_t size = simd_oprsz(desc);
+    int idx = indexed ? simd_data(desc) : -1;
+
+#ifdef HAVE_X86_SSE2
+    if (bits == 8 && count == 4 && !(size & 31) && (cpuinfo & CPUINFO_AVX2)) {
+        dot_4b_avx2(vd, vn, vm, va, size, idx, ns, ms);
+        clear_tail(vd, size, simd_maxsz(desc));
+        return;
+    }
+#endif
     for (intptr_t i = 0; i < size; i += 16) {
-        __m128i n = _mm_loadu_si128(vn + i);
-        __m128i m = _mm_loadu_si128(vm + i);
-        __m128i a = _mm_loadu_si128(va + i);
-        __m128i n_even = n_signed ? _mm_srai_epi16(_mm_slli_epi16(n, 8), 8)
-                                 : _mm_and_si128(n, mask);
-        __m128i m_even = m_signed ? _mm_srai_epi16(_mm_slli_epi16(m, 8), 8)
-                                 : _mm_and_si128(m, mask);
-        __m128i n_odd = n_signed ? _mm_srai_epi16(n, 8) : _mm_srli_epi16(n, 8);
-        __m128i m_odd = m_signed ? _mm_srai_epi16(m, 8) : _mm_srli_epi16(m, 8);
+        bool half = count != 8 && size - i == 8;
+        HostVector n = load_vec(vn + i, half);
+        HostVector m = indexed ? dot_index(vm + i, bits * count == 64, idx)
+                               : load_vec(vm + i, half);
+        HostVector a = load_vec(va + i, half);
+        HostVector r;
 
-        a = _mm_add_epi32(a, _mm_madd_epi16(n_even, m_even));
-        a = _mm_add_epi32(a, _mm_madd_epi16(n_odd, m_odd));
-        _mm_storeu_si128(vd + i, a);
+        if (count == 8) {
+            r = dot_mmla(a, n, m, ns, ms);
+        } else if (bits == 8) {
+            r = dot_4b(a, n, m, ns, ms);
+        } else {
+            r = dot_h(a, n, m, ns, count == 4);
+        }
+        store_vec(vd + i, r, half);
     }
-}
-#endif
-
-static inline bool try_dot_4b(void *vd, const void *vn, const void *vm,
-                              const void *va, intptr_t size,
-                              bool n_signed, bool m_signed)
-{
-#ifdef __x86_64__
-    if (likely((size & 15) == 0 && (cpuinfo & CPUINFO_SSE2))) {
-        dot_4b_sse2(vd, vn, vm, va, size, n_signed, m_signed);
-        return true;
-    }
-#endif
-    return false;
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 
+#define DO_DOT(NAME, NS, MS, BITS, COUNT, IDX)                             \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
+{                                                                         \
+    dot_blocks(vd, vn, vm, va, desc, NS, MS, BITS, COUNT, IDX);           \
+}
+
+DO_DOT(gvec_sdot_4b, true, true, 8, 4, false)
+DO_DOT(gvec_udot_4b, false, false, 8, 4, false)
+DO_DOT(gvec_usdot_4b, false, true, 8, 4, false)
+DO_DOT(gvec_sdot_idx_4b, true, true, 8, 4, true)
+DO_DOT(gvec_udot_idx_4b, false, false, 8, 4, true)
+DO_DOT(gvec_sudot_idx_4b, true, false, 8, 4, true)
+DO_DOT(gvec_usdot_idx_4b, false, true, 8, 4, true)
+DO_DOT(gvec_sdot_4h, true, true, 16, 4, false)
+DO_DOT(gvec_udot_4h, false, false, 16, 4, false)
+DO_DOT(gvec_sdot_idx_4h, true, true, 16, 4, true)
+DO_DOT(gvec_udot_idx_4h, false, false, 16, 4, true)
+DO_DOT(gvec_sdot_2h, true, true, 16, 2, false)
+DO_DOT(gvec_udot_2h, false, false, 16, 2, false)
+DO_DOT(gvec_sdot_idx_2h, true, true, 16, 2, true)
+DO_DOT(gvec_udot_idx_2h, false, false, 16, 2, true)
+DO_DOT(gvec_smmla_b, true, true, 8, 8, false)
+DO_DOT(gvec_ummla_b, false, false, 8, 8, false)
+DO_DOT(gvec_usmmla_b, false, true, 8, 8, false)
+
+#undef DO_DOT
+#else
 #define DO_DOT(NAME, TYPED, TYPEN, TYPEM) \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
 {                                                                         \
@@ -925,12 +1174,6 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
     TYPED *d = vd, *a = va;                                               \
     TYPEN *n = vn;                                                        \
     TYPEM *m = vm;                                                        \
-    if (sizeof(TYPEN) == 1 &&                                             \
-        try_dot_4b(vd, vn, vm, va, opr_sz,                                \
-                   TYPE_SIGNED(TYPEN), TYPE_SIGNED(TYPEM))) {             \
-        clear_tail(d, opr_sz, simd_maxsz(desc));                          \
-        return;                                                           \
-    }                                                                     \
     for (i = 0; i < opr_sz / sizeof(TYPED); ++i) {                        \
         d[i] = (a[i] +                                                    \
                 (TYPED)n[i * 4 + 0] * m[i * 4 + 0] +                      \
@@ -1038,6 +1281,86 @@ DO_DOT_IDX(gvec_udot_idx_2h, uint32_t, uint16_t, uint16_t, H4)
 
 #undef DO_DOT
 #undef DO_DOT_IDX
+
+/*
+ * Integer matrix-multiply accumulate
+ */
+
+static uint32_t do_smmla_b(uint32_t sum, void *vn, void *vm)
+{
+    int8_t *n = vn, *m = vm;
+
+    for (intptr_t k = 0; k < 8; ++k) {
+        sum += n[H1(k)] * m[H1(k)];
+    }
+    return sum;
+}
+
+static uint32_t do_ummla_b(uint32_t sum, void *vn, void *vm)
+{
+    uint8_t *n = vn, *m = vm;
+
+    for (intptr_t k = 0; k < 8; ++k) {
+        sum += n[H1(k)] * m[H1(k)];
+    }
+    return sum;
+}
+
+static uint32_t do_usmmla_b(uint32_t sum, void *vn, void *vm)
+{
+    uint8_t *n = vn;
+    int8_t *m = vm;
+
+    for (intptr_t k = 0; k < 8; ++k) {
+        sum += n[H1(k)] * m[H1(k)];
+    }
+    return sum;
+}
+
+static void do_mmla_b(void *vd, void *vn, void *vm, void *va, uint32_t desc,
+                      uint32_t (*inner_loop)(uint32_t, void *, void *))
+{
+    intptr_t seg, opr_sz = simd_oprsz(desc);
+
+    for (seg = 0; seg < opr_sz; seg += 16) {
+        uint32_t *d = vd + seg;
+        uint32_t *a = va + seg;
+        uint32_t sum0, sum1, sum2, sum3;
+
+        /*
+         * Process the entire segment at once, writing back the
+         * results only after we've consumed all of the inputs.
+         *
+         * Key to indices by column:
+         *          i   j                  i             j
+         */
+        sum0 = a[H4(0 + 0)];
+        sum0 = inner_loop(sum0, vn + seg + 0, vm + seg + 0);
+        sum1 = a[H4(0 + 1)];
+        sum1 = inner_loop(sum1, vn + seg + 0, vm + seg + 8);
+        sum2 = a[H4(2 + 0)];
+        sum2 = inner_loop(sum2, vn + seg + 8, vm + seg + 0);
+        sum3 = a[H4(2 + 1)];
+        sum3 = inner_loop(sum3, vn + seg + 8, vm + seg + 8);
+
+        d[H4(0)] = sum0;
+        d[H4(1)] = sum1;
+        d[H4(2)] = sum2;
+        d[H4(3)] = sum3;
+    }
+    clear_tail(vd, opr_sz, simd_maxsz(desc));
+}
+
+#define DO_MMLA_B(NAME, INNER) \
+    void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc) \
+    { do_mmla_b(vd, vn, vm, va, desc, INNER); }
+
+DO_MMLA_B(gvec_smmla_b, do_smmla_b)
+DO_MMLA_B(gvec_ummla_b, do_ummla_b)
+DO_MMLA_B(gvec_usmmla_b, do_usmmla_b)
+
+#undef DO_MMLA_B
+#endif
 
 void HELPER(gvec_fcaddh)(void *vd, void *vn, void *vm,
                          float_status *fpst, uint32_t desc)
@@ -3385,83 +3708,6 @@ void HELPER(gvec_xar_d)(void *vd, void *vn, void *vm, uint32_t desc)
     }
     clear_tail(d, opr_sz * 8, simd_maxsz(desc));
 }
-
-/*
- * Integer matrix-multiply accumulate
- */
-
-static uint32_t do_smmla_b(uint32_t sum, void *vn, void *vm)
-{
-    int8_t *n = vn, *m = vm;
-
-    for (intptr_t k = 0; k < 8; ++k) {
-        sum += n[H1(k)] * m[H1(k)];
-    }
-    return sum;
-}
-
-static uint32_t do_ummla_b(uint32_t sum, void *vn, void *vm)
-{
-    uint8_t *n = vn, *m = vm;
-
-    for (intptr_t k = 0; k < 8; ++k) {
-        sum += n[H1(k)] * m[H1(k)];
-    }
-    return sum;
-}
-
-static uint32_t do_usmmla_b(uint32_t sum, void *vn, void *vm)
-{
-    uint8_t *n = vn;
-    int8_t *m = vm;
-
-    for (intptr_t k = 0; k < 8; ++k) {
-        sum += n[H1(k)] * m[H1(k)];
-    }
-    return sum;
-}
-
-static void do_mmla_b(void *vd, void *vn, void *vm, void *va, uint32_t desc,
-                      uint32_t (*inner_loop)(uint32_t, void *, void *))
-{
-    intptr_t seg, opr_sz = simd_oprsz(desc);
-
-    for (seg = 0; seg < opr_sz; seg += 16) {
-        uint32_t *d = vd + seg;
-        uint32_t *a = va + seg;
-        uint32_t sum0, sum1, sum2, sum3;
-
-        /*
-         * Process the entire segment at once, writing back the
-         * results only after we've consumed all of the inputs.
-         *
-         * Key to indices by column:
-         *          i   j                  i             j
-         */
-        sum0 = a[H4(0 + 0)];
-        sum0 = inner_loop(sum0, vn + seg + 0, vm + seg + 0);
-        sum1 = a[H4(0 + 1)];
-        sum1 = inner_loop(sum1, vn + seg + 0, vm + seg + 8);
-        sum2 = a[H4(2 + 0)];
-        sum2 = inner_loop(sum2, vn + seg + 8, vm + seg + 0);
-        sum3 = a[H4(2 + 1)];
-        sum3 = inner_loop(sum3, vn + seg + 8, vm + seg + 8);
-
-        d[H4(0)] = sum0;
-        d[H4(1)] = sum1;
-        d[H4(2)] = sum2;
-        d[H4(3)] = sum3;
-    }
-    clear_tail(vd, opr_sz, simd_maxsz(desc));
-}
-
-#define DO_MMLA_B(NAME, INNER) \
-    void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc) \
-    { do_mmla_b(vd, vn, vm, va, desc, INNER); }
-
-DO_MMLA_B(gvec_smmla_b, do_smmla_b)
-DO_MMLA_B(gvec_ummla_b, do_ummla_b)
-DO_MMLA_B(gvec_usmmla_b, do_usmmla_b)
 
 /*
  * BFloat16 Dot Product
