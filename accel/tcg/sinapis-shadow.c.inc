@@ -517,7 +517,10 @@ static void sinapis_shadow_grant(CPUState *cpu, int mmu_idx, uintptr_t tag,
         assert(count == 1);
         f->shadow_page_addend[index] = addend;
     }
-    f->shadow_lines |= UINT64_C(1) << (index >> 3);
+    /* Only the owner adds lines. Remote dirty resets sample this word
+     * under the same lock used below to publish write tags. */
+    qatomic_set(&f->shadow_lines,
+                f->shadow_lines | (UINT64_C(1) << (index >> 3)));
     for (unsigned i = 0; i < count; i++) {
         f->shadow_read_tag[index + i] = tag + i * SINAPIS_SHADOW_PAGE;
     }

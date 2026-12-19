@@ -2603,7 +2603,7 @@ static void tlb_reset_dirty_range_locked(CPUTLBDescFast *fast,
         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
         if ((host - start) < length) {
 #ifdef SINAPIS_SHADOW_INLINE
-            if (fast) {
+            if (fast && qatomic_read(&fast->shadow_lines)) {
                 sinapis_shadow_reset_dirty_page(fast, addr & TARGET_PAGE_MASK);
             }
 #endif

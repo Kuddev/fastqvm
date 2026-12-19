@@ -69,10 +69,8 @@ typedef struct CPUTLBDescFast {
 #define SINAPIS_SHADOW_INLINE
     /* Derived translations. Never shared across CPUs or MMU modes. */
     uintptr_t shadow_base, shadow_addend;
-    uint64_t shadow_lines, shadow_write[8];
+    uint64_t shadow_write[8];
     uintptr_t shadow_checks, shadow_hits, shadow_st_checks, shadow_st_hits;
-    /* One bit per eight potentially stale hardware views. */
-    uint64_t shadow_retire;
     bool shadow_group64 QEMU_ALIGNED(2 * sizeof(void *));
     /* Only the owner publishes an aligned 8 MiB VA prefix. Bit 3 is
      * always zero in the JIT's scalar prefix and alignment mask. Set
@@ -88,6 +86,9 @@ typedef struct CPUTLBDescFast {
     uint64_t shadow_write_tag[512];
     /* Both tag arrays validate the same indexed RAM addend. */
     uintptr_t shadow_page_addend[512];
+    /* Keep the empty-window check next to mask/table, away from tags.
+     * One bit per eight touched or potentially stale hardware views. */
+    uint64_t shadow_retire, shadow_lines;
 #endif
     /* ARM loads the pair at offset zero. On x86 keep it within disp8
      * of env for MMU 0, including with the optional inline arrays. */
@@ -130,9 +131,13 @@ static inline void sinapis_shadow_reset_write(CPUTLBDescFast *fast)
 static inline void sinapis_shadow_invalidate(CPUTLBDescFast *fast)
 {
 #ifdef SINAPIS_SHADOW_INLINE
+    uint64_t lines = fast->shadow_lines;
+
+    if (!lines) {
+        return;
+    }
     fast->shadow_range = UINTPTR_MAX;
     /* A sparse flush need only visit groups of eight touched tags. */
-    uint64_t lines = fast->shadow_lines;
     fast->shadow_retire |= lines;
     if (lines == UINT64_MAX) {
         memset(fast->shadow_read_tag, -1, sizeof(fast->shadow_read_tag));
@@ -143,15 +148,15 @@ static inline void sinapis_shadow_invalidate(CPUTLBDescFast *fast)
             lines &= lines - 1;
         }
     }
-    fast->shadow_lines = 0;
     sinapis_shadow_reset_write(fast);
+    qatomic_set(&fast->shadow_lines, 0);
 #endif
 }
 
 static inline void sinapis_shadow_forget(CPUTLBDescFast *fast, uint64_t va)
 {
 #ifdef SINAPIS_SHADOW_INLINE
-    if (((va - fast->shadow_base) >> 14) < 512) {
+    if (fast->shadow_lines && ((va - fast->shadow_base) >> 14) < 512) {
         /* A 64 KiB host view is authorized as one unit. Any leaf
          * invalidation removes all four grants before remapping. */
         unsigned index = (va >> 14) & 511;
