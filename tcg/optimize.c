@@ -50,7 +50,9 @@ typedef struct TempOptInfo {
 typedef struct OptContext {
     TCGContext *tcg;
     TCGOp *prev_mb;
-    TCGTempSet temps_used;
+    TempOptInfo *info;
+    size_t nb_info;
+    TCGTempSet temps_used;  /* Initialized in this EBB. */
 
     IntervalTreeRoot mem_copy;
     QSIMPLEQ_HEAD(, MemCopyInfo) mem_free;
@@ -123,7 +125,8 @@ static TCGTemp *cmp_better_copy(TCGTemp *a, TCGTemp *b)
 }
 
 /* Initialize and activate a temporary.  */
-static void init_ts_info(OptContext *ctx, TCGTemp *ts)
+static inline QEMU_ALWAYS_INLINE
+void init_ts_info(OptContext *ctx, TCGTemp *ts)
 {
     size_t idx = temp_idx(ts);
     TempOptInfo *ti;
@@ -133,12 +136,13 @@ static void init_ts_info(OptContext *ctx, TCGTemp *ts)
     }
     set_bit(idx, ctx->temps_used.l);
 
-    ti = ts->state_ptr;
-    if (ti == NULL) {
-        ti = tcg_malloc(sizeof(TempOptInfo));
-        ts->state_ptr = ti;
+    if (likely(idx < ctx->nb_info)) {
+        ti = &ctx->info[idx];
+    } else {
+        /* Additional temporaries created by the optimizer. */
+        ti = tcg_malloc(sizeof(*ti));
     }
-
+    ts->state_ptr = ti;
     ti->next_copy = ts;
     ti->prev_copy = ts;
     QSIMPLEQ_INIT(&ti->mem_copy);
@@ -225,15 +229,16 @@ static void move_mem_copies(TCGTemp *dst_ts, TCGTemp *src_ts)
 static void reset_ts(OptContext *ctx, TCGTemp *ts)
 {
     TempOptInfo *ti = ts_info(ts);
-    TCGTemp *pts = ti->prev_copy;
     TCGTemp *nts = ti->next_copy;
-    TempOptInfo *pi = ts_info(pts);
-    TempOptInfo *ni = ts_info(nts);
 
-    ni->prev_copy = ti->prev_copy;
-    pi->next_copy = ti->next_copy;
-    ti->next_copy = ts;
-    ti->prev_copy = ts;
+    if (nts != ts) {
+        TCGTemp *pts = ti->prev_copy;
+
+        ts_info(nts)->prev_copy = pts;
+        ts_info(pts)->next_copy = nts;
+        ti->next_copy = ts;
+        ti->prev_copy = ts;
+    }
     ti->z_mask = -1;
     ti->o_mask = 0;
     ti->s_mask = 0;
@@ -949,19 +954,17 @@ static int do_constant_folding_cond2(OptContext *ctx, TCGOp *op, TCGArg *args)
     return -1;
 }
 
-static void init_arguments(OptContext *ctx, TCGOp *op, int nb_args)
+static inline QEMU_ALWAYS_INLINE
+void init_arguments(OptContext *ctx, TCGOp *op,
+                    int nb_oargs, int nb_iargs)
 {
-    for (int i = 0; i < nb_args; i++) {
-        TCGTemp *ts = arg_temp(op->args[i]);
-        init_ts_info(ctx, ts);
+    for (int i = 0; i < nb_oargs; i++) {
+        init_ts_info(ctx, arg_temp(op->args[i]));
     }
-}
-
-static void copy_propagate(OptContext *ctx, TCGOp *op,
-                           int nb_oargs, int nb_iargs)
-{
     for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
         TCGTemp *ts = arg_temp(op->args[i]);
+
+        init_ts_info(ctx, ts);
         if (ts_is_copy(ts)) {
             op->args[i] = temp_arg(find_better_copy(ts));
         }
@@ -1753,17 +1756,23 @@ static bool fold_call(OptContext *ctx, TCGOp *op)
     int nb_iargs = TCGOP_CALLI(op);
     int flags, i;
 
-    init_arguments(ctx, op, nb_oargs + nb_iargs);
-    copy_propagate(ctx, op, nb_oargs, nb_iargs);
+    init_arguments(ctx, op, nb_oargs, nb_iargs);
 
     /* If the function reads or writes globals, reset temp data. */
     flags = tcg_call_flags(op);
     if (!(flags & (TCG_CALL_NO_READ_GLOBALS | TCG_CALL_NO_WRITE_GLOBALS))) {
         int nb_globals = s->nb_globals;
 
-        for (i = 0; i < nb_globals; i++) {
-            if (test_bit(i, ctx->temps_used.l)) {
-                reset_ts(ctx, &ctx->tcg->temps[i]);
+        for (i = 0; i < nb_globals; i += BITS_PER_LONG) {
+            unsigned long used = ctx->temps_used.l[BIT_WORD(i)];
+
+            while (used) {
+                int idx = i + ctzl(used);
+                if (idx >= nb_globals) {
+                    break;
+                }
+                reset_ts(ctx, &s->temps[idx]);
+                used &= used - 1;
             }
         }
     }
@@ -3143,21 +3152,14 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
 /* Propagate constants and copies, fold constant expressions. */
 void tcg_optimize(TCGContext *s)
 {
-    int nb_temps, i;
     TCGOp *op, *op_next;
     OptContext ctx = { .tcg = s };
 
+    /* Reserve one slot per existing temp. Initialize only on first use
+     * in each EBB, without reading state_ptr left by an earlier pass. */
+    ctx.nb_info = s->nb_temps;
+    ctx.info = tcg_malloc(ctx.nb_info * sizeof(*ctx.info));
     QSIMPLEQ_INIT(&ctx.mem_free);
-
-    /* Array VALS has an element for each temp.
-       If this temp holds a constant then its value is kept in VALS' element.
-       If this temp is a copy of other ones then the other copies are
-       available through the doubly linked circular list. */
-
-    nb_temps = s->nb_temps;
-    for (i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = NULL;
-    }
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         TCGOpcode opc = op->opc;
@@ -3171,8 +3173,7 @@ void tcg_optimize(TCGContext *s)
         }
 
         def = &tcg_op_defs[opc];
-        init_arguments(&ctx, op, def->nb_oargs + def->nb_iargs);
-        copy_propagate(&ctx, op, def->nb_oargs, def->nb_iargs);
+        init_arguments(&ctx, op, def->nb_oargs, def->nb_iargs);
 
         /* Pre-compute the type of the operation. */
         ctx.type = TCGOP_TYPE(op);
