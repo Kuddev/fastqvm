@@ -242,46 +242,36 @@ typedef int PageForEachNext;
 
 #ifdef CONFIG_DEBUG_TCG
 
-static __thread GHashTable *ht_pages_locked_debug;
-
-static void ht_pages_locked_debug_init(void)
+static GHashTable *locked_pages(void)
 {
-    if (ht_pages_locked_debug) {
-        return;
+    static GPrivate tables = G_PRIVATE_INIT((GDestroyNotify)g_hash_table_unref);
+    GHashTable *pages = g_private_get(&tables);
+
+    if (!pages) {
+        pages = g_hash_table_new(NULL, NULL);
+        g_private_set(&tables, pages);
     }
-    ht_pages_locked_debug = g_hash_table_new(NULL, NULL);
-}
-
-static bool page_is_locked(const PageDesc *pd)
-{
-    PageDesc *found;
-
-    ht_pages_locked_debug_init();
-    found = g_hash_table_lookup(ht_pages_locked_debug, pd);
-    return !!found;
+    return pages;
 }
 
 static void page_lock__debug(PageDesc *pd)
 {
-    ht_pages_locked_debug_init();
-    assert(!page_is_locked(pd));
-    g_hash_table_insert(ht_pages_locked_debug, pd, pd);
+    bool added = g_hash_table_add(locked_pages(), pd);
+
+    assert(added);
 }
 
 static void page_unlock__debug(const PageDesc *pd)
 {
-    bool removed;
+    bool removed = g_hash_table_remove(locked_pages(), pd);
 
-    ht_pages_locked_debug_init();
-    assert(page_is_locked(pd));
-    removed = g_hash_table_remove(ht_pages_locked_debug, pd);
     assert(removed);
 }
 
 static void do_assert_page_locked(const PageDesc *pd,
                                   const char *file, int line)
 {
-    if (unlikely(!page_is_locked(pd))) {
+    if (unlikely(!g_hash_table_contains(locked_pages(), pd))) {
         error_report("assert_page_lock: PageDesc %p not locked @ %s:%d",
                      pd, file, line);
         abort();
@@ -291,8 +281,7 @@ static void do_assert_page_locked(const PageDesc *pd,
 
 void assert_no_pages_locked(void)
 {
-    ht_pages_locked_debug_init();
-    assert(g_hash_table_size(ht_pages_locked_debug) == 0);
+    assert(g_hash_table_size(locked_pages()) == 0);
 }
 
 #else /* !CONFIG_DEBUG_TCG */
