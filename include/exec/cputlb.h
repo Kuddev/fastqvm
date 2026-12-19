@@ -259,6 +259,39 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                vaddr len,
                                                MMUIdxMap idxmap,
                                                unsigned bits);
+
+/**
+ * tlb_flush_range_asid_by_mmuidx
+ * @cpu: CPU whose TLB should be flushed
+ * @addr: virtual address of the start of the range to be flushed
+ * @len: length of range to be flushed
+ * @idxmap: bitmap of mmu indexes to flush
+ * @bits: number of significant bits in address
+ * @asid: target ASID for banked EL0 filtering
+ *
+ * Like tlb_flush_range_by_mmuidx(), but filters banked EL0 entries (live and
+ * dormant) to @asid instead of touching unrelated processes' banks.
+ */
+void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                    vaddr len, MMUIdxMap idxmap,
+                                    unsigned bits, uint32_t asid);
+
+void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
+                                                    vaddr addr,
+                                                    vaddr len,
+                                                    MMUIdxMap idxmap,
+                                                    unsigned bits,
+                                                    uint32_t asid);
+
+void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                        MMUIdxMap idxmap, unsigned bits,
+                                        uint32_t asid);
+
+void tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
+                                                        vaddr addr,
+                                                        MMUIdxMap idxmap,
+                                                        unsigned bits,
+                                                        uint32_t asid);
 #else
 static inline void tlb_flush_page(CPUState *cpu, vaddr addr)
 {
@@ -332,6 +365,31 @@ static inline void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                              vaddr len,
                                                              MMUIdxMap idxmap,
                                                              unsigned bits)
+{
+}
+static inline void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                                  vaddr len, MMUIdxMap idxmap,
+                                                  unsigned bits, uint32_t asid)
+{
+}
+static inline void
+tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
+                                               vaddr len, MMUIdxMap idxmap,
+                                               unsigned bits, uint32_t asid)
+{
+}
+static inline void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu,
+                                                      vaddr addr,
+                                                      MMUIdxMap idxmap,
+                                                      unsigned bits,
+                                                      uint32_t asid)
+{
+}
+static inline void
+tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
+                                                   MMUIdxMap idxmap,
+                                                   unsigned bits,
+                                                   uint32_t asid)
 {
 }
 #endif /* CONFIG_TCG */

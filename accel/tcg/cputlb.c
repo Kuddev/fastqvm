@@ -212,9 +212,40 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
  * high), since otherwise we are likely to have a significant amount of
  * conflict misses.
  */
+static unsigned tlb_min_bits(void)
+{
+    static __thread int bits = -1;
+
+    if (unlikely(bits < 0)) {
+        const char *e = getenv("FASTQVM_TLB_MIN_BITS");
+        if (!e || !*e) {
+            bits = vphone_tcg_defaults() ? 10 : CPU_TLB_DYN_MIN_BITS;
+        } else {
+            long v = strtol(e, NULL, 0);
+            if (v <= 0) {
+                bits = CPU_TLB_DYN_MIN_BITS;
+            } else if (v < CPU_TLB_DYN_MIN_BITS) {
+                bits = CPU_TLB_DYN_MIN_BITS;
+            } else if (v > CPU_TLB_DYN_MAX_BITS) {
+                bits = CPU_TLB_DYN_MAX_BITS;
+            } else {
+                bits = (int)v;
+            }
+        }
+    }
+    return (unsigned)bits;
+}
+
+static unsigned tlb_default_bits(void)
+{
+    unsigned min_b = tlb_min_bits();
+    return min_b > CPU_TLB_DYN_DEFAULT_BITS ? min_b : CPU_TLB_DYN_DEFAULT_BITS;
+}
+
 static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
                                   int64_t now)
 {
+    size_t min_size = (size_t)1 << tlb_min_bits();
     size_t old_size = tlb_n_entries(fast);
     size_t rate;
     size_t new_size = old_size;
@@ -246,7 +277,11 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         if (expected_rate > 70) {
             ceil *= 2;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+        new_size = MAX(ceil, min_size);
+    }
+
+    if (new_size < min_size) {
+        new_size = min_size;
     }
 
     if (new_size == old_size) {
@@ -340,7 +375,7 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
 
 static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = (size_t)1 << tlb_default_bits();
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
@@ -372,8 +407,9 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
  * All slot mutations and live<->dormant swaps hold cpu->neg.tlb.c.lock so
  * cross-vCPU tlb_reset_dirty() sees a consistent snapshot.
  */
-#define CPU_TLB_ASID_MAX_BANKS 16
-#define CPU_TLB_ASID_NONE      UINT32_MAX
+#define CPU_TLB_ASID_MAX_BANKS      16
+#define CPU_TLB_ASID_NONE           UINT32_MAX
+#define CPU_TLB_ASID_PENDING_JC_MAX 16
 
 typedef struct CPUTLBAsidSlot {
     uint32_t asid;
@@ -394,8 +430,29 @@ typedef struct CPUTLBAsidState {
     size_t misses;
     size_t evicts;
     size_t invals;
+    size_t remote_elided;
+    unsigned pending_jc_count;
+    bool pending_jc_all;
+    uint32_t pending_jc_asids[CPU_TLB_ASID_PENDING_JC_MAX];
     CPUTLBAsidSlot slots[CPU_TLB_ASID_MAX_BANKS];
 } CPUTLBAsidState;
+
+static void tlb_asid_queue_jc_inval_locked(CPUTLBAsidState *st, uint32_t asid)
+{
+    if (st->pending_jc_all) {
+        return;
+    }
+    for (unsigned i = 0; i < st->pending_jc_count; i++) {
+        if (st->pending_jc_asids[i] == asid) {
+            return;
+        }
+    }
+    if (st->pending_jc_count < CPU_TLB_ASID_PENDING_JC_MAX) {
+        st->pending_jc_asids[st->pending_jc_count++] = asid;
+    } else {
+        st->pending_jc_all = true;
+    }
+}
 
 static unsigned tlb_asid_nbanks(void)
 {
@@ -421,7 +478,7 @@ static unsigned tlb_asid_nbanks(void)
 
 static void tlb_asid_slot_init(CPUTLBAsidSlot *slot, int64_t now)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = (size_t)1 << tlb_default_bits();
 
     slot->asid = CPU_TLB_ASID_NONE;
     slot->lru_tick = 0;
@@ -456,6 +513,8 @@ static CPUTLBAsidState *tlb_asid_alloc(int banked_idx, unsigned nbanks)
 static void tlb_asid_invalidate_all_dormant_locked(CPUTLBAsidState *st)
 {
     st->active_asid = CPU_TLB_ASID_NONE;
+    st->pending_jc_all = false;
+    st->pending_jc_count = 0;
     for (unsigned i = 0; i < st->nbanks; i++) {
         CPUTLBAsidSlot *slot = &st->slots[i];
         if (slot->valid) {
@@ -521,14 +580,22 @@ static void tlb_asid_maybe_log_stats(void)
     uint32_t now = (uint32_t)(get_clock_realtime() / 1000000000);
     uint32_t last = qatomic_read(&last_sec);
     if (now - last >= 10 && qatomic_cmpxchg(&last_sec, last, now) == last) {
-        size_t hits, misses, evicts, invals;
+        size_t hits, misses, evicts, invals, elided = 0;
+        CPUState *c;
         tlb_asid_bank_counts(&hits, &misses, &evicts, &invals);
+        RCU_READ_LOCK_GUARD();
+        CPU_FOREACH(c) {
+            CPUTLBAsidState *st = qatomic_load_acquire(&c->tlb_asid);
+            if (st) {
+                elided += qatomic_read(&st->remote_elided);
+            }
+        }
         size_t total = hits + misses;
         fprintf(stderr,
-                "asidtlb hit=%zu miss=%zu (%.1f%%) evict=%zu inval=%zu\n",
+                "asidtlb hit=%zu miss=%zu (%.1f%%) evict=%zu inval=%zu remote_elided=%zu\n",
                 hits, misses,
                 total ? (double)hits * 100.0 / total : 0.0,
-                evicts, invals);
+                evicts, invals, elided);
     }
 }
 
@@ -821,7 +888,27 @@ void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
     }
     cpu->tlb_ng_dirty &= ~non_banked;
 
+    bool drain_jc_all = st->pending_jc_all;
+    unsigned drain_jc_count = st->pending_jc_count;
+    uint32_t drain_jc_asids[CPU_TLB_ASID_PENDING_JC_MAX];
+    if (unlikely(drain_jc_all || drain_jc_count > 0)) {
+        if (!drain_jc_all) {
+            memcpy(drain_jc_asids, st->pending_jc_asids,
+                   drain_jc_count * sizeof(drain_jc_asids[0]));
+        }
+        st->pending_jc_all = false;
+        st->pending_jc_count = 0;
+    }
+
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    if (unlikely(drain_jc_all)) {
+        tcg_stale_jmp_cache(cpu);
+    } else if (unlikely(drain_jc_count > 0)) {
+        for (unsigned i = 0; i < drain_jc_count; i++) {
+            tcg_inval_jmp_cache_asid(cpu, drain_jc_asids[i]);
+        }
+    }
 
     tcg_switch_jmp_cache(cpu, asid);
 
@@ -1009,8 +1096,16 @@ static void tlb_barrier_fallback(CPUState *cpu, run_on_cpu_data d)
 {
 }
 
-static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
-                                  TLBFlushRangeData data)
+typedef bool (*TLBRemoteElideFunc)(CPUState *dst, const TLBFlushRangeData *d);
+
+static bool tlb_asid_try_remote_elide_asid_cb(CPUState *dst,
+                                              const TLBFlushRangeData *d);
+static bool tlb_asid_try_remote_elide_range_cb(CPUState *dst,
+                                               const TLBFlushRangeData *d);
+
+static void tlb_barrier_broadcast_filtered(CPUState *src_cpu, TLBFlushFunc fn,
+                                           TLBFlushRangeData data,
+                                           TLBRemoteElideFunc elide_fn)
 {
     TLBFlushBarrier *b = NULL;
     CPUState *dst, *targets[16];
@@ -1019,6 +1114,9 @@ static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
 
     CPU_FOREACH(dst) {
         if (dst != src_cpu) {
+            if (elide_fn && elide_fn(dst, &data)) {
+                continue;
+            }
             if (!b) {
                 b = g_new0(TLBFlushBarrier, 1);
                 b->fn = fn;
@@ -1065,6 +1163,12 @@ static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
         async_safe_run_on_cpu(src_cpu, tlb_barrier_fallback, RUN_ON_CPU_NULL);
     }
     tlb_barrier_unref(b);
+}
+
+static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
+                                  TLBFlushRangeData data)
+{
+    tlb_barrier_broadcast_filtered(src_cpu, fn, data, NULL);
 }
 
 static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
@@ -1209,12 +1313,16 @@ void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     TLBFlushRangeData *p;
 
     if (tlb_flush_mode() == 2) {
-        tlb_barrier_broadcast(src_cpu, tlb_barrier_asid, d);
+        tlb_barrier_broadcast_filtered(src_cpu, tlb_barrier_asid, d,
+                                       tlb_asid_try_remote_elide_asid_cb);
         return;
     }
 
     CPU_FOREACH(dst_cpu) {
         if (dst_cpu != src_cpu) {
+            if (tlb_asid_try_remote_elide_asid_cb(dst_cpu, &d)) {
+                continue;
+            }
             p = g_memdup(&d, sizeof(d));
             async_run_on_cpu(dst_cpu, tlb_flush_asid_async_1,
                              RUN_ON_CPU_HOST_PTR(p));
@@ -1687,21 +1795,42 @@ static bool tlb_range_hits_large_page(const CPUTLBDesc *desc,
     if (desc->large_page_addr == (vaddr)-1) {
         return false;
     }
-    if (bits < 64) {
+    if (bits >= 64) {
+        vaddr end = addr + len - 1;
+        if (end < addr) {
+            return true;
+        }
+        vaddr lp_start = desc->large_page_addr;
+        vaddr lp_end = desc->large_page_addr | ~desc->large_page_mask;
+        return addr <= lp_end && end >= lp_start;
+    }
+
+    /*
+     * When TBI is enabled (e.g. bits == 56 on iOS), compare strictly within
+     * the significant low @bits window rather than unconditionally invalidating
+     * every dormant bank that happens to contain a large page.
+     */
+    vaddr sig_mask = MAKE_64BIT_MASK(0, bits);
+    if (len == 0 || len > sig_mask) {
         return true;
     }
-    vaddr end = addr + len - 1;
-    if (end < addr) {
+    /* If the large page envelope spans bits above @bits, flush conservatively. */
+    if ((~desc->large_page_mask) & ~sig_mask) {
         return true;
     }
-    vaddr lp_start = desc->large_page_addr;
-    vaddr lp_end = desc->large_page_addr | ~desc->large_page_mask;
-    return addr <= lp_end && end >= lp_start;
+    vaddr m_start = addr & sig_mask;
+    vaddr m_end = m_start + len - 1;
+    if (m_end < m_start || m_end > sig_mask) {
+        return true;
+    }
+    vaddr lp_start = (desc->large_page_addr & desc->large_page_mask) & sig_mask;
+    vaddr lp_end = lp_start | (~desc->large_page_mask & sig_mask);
+    return m_start <= lp_end && m_end >= lp_start;
 }
 
 static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
                                                 vaddr addr, vaddr len,
-                                                unsigned bits)
+                                                unsigned bits, uint32_t asid)
 {
     vaddr mask = MAKE_64BIT_MASK(0, bits);
     vaddr npages = len >> TARGET_PAGE_BITS;
@@ -1713,6 +1842,9 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
     for (unsigned s = 0; s < st->nbanks; s++) {
         CPUTLBAsidSlot *slot = &st->slots[s];
         if (!slot->valid || !slot->dirty) {
+            continue;
+        }
+        if (asid != CPU_TLB_ASID_NONE && slot->asid != asid) {
             continue;
         }
         uintptr_t size_mask = slot->mask >> CPU_TLB_ENTRY_BITS;
@@ -1738,10 +1870,92 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
     }
 }
 
+/*
+ * Fast-path remote invalidation for a pure banked-EL0 ASID-scoped flush when
+ * @dst is currently executing a different ASID. Because @dst cannot switch to
+ * @asid without acquiring dst->neg.tlb.c.lock, clearing any matching dormant
+ * slot and queueing a deferred jump-cache invalidation for @asid under the
+ * lock is strictly ordered and eliminates an expensive cross-vCPU STW IPI.
+ */
+static bool tlb_asid_try_remote_elide_asid(CPUState *dst,
+                                           MMUIdxMap asid_idxmap,
+                                           MMUIdxMap ng_idxmap,
+                                           uint32_t asid)
+{
+    CPUTLBAsidState *st = qatomic_load_acquire(&dst->tlb_asid);
+    if (!st || st->banked_idx < 0 || asid == CPU_TLB_ASID_NONE) {
+        return false;
+    }
+    MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+    if (asid_idxmap != banked_bit) {
+        return false;
+    }
+
+    qemu_spin_lock(&dst->neg.tlb.c.lock);
+    if ((dst->tlb_ng_dirty & ng_idxmap) != 0 ||
+        st->active_asid == CPU_TLB_ASID_NONE ||
+        st->active_asid == asid) {
+        qemu_spin_unlock(&dst->neg.tlb.c.lock);
+        return false;
+    }
+    for (unsigned i = 0; i < st->nbanks; i++) {
+        CPUTLBAsidSlot *slot = &st->slots[i];
+        if (slot->valid && slot->asid == asid) {
+            slot->valid = false;
+            slot->asid = CPU_TLB_ASID_NONE;
+            qatomic_set(&st->invals, st->invals + 1);
+        }
+    }
+    tlb_asid_queue_jc_inval_locked(st, asid);
+    qatomic_set(&st->remote_elided, st->remote_elided + 1);
+    qemu_spin_unlock(&dst->neg.tlb.c.lock);
+    return true;
+}
+
+static bool tlb_asid_try_remote_elide_range(CPUState *dst,
+                                            const TLBFlushRangeData *d)
+{
+    CPUTLBAsidState *st = qatomic_load_acquire(&dst->tlb_asid);
+    if (!st || st->banked_idx < 0 || d->asid == CPU_TLB_ASID_NONE) {
+        return false;
+    }
+    MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+    if (d->idxmap != banked_bit) {
+        return false;
+    }
+
+    qemu_spin_lock(&dst->neg.tlb.c.lock);
+    if (st->active_asid == CPU_TLB_ASID_NONE ||
+        st->active_asid == d->asid) {
+        qemu_spin_unlock(&dst->neg.tlb.c.lock);
+        return false;
+    }
+    tlb_asid_flush_range_dormant_locked(st, d->addr, d->len, d->bits, d->asid);
+    tlb_asid_queue_jc_inval_locked(st, d->asid);
+    qatomic_set(&st->remote_elided, st->remote_elided + 1);
+    qemu_spin_unlock(&dst->neg.tlb.c.lock);
+    return true;
+}
+
+static bool tlb_asid_try_remote_elide_asid_cb(CPUState *dst,
+                                              const TLBFlushRangeData *d)
+{
+    return tlb_asid_try_remote_elide_asid(dst, d->idxmap, d->ng_idxmap,
+                                          d->asid);
+}
+
+static bool tlb_asid_try_remote_elide_range_cb(CPUState *dst,
+                                               const TLBFlushRangeData *d)
+{
+    return tlb_asid_try_remote_elide_range(dst, d);
+}
+
 static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
     CPUTLBAsidState *st = cpu->tlb_asid;
+    MMUIdxMap live_idxmap = d.idxmap;
+    bool skip_active_jc = false;
 
     assert_cpu_is_self(cpu);
 
@@ -1749,14 +1963,31 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
               d.addr, d.bits, d.len, d.idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (MMUIdxMap work = d.idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+    if (st && st->banked_idx >= 0 &&
+        (d.idxmap & ((MMUIdxMap)1 << st->banked_idx))) {
+        MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+        if (d.asid != CPU_TLB_ASID_NONE &&
+            st->active_asid != CPU_TLB_ASID_NONE &&
+            st->active_asid != d.asid) {
+            live_idxmap &= ~banked_bit;
+            if (live_idxmap == 0) {
+                skip_active_jc = true;
+            }
+        }
+    }
+    for (MMUIdxMap work = live_idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
         tlb_flush_range_locked(cpu, ctz32(work), d.addr, d.len, d.bits);
     }
     if (st && st->banked_idx >= 0 &&
         (d.idxmap & ((MMUIdxMap)1 << st->banked_idx))) {
-        tlb_asid_flush_range_dormant_locked(st, d.addr, d.len, d.bits);
+        tlb_asid_flush_range_dormant_locked(st, d.addr, d.len, d.bits, d.asid);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    if (skip_active_jc) {
+        tcg_inval_jmp_cache_asid(cpu, d.asid);
+        return;
+    }
 
     /*
      * For more than a few pages it takes longer to clear each page's
@@ -1823,7 +2054,9 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
+    d.ng_idxmap = 0;
     d.bits = bits;
+    d.asid = CPU_TLB_ASID_NONE;
 
     tlb_flush_range_by_mmuidx_async_0(cpu, d);
 }
@@ -1832,6 +2065,37 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, vaddr addr,
                                    MMUIdxMap idxmap, unsigned bits)
 {
     tlb_flush_range_by_mmuidx(cpu, addr, TARGET_PAGE_SIZE, idxmap, bits);
+}
+
+void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                    vaddr len, MMUIdxMap idxmap,
+                                    unsigned bits, uint32_t asid)
+{
+    TLBFlushRangeData d;
+
+    assert_cpu_is_self(cpu);
+
+    if (bits < TARGET_PAGE_BITS) {
+        tlb_flush_asid_by_mmuidx(cpu, idxmap, 0, asid);
+        return;
+    }
+
+    d.addr = addr & TARGET_PAGE_MASK;
+    d.len = len;
+    d.idxmap = idxmap;
+    d.ng_idxmap = 0;
+    d.bits = bits;
+    d.asid = asid;
+
+    tlb_flush_range_by_mmuidx_async_0(cpu, d);
+}
+
+void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                        MMUIdxMap idxmap, unsigned bits,
+                                        uint32_t asid)
+{
+    tlb_flush_range_asid_by_mmuidx(cpu, addr, TARGET_PAGE_SIZE, idxmap,
+                                   bits, asid);
 }
 
 void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
@@ -1861,7 +2125,9 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
+    d.ng_idxmap = 0;
     d.bits = bits;
+    d.asid = CPU_TLB_ASID_NONE;
 
     if (tlb_flush_mode() == 2) {
         tlb_barrier_broadcast(src_cpu, tlb_flush_range_by_mmuidx_async_0, d);
@@ -1889,6 +2155,62 @@ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
 {
     tlb_flush_range_by_mmuidx_all_cpus_synced(src_cpu, addr, TARGET_PAGE_SIZE,
                                               idxmap, bits);
+}
+
+void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                    vaddr addr,
+                                                    vaddr len,
+                                                    MMUIdxMap idxmap,
+                                                    unsigned bits,
+                                                    uint32_t asid)
+{
+    TLBFlushRangeData d, *p;
+    CPUState *dst_cpu;
+
+    if (bits < TARGET_PAGE_BITS) {
+        tlb_flush_asid_by_mmuidx_all_cpus_synced(src_cpu, idxmap, 0, asid);
+        return;
+    }
+
+    d.addr = addr & TARGET_PAGE_MASK;
+    d.len = len;
+    d.idxmap = idxmap;
+    d.ng_idxmap = 0;
+    d.bits = bits;
+    d.asid = asid;
+
+    if (tlb_flush_mode() == 2) {
+        tlb_barrier_broadcast_filtered(src_cpu,
+                                       tlb_flush_range_by_mmuidx_async_0, d,
+                                       tlb_asid_try_remote_elide_range_cb);
+        return;
+    }
+
+    CPU_FOREACH(dst_cpu) {
+        if (dst_cpu != src_cpu) {
+            if (tlb_asid_try_remote_elide_range_cb(dst_cpu, &d)) {
+                continue;
+            }
+            p = g_memdup(&d, sizeof(d));
+            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+                             RUN_ON_CPU_HOST_PTR(p));
+        }
+    }
+
+    p = g_memdup(&d, sizeof(d));
+    tlb_flush_on_src(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+                     RUN_ON_CPU_HOST_PTR(p));
+}
+
+void tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                        vaddr addr,
+                                                        MMUIdxMap idxmap,
+                                                        unsigned bits,
+                                                        uint32_t asid)
+{
+    tlb_flush_range_asid_by_mmuidx_all_cpus_synced(src_cpu, addr,
+                                                   TARGET_PAGE_SIZE, idxmap,
+                                                   bits, asid);
 }
 
 /* update the TLBs so that writes to code in the virtual page 'addr'
