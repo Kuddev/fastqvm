@@ -40,7 +40,12 @@
 #include "vec_internal.h"
 #include "WKdm.h"
 
-#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#if defined(__aarch64__) && defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL)
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#define HAVE_HOST_CRC32C
+#elif defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#define HAVE_HOST_CRC32C
 #include "host/cpuinfo.h"
 #include "qemu/cpuid.h"
 #include <nmmintrin.h>
@@ -484,9 +489,32 @@ uint64_t HELPER(crc32_64)(uint64_t acc, uint64_t val, uint32_t bytes)
     }
 }
 
-#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#ifdef HAVE_HOST_CRC32C
 static bool have_crc32c;
 
+#ifdef __aarch64__
+static void __attribute__((constructor)) crc32c_init_arm(void)
+{
+    have_crc32c = qemu_getauxval(AT_HWCAP) & HWCAP_CRC32;
+}
+
+__attribute__((target("+crc")))
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    switch (bytes) {
+    case 1:
+        return __crc32cb(crc, val);
+    case 2:
+        return __crc32ch(crc, val);
+    case 4:
+        return __crc32cw(crc, val);
+    case 8:
+        return __crc32cd(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#else
 static void __attribute__((constructor)) crc32c_init_x86(void)
 {
     unsigned a, b, c, d;
@@ -497,7 +525,7 @@ static void __attribute__((constructor)) crc32c_init_x86(void)
 }
 
 __attribute__((target("sse4.2")))
-static uint64_t crc32c_x86(uint32_t crc, uint64_t val, uint32_t bytes)
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
 {
     /* Both ISAs use the raw Castagnoli accumulator, without complements. */
     switch (bytes) {
@@ -514,12 +542,13 @@ static uint64_t crc32c_x86(uint32_t crc, uint64_t val, uint32_t bytes)
     }
 }
 #endif
+#endif
 
 uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
-#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#ifdef HAVE_HOST_CRC32C
     if (likely(have_crc32c)) {
-        return crc32c_x86(acc, val, bytes);
+        return crc32c_host(acc, val, bytes);
     }
 #endif
     uint8_t buf[8];
