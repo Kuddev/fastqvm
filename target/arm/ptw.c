@@ -591,11 +591,11 @@ static bool fault_s1ns(ARMSecuritySpace space, ARMMMUIdx s2_mmu_idx)
 }
 
 #ifdef ARM_PTW_FAST
-uint64_t arm_pwc_global_gen;
+uint64_t arm_pwc_global_gen[2];
 
 void arm_ptw_drop_ram(ARMPTWCache *cache)
 {
-    cache->pwc_local_gen++;
+    arm_pwc_invalidate_all(cache);
     for (unsigned i = 0; i < ARRAY_SIZE(cache->ram); i++) {
         address_space_cache_destroy(&cache->ram[i]);
     }
@@ -704,7 +704,7 @@ static bool ptw_ram_fill(CPUARMState *env, S1Translate *ptw,
     }
     if (cache->ram[cache->next_ram].fv) {
         /* PWC entries may point into the section being replaced. */
-        cache->pwc_local_gen++;
+        arm_pwc_invalidate_all(cache);
         address_space_cache_destroy(&cache->ram[cache->next_ram]);
     }
     cache->ram[cache->next_ram] = map;
@@ -1930,14 +1930,21 @@ static bool lpae_block_desc_valid(ARMCPU *cpu, bool ds,
  */
 static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
                                ARMPWCEntry *key, uint64_t va, uint64_t ttbr,
-                               uint64_t tcr, int level, int stride)
+                               uint64_t tcr, int level, int stride,
+                               unsigned select)
 {
     ARMPTWCache *cache = ptw->ram_cache;
     ARMMMUIdx idx = ptw->in_mmu_idx;
     uint64_t prefix = extract64(va, 0, 56) >> (2 * stride + 3);
     uint16_t asid = 0;
-    unsigned hash;
-    ARMPWCEntry *entry;
+    uint64_t local_gen = cache->pwc_local_gen[select];
+    uint64_t global_gen = qatomic_load_acquire(&arm_pwc_global_gen[select]);
+    bool be = regime_translation_big_endian(env, idx);
+    unsigned hash, set, victim;
+    ARMPWCEntry *ways;
+
+    QEMU_BUILD_BUG_ON(sizeof(ARMPWCEntry) > 64);
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(cache->pwc) != ARRAY_SIZE(cache->pwc_next));
 
     if (regime_has_2_ranges(idx)) {
         /* A1 controls the ASID source independently of VA[55]. */
@@ -1947,25 +1954,38 @@ static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
         }
     }
     hash = prefix ^ (prefix >> 8) ^ (ttbr >> 12) ^ asid ^ idx;
-    entry = &cache->pwc[hash % ARRAY_SIZE(cache->pwc)];
-    uint64_t local_gen = cache->pwc_local_gen;
-    uint64_t global_gen = qatomic_load_acquire(&arm_pwc_global_gen);
-    bool be = regime_translation_big_endian(env, idx);
+    set = hash % ARRAY_SIZE(cache->pwc);
+    ways = cache->pwc[set];
+    victim = cache->pwc_next[set];
 
-    if (entry->local_gen == local_gen &&
-        entry->global_gen == global_gen && entry->mmu_idx == idx &&
-        entry->prefix == prefix && entry->ttbr == ttbr && entry->tcr == tcr &&
-        entry->asid == asid && entry->stride == stride &&
-        entry->start_level == level && entry->be == be) {
-        hwaddr off = (va >> stride) & MAKE_64BIT_MASK(3, stride);
+    /* Probe the most recently used way first. Prefer reusing a stale
+     * entry in this half over evicting the other half after a VA TLBI. */
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned way = cache->pwc_next[set] ^ 1 ^ i;
+        ARMPWCEntry *entry = &ways[way];
 
-        ptw->out_virt = ptw->out_phys = entry->table + off;
-        ptw->out_host = entry->host + off;
-        ptw->out_space = ARMSS_NonSecure;
-        ptw->out_be = entry->be;
-        ptw->out_rw = true;
-        key->tableattrs = entry->tableattrs;
-        return NULL;
+        if (entry->ttbr_sel != select) {
+            continue;
+        }
+        if (entry->local_gen != local_gen || entry->global_gen != global_gen) {
+            victim = way;
+            continue;
+        }
+        if (entry->mmu_idx == idx && entry->prefix == prefix &&
+            entry->ttbr == ttbr && entry->tcr == tcr && entry->asid == asid &&
+            entry->stride == stride && entry->start_level == level &&
+            entry->be == be) {
+            hwaddr off = (va >> stride) & MAKE_64BIT_MASK(3, stride);
+
+            cache->pwc_next[set] = way ^ 1;
+            ptw->out_virt = ptw->out_phys = entry->table + off;
+            ptw->out_host = entry->host + off;
+            ptw->out_space = ARMSS_NonSecure;
+            ptw->out_be = be;
+            ptw->out_rw = true;
+            key->tableattrs = entry->tableattrs;
+            return NULL;
+        }
     }
     /* Only a miss needs a key for the later pwc_fill. */
     key->local_gen = local_gen;
@@ -1978,7 +1998,9 @@ static ARMPWCEntry *pwc_lookup(CPUARMState *env, S1Translate *ptw,
     key->stride = stride;
     key->start_level = level;
     key->be = be;
-    return entry;
+    key->ttbr_sel = select;
+    cache->pwc_next[set] = victim ^ 1;
+    return &ways[victim];
 }
 
 static void pwc_fill(S1Translate *ptw, ARMPWCEntry *entry,
@@ -1986,9 +2008,10 @@ static void pwc_fill(S1Translate *ptw, ARMPWCEntry *entry,
 {
     ARMPTWCache *cache = ptw->ram_cache;
     hwaddr table = ptw->out_phys & ~mask;
+    unsigned select = key->ttbr_sel;
 
-    if (!cache || cache->pwc_local_gen != key->local_gen ||
-        qatomic_load_acquire(&arm_pwc_global_gen) != key->global_gen) {
+    if (!cache || cache->pwc_local_gen[select] != key->local_gen ||
+        qatomic_load_acquire(&arm_pwc_global_gen[select]) != key->global_gen) {
         return;
     }
     /* The whole L3 table must fit in one pinned RAM section. */
@@ -2238,7 +2261,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         (stride == 9 || stride == 11) &&
         /* FEAT_HAFT may require updates to table descriptors. */
         FIELD_EX64_IDREG(&cpu->isar, ID_AA64MMFR1, HAFDBS) < 3) {
-        pwc = pwc_lookup(env, ptw, &key, address, ttbr, tcr, level, stride);
+        pwc = pwc_lookup(env, ptw, &key, address, ttbr, tcr, level, stride,
+                         param.select);
         if (!pwc) {
             tableattrs = key.tableattrs;
             level = 3;

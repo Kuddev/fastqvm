@@ -1584,28 +1584,36 @@ typedef struct ARMPWCEntry {
     int8_t start_level;
     uint8_t tableattrs;
     bool be;
+    bool ttbr_sel;
 } ARMPWCEntry;
 
 typedef struct ARMPTWCache {
     MemoryRegionCache ram[2];
     unsigned next_ram;
-    uint64_t pwc_local_gen;
-    ARMPWCEntry pwc[64];
+    uint64_t pwc_local_gen[2];
+    uint8_t pwc_next[64];
+    ARMPWCEntry pwc[64][2];
 
     /* Include NOTLB indices, which overlap core indices in the low bits. */
     uint64_t va_param_valid;
     ARMVAParamCache va[ARMMMUIdx_Stage1_GE1_PAN - ARM_MMU_IDX_A + 1];
 } ARMPTWCache;
 
-extern uint64_t arm_pwc_global_gen;
+extern uint64_t arm_pwc_global_gen[2];
 void arm_ptw_drop_ram(ARMPTWCache *cache);
+
+static inline void arm_pwc_invalidate_all(ARMPTWCache *cache)
+{
+    cache->pwc_local_gen[0]++;
+    cache->pwc_local_gen[1]++;
+}
 #endif
 
 static inline void arm_pwc_invalidate(ARMCPU *cpu)
 {
 #ifdef ARM_PTW_FAST
     if (cpu->ptw_cache) {
-        cpu->ptw_cache->pwc_local_gen++;
+        arm_pwc_invalidate_all(cpu->ptw_cache);
     }
 #endif
 }

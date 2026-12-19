@@ -51,7 +51,26 @@ static void tlbi_pwc_broadcast(CPUARMState *env)
 {
 #ifdef ARM_PTW_FAST
     if (env_archcpu(env)->ptw_cache) {
-        qatomic_inc(&arm_pwc_global_gen);
+        /* ASIDE1 also covers upper-level entries in both VA ranges. */
+        qatomic_inc(&arm_pwc_global_gen[0]);
+        qatomic_inc(&arm_pwc_global_gen[1]);
+    }
+#endif
+}
+
+/* For dual-range regimes use the decoded VA, independent of TBI and A1. */
+static void tlbi_pwc_va(CPUARMState *env, uint64_t va, bool broadcast)
+{
+#ifdef ARM_PTW_FAST
+    ARMPTWCache *cache = env_archcpu(env)->ptw_cache;
+    unsigned select = extract64(va, 55, 1);
+
+    if (cache) {
+        if (broadcast) {
+            qatomic_inc(&arm_pwc_global_gen[select]);
+        } else {
+            cache->pwc_local_gen[select]++;
+        }
     }
 #endif
 }
@@ -533,9 +552,9 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     bool by_asid = ri->opc2 == 1 || ri->opc2 == 5;
     bool last_level = ri->opc2 == 5 || ri->opc2 == 7;
 
-    /* VALE1* / VAALE1* invalidate leaf entries only; L3 table bases stay valid. */
+    /* Xt[43:0] encodes VA[55:12]. Last-level TLBI leaves tables valid. */
     if (!last_level) {
-        tlbi_pwc_broadcast(env);
+        tlbi_pwc_va(env, pageaddr, true);
     }
     if (by_asid && tlbi_aa64_aside1_precise(env)) {
         uint32_t asid = arm_el1_asid_from_val(env, value);
@@ -566,11 +585,7 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
     bool broadcast = tlb_force_broadcast(env);
 
     if (!last_level) {
-        if (broadcast) {
-            tlbi_pwc_broadcast(env);
-        } else {
-            arm_pwc_invalidate(env_archcpu(env));
-        }
+        tlbi_pwc_va(env, pageaddr, broadcast);
     }
     if (by_asid && tlbi_aa64_aside1_precise(env)) {
         uint32_t asid = arm_el1_asid_from_val(env, value);
@@ -1002,7 +1017,7 @@ static TLBIRange tlbi_aa64_get_range(CPUARMState *env, ARMMMUIdx mmuidx,
     scale = extract64(value, 44, 2);
     exponent = (5 * scale) + 1;
 
-    ret.length = (num + 1) << (exponent + page_shift);
+    ret.length = (num + 1ULL) << (exponent + page_shift);
 
     if (param.select) {
         ret.base = sextract64(value, 0, 37);
@@ -1034,7 +1049,11 @@ static void do_rvae_write_ex(CPUARMState *env, uint64_t value,
     bits = tlbbits_for_regime(env, one_idx, range.base);
 
     if (!last_level) {
-        if (synced) {
+        /* Invalid TG and ranges wrapping through zero require both slots. */
+        if (regime_has_2_ranges(one_idx) && range.length &&
+            !((range.base ^ (range.base + range.length - 1)) & BIT_ULL(55))) {
+            tlbi_pwc_va(env, range.base, synced);
+        } else if (synced) {
             tlbi_pwc_broadcast(env);
         } else {
             arm_pwc_invalidate(env_archcpu(env));
