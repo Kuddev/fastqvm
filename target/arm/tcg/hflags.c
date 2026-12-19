@@ -80,7 +80,7 @@ static CPUARMTBFlags rebuild_hflags_common(CPUARMState *env, int fp_el,
     DP_TBFLAG_ANY(flags, FPEXC_EL, fp_el);
     DP_TBFLAG_ANY(flags, MMUIDX, arm_to_core_mmu_idx(mmu_idx));
 
-    if (arm_singlestep_active(env)) {
+    if (unlikely(env->cp15.mdscr_el1 & 1) && arm_singlestep_active(env)) {
         DP_TBFLAG_ANY(flags, SS_ACTIVE, 1);
     }
 
@@ -235,18 +235,50 @@ static int zt0_exception_el(CPUARMState *env, int el)
     return 0;
 }
 
+/* In the two-range EL1 regime without EL2, HCR is zero and both
+ * control registers come from EL1. Keep extensions on the general path. */
+static inline bool hflags_a64_el10(CPUARMState *env, int el, ARMMMUIdx idx)
+{
+    ARMCPU *cpu = env_archcpu(env);
+
+    if (el == 0 ? idx != ARMMMUIdx_E10_0 :
+        el != 1 || (idx != ARMMMUIdx_E10_1 && idx != ARMMMUIdx_E10_1_PAN &&
+                    idx != ARMMMUIdx_GE10_1 && idx != ARMMMUIdx_GE10_1_PAN)) {
+        return false;
+    }
+    return !(env->features & (BIT_ULL(ARM_FEATURE_EL2) |
+                              BIT_ULL(ARM_FEATURE_EL3) |
+                              BIT_ULL(ARM_FEATURE_PMSA))) &&
+           !cpu_isar_feature(aa64_sve, cpu) &&
+           !cpu_isar_feature(aa64_sme, cpu) &&
+           !cpu_isar_feature(aa64_bti, cpu) &&
+           !cpu_isar_feature(aa64_mte, cpu) &&
+           !FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS);
+}
+
 static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
                                         ARMMMUIdx mmu_idx)
 {
     CPUARMTBFlags flags = {};
-    ARMMMUIdx stage1 = stage_1_mmu_idx(mmu_idx);
-    uint64_t tcr = regime_tcr(env, mmu_idx);
-    uint64_t hcr = arm_hcr_el2_eff(env);
-    uint64_t sctlr;
+    uint64_t tcr, hcr, sctlr;
     int tbii, tbid;
 
     DP_TBFLAG_ANY(flags, AARCH64_STATE, 1);
 
+    if (likely(hflags_a64_el10(env, el, mmu_idx))) {
+        tcr = env->cp15.tcr_el[1];
+        sctlr = env->cp15.sctlr_el[1];
+        tbid = extract64(tcr, 37, 2);
+        tbii = tbid & ~extract64(tcr, 51, 2);
+        DP_TBFLAG_A64(flags, TBII, tbii);
+        DP_TBFLAG_A64(flags, TBID, tbid);
+        DP_TBFLAG_A64(flags, UNPRIV, el == 1 && !(env->pstate & PSTATE_UAO));
+        DP_TBFLAG_ANY(flags, ALIGN_MEM, (sctlr & (SCTLR_M | SCTLR_A)) != SCTLR_M);
+        goto scalar;
+    }
+
+    tcr = regime_tcr(env, mmu_idx);
+    hcr = arm_hcr_el2_eff(env);
     /* Get control bits for tagged addresses.  */
     tbid = aa64_va_parameter_tbi(tcr, mmu_idx);
     tbii = tbid & ~aa64_va_parameter_tbid(tcr, mmu_idx);
@@ -300,49 +332,16 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         }
     }
 
-    sctlr = regime_sctlr(env, stage1);
-
-    if (el == 0 && !arm_feature(env, ARM_FEATURE_EL2)) {
-        /* Match gt_counter_access, aa64_zva_access and ctr_el0_access.
-         * With no EL2 the controlling registers are always EL1's. */
-        uint64_t sctlr_el1 = env->cp15.sctlr_el[1];
-
-        DP_TBFLAG_A64(flags, EL0_CNT, env->cp15.c14_cntkctl & 3);
-        DP_TBFLAG_A64(flags, EL0_DZE, !!(sctlr_el1 & SCTLR_DZE));
-        DP_TBFLAG_A64(flags, EL0_UCT, !!(sctlr_el1 & SCTLR_UCT));
-    }
+    sctlr = regime_sctlr(env, stage_1_mmu_idx(mmu_idx));
 
     if (aprofile_require_alignment(env, el, sctlr)) {
         DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);
-    }
-
-    if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
-        DP_TBFLAG_ANY(flags, BE_DATA, 1);
-    }
-
-    if (cpu_isar_feature(aa64_pauth, env_archcpu(env)) &&
-        !cpu_isar_feature(aa64_pauth_noop, env_archcpu(env))) {
-        /*
-         * In order to save space in flags, we record only whether
-         * pauth is "inactive", meaning all insns are implemented as
-         * a nop, or "active" when some action must be performed.
-         * The decision of which action to take is left to a helper.
-         */
-        if (sctlr & (SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA | SCTLR_EnDB)) {
-            DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
-        }
     }
 
     if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
         /* Note that SCTLR_EL[23].BT == SCTLR_BT1.  */
         if (sctlr & (el == 0 ? SCTLR_BT0 : SCTLR_BT1)) {
             DP_TBFLAG_A64(flags, BT, 1);
-        }
-    }
-
-    if (cpu_isar_feature(aa64_lse2, env_archcpu(env))) {
-        if (sctlr & SCTLR_nAA) {
-            DP_TBFLAG_A64(flags, NAA, 1);
         }
     }
 
@@ -373,10 +372,6 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         default:
             break;
         }
-    }
-
-    if (env->pstate & PSTATE_IL) {
-        DP_TBFLAG_ANY(flags, PSTATE__IL, 1);
     }
 
     if (arm_fgt_active(env, el)) {
@@ -458,6 +453,44 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         }
         /* Cache TCMA as well as TBI. */
         DP_TBFLAG_A64(flags, TCMA, aa64_va_parameter_tcma(tcr, mmu_idx));
+    }
+
+ scalar:
+    if (el == 0 && !arm_feature(env, ARM_FEATURE_EL2)) {
+        /* Match gt_counter_access, aa64_zva_access and ctr_el0_access.
+         * With no EL2 the controlling registers are always EL1's. */
+        uint64_t sctlr_el1 = env->cp15.sctlr_el[1];
+
+        DP_TBFLAG_A64(flags, EL0_CNT, env->cp15.c14_cntkctl & 3);
+        DP_TBFLAG_A64(flags, EL0_DZE, !!(sctlr_el1 & SCTLR_DZE));
+        DP_TBFLAG_A64(flags, EL0_UCT, !!(sctlr_el1 & SCTLR_UCT));
+    }
+
+    if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
+        DP_TBFLAG_ANY(flags, BE_DATA, 1);
+    }
+
+    if (cpu_isar_feature(aa64_pauth, env_archcpu(env)) &&
+        !cpu_isar_feature(aa64_pauth_noop, env_archcpu(env))) {
+        /*
+         * In order to save space in flags, we record only whether
+         * pauth is "inactive", meaning all insns are implemented as
+         * a nop, or "active" when some action must be performed.
+         * The decision of which action to take is left to a helper.
+         */
+        if (sctlr & (SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA | SCTLR_EnDB)) {
+            DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
+        }
+    }
+
+    if (cpu_isar_feature(aa64_lse2, env_archcpu(env))) {
+        if (sctlr & SCTLR_nAA) {
+            DP_TBFLAG_A64(flags, NAA, 1);
+        }
+    }
+
+    if (env->pstate & PSTATE_IL) {
+        DP_TBFLAG_ANY(flags, PSTATE__IL, 1);
     }
 
     if (env->vfp.fpcr & FPCR_AH) {
