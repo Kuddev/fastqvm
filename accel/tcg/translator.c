@@ -455,8 +455,9 @@ uint16_t translator_lduw_end(CPUArchState *env, DisasContextBase *db,
     return val;
 }
 
-uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
-                            vaddr pc, MemOp endian)
+static uint32_t __attribute__((noinline))
+translator_ldl_slow(CPUArchState *env, DisasContextBase *db, vaddr pc,
+                    MemOp endian)
 {
     uint32_t val;
 
@@ -465,10 +466,29 @@ uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
         val = cpu_ldl_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
     }
-    if (endian & MO_BSWAP) {
-        val = bswap32(val);
+    return endian & MO_BSWAP ? bswap32(val) : val;
+}
+
+uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
+                            vaddr pc, MemOp endian)
+{
+#ifndef CONFIG_PLUGIN
+    /*
+     * An aligned word cannot straddle a page. host_addr[0] maps pc_first,
+     * which may be anywhere on the first page.
+     */
+    if (likely(QEMU_IS_ALIGNED(pc, 4) && pc >= db->pc_first &&
+               translator_is_same_page(db, pc) && db->host_addr[0] &&
+               !db->fake_insn && db->max_insns > 1 &&
+               !(tb_cflags(db->tb) & CF_SINGLE_STEP) &&
+               tb_page_addr0(db->tb) != -1)) {
+        void *host = db->host_addr[0] + (pc - db->pc_first);
+        uint32_t val = qatomic_read((uint32_t *)host);
+
+        return endian & MO_BSWAP ? bswap32(val) : val;
     }
-    return val;
+#endif
+    return translator_ldl_slow(env, db, pc, endian);
 }
 
 uint64_t translator_ldq_end(CPUArchState *env, DisasContextBase *db,
