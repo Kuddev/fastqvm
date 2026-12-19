@@ -768,6 +768,17 @@ static void aarch64_apple_gxf_initfn(Object *obj)
 
     if (tcg_enabled()) {
         object_property_set_bool(obj, "pauth-noop", true, NULL);
+        /*
+         * Apple Silicon does not implement FEAT_SVE, and vresearch101 (PV=3)
+         * does not expose SME or GCS. Leaving them enabled from max_initfn
+         * forces 240-byte SVE tail zeroing on every NEON/FP register write and
+         * prevents hflags, SVC, and ERET from taking their fastpaths.
+         */
+        if (g_strcmp0(g_getenv("FASTQVM_APPLE_GXF_FULL_MAX"), "1") != 0) {
+            object_property_set_bool(obj, "sme", false, &error_abort);
+            object_property_set_bool(obj, "sve", false, &error_abort);
+            FIELD_DP64_IDREG(&cpu->isar, ID_AA64PFR1, GCS, 0);
+        }
     }
 
     set_feature(&ARM_CPU(obj)->env, ARM_FEATURE_GXF);

@@ -911,8 +911,8 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
                  cpu_isar_feature(aa64_mte, cpu) ||
                  cpu_isar_feature(aa64_bti, cpu) ||
                  FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
-                 !QLIST_EMPTY(&cpu->pre_el_change_hooks) ||
-                 !QLIST_EMPTY(&cpu->el_change_hooks) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu) ||
                  !is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
                  (env->features & (BIT_ULL(ARM_FEATURE_M) |
                                    BIT_ULL(ARM_FEATURE_EL2) |
