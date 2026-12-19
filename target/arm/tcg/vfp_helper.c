@@ -457,8 +457,37 @@ float64 VFP_HELPER(fcvtd, s)(float32 x, float_status *status)
     return float32_to_float64(x, status);
 }
 
+/*
+ * Keep the result normal even if rounding carries into the next binade.
+ * The discarded bits are all in the fraction. The bias change is even,
+ * so it cannot change the parity used to break ties.
+ */
+static inline bool vfp_narrow_double(float64 x, int size, int frac, int bias,
+                                     float_status *s, uint32_t *result)
+{
+    unsigned exp = extract64(x, 52, 11);
+    unsigned delta = 1023 - bias;
+    FloatRoundMode mode = get_float_rounding_mode(s);
+
+    if (unlikely(exp <= delta || exp >= delta + 2 * bias ||
+                 mode > float_round_ties_away)) {
+        return false;
+    }
+    bool neg = float64_is_neg(x);
+    uint64_t mag = float64_abs(x) - ((uint64_t)delta << 52);
+
+    *result = ((uint32_t)neg << (size - 1)) |
+              vfp_round_shift(mag, 52 - frac, neg, mode, true, s);
+    return true;
+}
+
 float32 VFP_HELPER(fcvts, d)(float64 x, float_status *status)
 {
+    uint32_t result;
+
+    if (vfp_narrow_double(x, 32, 23, 127, status, &result)) {
+        return result;
+    }
     return float64_to_float32(x, status);
 }
 
@@ -676,6 +705,13 @@ uint32_t HELPER(vfp_fcvt_f32_to_f16)(float32 a, float_status *fpst,
 float64 HELPER(vfp_fcvt_f16_to_f64)(uint32_t a, float_status *fpst,
                                     uint32_t ahp_mode)
 {
+    /* IEEE and AHP agree for exponents 1..30. Widening is exact. */
+    if (likely(float16_is_normal(a))) {
+        uint64_t mag = float16_abs(a) + ((1023 - 15) << 10);
+
+        return ((uint64_t)float16_is_neg(a) << 63) | (mag << 42);
+    }
+
     /* Squash FZ16 to 0 for the duration of conversion.  In this case,
      * it would affect flushing input denormals.
      */
@@ -689,6 +725,12 @@ float64 HELPER(vfp_fcvt_f16_to_f64)(uint32_t a, float_status *fpst,
 uint32_t HELPER(vfp_fcvt_f64_to_f16)(float64 a, float_status *fpst,
                                      uint32_t ahp_mode)
 {
+    uint32_t result;
+
+    if (vfp_narrow_double(a, 16, 10, 15, fpst, &result)) {
+        return result;
+    }
+
     /* Squash FZ16 to 0 for the duration of conversion.  In this case,
      * it would affect flushing output denormals.
      */
