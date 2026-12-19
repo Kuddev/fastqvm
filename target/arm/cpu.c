@@ -247,7 +247,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
-    arm_ptw_invalidate(cpu);
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+    if (cpu->ptw_cache) {
+        arm_ptw_drop_ram(cpu->ptw_cache);
+        arm_ptw_invalidate(cpu);
+    }
+#endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     for (ARMCPRegTable_it(it, cpu->cp_regs); !ARMCPRegTable_end_p(it); ARMCPRegTable_next(it)) {
@@ -1422,7 +1427,12 @@ static void arm_cpu_finalizefn(Object *obj)
     ARMCPU *cpu = ARM_CPU(obj);
     ARMELChangeHook *hook, *next;
 
-    g_free(cpu->ptw_cache);
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+    if (cpu->ptw_cache) {
+        arm_ptw_drop_ram(cpu->ptw_cache);
+        g_free(cpu->ptw_cache);
+    }
+#endif
     ARMCPRegTable_clear(cpu->cp_regs);
 
     QLIST_FOREACH_SAFE(hook, &cpu->pre_el_change_hooks, node, next) {

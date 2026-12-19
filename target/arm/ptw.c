@@ -11,6 +11,7 @@
 #include "qemu/range.h"
 #include "qemu/main-loop.h"
 #include "exec/page-protection.h"
+#include "exec/ramlist.h"
 #include "exec/target_page.h"
 #include "exec/tlb-flags.h"
 #include "accel/tcg/probe.h"
@@ -76,6 +77,10 @@ typedef struct S1Translate {
      * may be suppressed for debug or AT insns.
      */
     uint8_t in_prot_check;
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+    ARMPTWCache *ram_cache;
+    bool may_write;
+#endif
     bool out_rw;
     bool out_be;
     ARMSecuritySpace out_space;
@@ -585,6 +590,122 @@ static bool fault_s1ns(ARMSecuritySpace space, ARMMMUIdx s2_mmu_idx)
         && s2_mmu_idx == ARMMMUIdx_Stage2_S;
 }
 
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+void arm_ptw_drop_ram(ARMPTWCache *cache)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->ram); i++) {
+        address_space_cache_destroy(&cache->ram[i]);
+    }
+    memset(cache->ram, 0, sizeof(cache->ram));
+    cache->next_ram = 0;
+}
+
+/*
+ * Take one NS address-space snapshot per walk. Each populated slot owns
+ * its FlatView and MR references, including across cpu_exec RCU epochs.
+ * Slot zero is populated first and pins the common view until we drop it.
+ */
+static ARMPTWCache *ptw_ram_cache(CPUARMState *env, S1Translate *ptw)
+{
+    ARMPTWCache *cache = env_archcpu(env)->ptw_cache;
+    CPUState *cs = env_cpu(env);
+
+    QEMU_BUILD_BUG_ON(ARMASIdx_NS != 0);
+    if (unlikely(!cache || ptw->in_debug || ptw->in_space != ARMSS_NonSecure ||
+                 ptw->in_ptw_idx != ARMMMUIdx_Phys_NS ||
+                 regime_is_stage2(ptw->in_mmu_idx) ||
+                 cpu_isar_feature(aa64_rme, env_archcpu(env)) ||
+                 !cs->as || !QTAILQ_EMPTY(&cs->watchpoints) ||
+                 qatomic_read(&global_dirty_tracking))) {
+        return NULL;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    if (unlikely(cache->ram[0].fv &&
+                 cache->ram[0].fv != address_space_to_flatview(cs->as))) {
+        arm_ptw_drop_ram(cache);
+    }
+    return cache;
+}
+
+/* Only aligned 64-bit LPAE descriptors enter the RAM cache. */
+static bool ptw_ram_lookup(S1Translate *ptw, hwaddr addr)
+{
+    ARMPTWCache *cache = ptw->ram_cache;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->ram); i++) {
+        MemoryRegionCache *ram = &cache->ram[i];
+        hwaddr off = addr - ram->mrs.offset_within_address_space;
+
+        if (off < ram->len && (ram->is_write || !ptw->may_write)) {
+            ptw->out_host = ram->ptr + off;
+            ptw->out_phys = addr;
+            ptw->out_space = ARMSS_NonSecure;
+            /* Phys_NS prot, independent of section->readonly. */
+            ptw->out_rw = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ptw_ram_fill(CPUARMState *env, S1Translate *ptw,
+                         CPUTLBEntryFull *full)
+{
+    ARMPTWCache *cache = ptw->ram_cache;
+    MemoryRegionSection *s = full->section;
+    AddressSpace *as = env_cpu(env)->as;
+    MemoryRegionCache map = { };
+    MemoryRegion *mr;
+    hwaddr base, len, off;
+    int64_t mapped;
+
+    if (!s || !s->mr || !s->fv || !ptw->out_host || !ptw->out_rw ||
+        ptw->out_phys != ptw->out_virt || ptw->out_space != ARMSS_NonSecure ||
+        full->attrs.secure || full->lg_page_size != TARGET_PAGE_BITS ||
+        full->prot != PAGE_RWX ||
+        (ptw->may_write && s->readonly)) {
+        return false;
+    }
+    mr = s->mr;
+    if (!memory_region_is_ram(mr) || !mr->ram_block ||
+        memory_region_is_ram_device(mr) || mr->rom_device ||
+        memory_region_is_iommu(mr) || mr->subpage ||
+        memory_region_is_protected(mr) || memory_region_has_guest_memfd(mr) ||
+        memory_region_has_ram_discard_manager(mr) ||
+        (memory_region_get_dirty_log_mask(mr) & ~(1 << DIRTY_MEMORY_CODE))) {
+        return false;
+    }
+
+    /* Use the dispatch section, not the potentially larger backing RAM. */
+    base = s->offset_within_address_space;
+    len = int128_getlo(s->size);
+    off = ptw->out_phys - base;
+    if (int128_gethi(s->size) || len > INT64_MAX || len > SIZE_MAX ||
+        off >= len ||
+        ((base | len | s->offset_within_region) & ~TARGET_PAGE_MASK)) {
+        return false;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    if (s->fv != address_space_to_flatview(as) ||
+        (cache->ram[0].fv && cache->ram[0].fv != s->fv)) {
+        return false;
+    }
+    mapped = address_space_cache_init(&map, as, base, len, !s->readonly);
+    if (mapped != (int64_t)len || !map.ptr || map.fv != s->fv ||
+        !MemoryRegionSection_eq(&map.mrs, s) ||
+        map.ptr + off != ptw->out_host) {
+        address_space_cache_destroy(&map);
+        return false;
+    }
+    address_space_cache_destroy(&cache->ram[cache->next_ram]);
+    cache->ram[cache->next_ram] = map;
+    cache->next_ram = (cache->next_ram + 1) % ARRAY_SIZE(cache->ram);
+    return true;
+}
+#endif
+
 /* Translate a S1 pagetable walk through S2 if needed.  */
 static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
                              hwaddr addr, ARMMMUFaultInfo *fi)
@@ -624,6 +745,12 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
         CPUTLBEntryFull *full;
         int flags;
 
+#ifdef CONFIG_SOFTMMU
+        if (ptw->ram_cache && ptw_ram_lookup(ptw, addr)) {
+            ptw->out_be = regime_translation_big_endian(env, mmu_idx);
+            return true;
+        }
+#endif
         env->tlb_fi = fi;
         flags = probe_access_full_mmu(env, addr, 0, MMU_DATA_LOAD,
                                       arm_to_core_mmu_idx(s2_mmu_idx),
@@ -637,6 +764,12 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
         ptw->out_rw = full->prot & PAGE_WRITE;
         pte_attrs = full->extra.arm.pte_attrs;
         ptw->out_space = full->attrs.space;
+#ifdef CONFIG_SOFTMMU
+        if (ptw->ram_cache && (flags || !ptw_ram_fill(env, ptw, full))) {
+            /* A non-RAM level can have side effects, including remapping. */
+            ptw->ram_cache = NULL;
+        }
+#endif
 #else
         assert_not_reached();
 #endif
@@ -2040,6 +2173,11 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     }
     descaddrmask &= ~indexmask_grainsize;
     tableattrs = 0;
+
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+    ptw->ram_cache = ptw_ram_cache(env, ptw);
+    ptw->may_write = param.ha && !ptw->in_at;
+#endif
 
  next_level:
     descaddr |= (address >> (stride * (4 - level))) & indexmask;

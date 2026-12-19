@@ -1569,10 +1569,15 @@ typedef struct ARMVAParamCache {
 } ARMVAParamCache;
 
 typedef struct ARMPTWCache {
+    MemoryRegionCache ram[2];
+    unsigned next_ram;
+
     /* Include NOTLB indices, which overlap core indices in the low bits. */
     uint64_t va_param_valid;
     ARMVAParamCache va[ARMMMUIdx_Stage1_GE1_PAN - ARM_MMU_IDX_A + 1];
 } ARMPTWCache;
+
+void arm_ptw_drop_ram(ARMPTWCache *cache);
 #endif
 
 static inline void arm_ptw_invalidate(ARMCPU *cpu)
