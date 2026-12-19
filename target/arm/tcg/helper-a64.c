@@ -37,9 +37,14 @@
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "fpu/softfloat.h"
-#include <zlib.h> /* for crc32 */
 #include "vec_internal.h"
 #include "WKdm.h"
+
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#include "host/cpuinfo.h"
+#include "qemu/cpuid.h"
+#include <nmmintrin.h>
+#endif
 
 #if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
 #include "sinapis-pixels.c.inc"
@@ -407,26 +412,98 @@ AH_MINMAX_HELPER(vfp_ah_maxd, float64, float64, max)
 AH_MINMAX_HELPER(sme2_ah_fmax_b16, bfloat16, bfloat16, max)
 AH_MINMAX_HELPER(sme2_ah_fmin_b16, bfloat16, bfloat16, min)
 
-/* 64-bit versions of the CRC helpers. Note that although the operation
- * (and the prototypes of crc32c() and crc32() mean that only the bottom
- * 32 bits of the accumulator and result are used, we pass and return
- * uint64_t for convenience of the generated code. Unlike the 32-bit
- * instruction set versions, val may genuinely have 64 bits of data in it.
- * The upper bytes of val (above the number specified by 'bytes') must have
- * been zeroed out by the caller.
+/*
+ * Slice k is the reflected IEEE CRC of one byte followed by k zero bytes.
+ * Build the tables before any vCPU starts, outside the instruction path.
  */
+static uint32_t crc32_slice[8][256];
+
+static void __attribute__((constructor)) crc32_init_slices(void)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        uint32_t c = i;
+
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        }
+        crc32_slice[0][i] = c;
+    }
+    for (int k = 1; k < 8; k++) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = crc32_slice[k - 1][i];
+
+            crc32_slice[k][i] = (c >> 8) ^ crc32_slice[0][c & 0xff];
+        }
+    }
+}
+
+static inline uint32_t crc32_word(uint32_t x, int k)
+{
+    return crc32_slice[k + 3][x & 0xff] ^
+           crc32_slice[k + 2][(x >> 8) & 0xff] ^
+           crc32_slice[k + 1][(x >> 16) & 0xff] ^
+           crc32_slice[k][x >> 24];
+}
+
+/* A64 passes X registers, but both the input and output CRC are 32 bits. */
 uint64_t HELPER(crc32_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
-    uint8_t buf[8];
+    uint32_t crc = acc;
+    uint32_t x = crc ^ val;
 
-    stq_le_p(buf, val);
-
-    /* zlib crc32 converts the accumulator and output to one's complement.  */
-    return crc32(acc ^ 0xffffffff, buf, bytes) ^ 0xffffffff;
+    switch (bytes) {
+    case 1:
+        return (crc >> 8) ^ crc32_slice[0][x & 0xff];
+    case 2:
+        return (crc >> 16) ^ crc32_slice[1][x & 0xff] ^
+               crc32_slice[0][(x >> 8) & 0xff];
+    case 4:
+        return crc32_word(x, 0);
+    case 8:
+        return crc32_word(x, 4) ^ crc32_word(val >> 32, 0);
+    default:
+        g_assert_not_reached();
+    }
 }
+
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+static bool have_crc32c;
+
+static void __attribute__((constructor)) crc32c_init_x86(void)
+{
+    unsigned a, b, c, d;
+
+    /* QEMU tracks SSE4.1 but not SSE4.2. Check the latter independently. */
+    have_crc32c = (cpuinfo_init() & CPUINFO_SSE41) &&
+                  __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_2);
+}
+
+__attribute__((target("sse4.2")))
+static uint64_t crc32c_x86(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    /* Both ISAs use the raw Castagnoli accumulator, without complements. */
+    switch (bytes) {
+    case 1:
+        return _mm_crc32_u8(crc, val);
+    case 2:
+        return _mm_crc32_u16(crc, val);
+    case 4:
+        return _mm_crc32_u32(crc, val);
+    case 8:
+        return _mm_crc32_u64(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#endif
 
 uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
+#if defined(__x86_64__) && defined(CONFIG_CPUID_H)
+    if (likely(have_crc32c)) {
+        return crc32c_x86(acc, val, bytes);
+    }
+#endif
     uint8_t buf[8];
 
     stq_le_p(buf, val);
