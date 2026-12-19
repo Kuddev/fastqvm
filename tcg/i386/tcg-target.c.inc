@@ -3445,8 +3445,16 @@ static void tgen_qemu_ld2(TCGContext *s, TCGType type, TCGReg datalo,
     }
 }
 
+static TCGConstraintSetIndex cset_qemu_ld2(TCGType type, unsigned flags)
+{
+    /* Split little-endian loads need the address through the second
+     * load. Let the high result reuse it instead of computing a copy. */
+    return x64_jit_extra ? C_N1O1_I1(r, r, L) : C_O2_I1(r, r, L);
+}
+
 static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
-    .base.static_constraint = C_O2_I1(r, r, L),
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_qemu_ld2,
     .out = tgen_qemu_ld2,
 };
 
