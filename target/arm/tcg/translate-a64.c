@@ -4844,6 +4844,7 @@ static void a64_ldst_sequence(DisasContext *s, TCGOp *start, int rn, int offset,
 #ifdef A64_X86_LDST
     TCGArg *args[4];
     unsigned n = 0;
+    int size;
     TCGOp *op;
 
     if (!s->ldst.enabled || TARGET_PAGE_BITS != 14 ||
@@ -4879,18 +4880,17 @@ static void a64_ldst_sequence(DisasContext *s, TCGOp *start, int rn, int offset,
         s->ldst.rn != rn || s->ldst.store != store) {
         s->ldst.first = NULL;
     }
-    for (unsigned i = 0; i < n; i++) {
+    for (unsigned i = 0; i < n; i++, offset += size) {
         TCGArg *arg = args[i];
         MemOp mop = get_memop(*arg);
         unsigned atom = mop & MO_ATOM_MASK;
         unsigned align = (atom == MO_ATOM_WITHIN16 ||
                           atom == MO_ATOM_WITHIN16_PAIR)
                          ? memop_atomicity_bits(mop) : 0;
-        int size = memop_size(mop);
         TCGArg *first = s->ldst.first;
         int delta = offset - s->ldst.offset;
 
-        offset += size;
+        size = memop_size(mop);
         /* TCG canonicalizes even a byte access to MO_ALIGN. */
         if ((mop & MO_BSWAP) || memop_alignment_bits(mop)) {
             s->ldst.first = NULL;
