@@ -602,6 +602,12 @@ do_sqdmulh(void *vd, void *vn, void *vm, void *va, uint32_t *vq,
                        acc, sub, round, simd);
         return;
     }
+    if (!vq && extract32(desc, 0, SIMD_DATA_SHIFT) ==
+               (2 << SIMD_OPRSZ_SHIFT) + 3) {
+        sqdmulh_blocks(vd, vn, vm, va, NULL, 32, bits, idx, indexed,
+                       acc, sub, round, simd);
+        return;
+    }
     /* OPRSZ is either 0 for a short operation or 2 for MAXSZ == 8. */
     if (vq && (extract32(desc, 0, SIMD_DATA_SHIFT) == (2 << SIMD_OPRSZ_SHIFT) ||
                extract32(desc, SIMD_OPRSZ_SHIFT, SIMD_OPRSZ_BITS) == 0)) {
@@ -3182,6 +3188,15 @@ mul_high(void *vd, void *vn, void *vm, uint32_t desc, int bits, bool sign)
         store_vec(vd, r, true);
         return;
     }
+    if (desc == (2 << SIMD_OPRSZ_SHIFT) + 3) {
+        for (int i = 0; i < 32; i += 16) {
+            HostVector n = load_vec(vn + i, false);
+            HostVector m = load_vec(vm + i, false);
+
+            store_vec(vd + i, mul_high_vec(n, m, bits, sign), false);
+        }
+        return;
+    }
     size = simd_oprsz(desc);
     for (intptr_t i = 0; i < size; i += 16) {
         bool half = size - i == 8;
@@ -3252,6 +3267,13 @@ mul_high_d(void *vd, void *vn, void *vm, uint32_t desc, bool sign)
     }
     if (desc == (2 << SIMD_OPRSZ_SHIFT)) {
         d[0] = mul_high_lane_d(n[0], m[0], sign);
+        return;
+    }
+    if (desc == (2 << SIMD_OPRSZ_SHIFT) + 3) {
+#pragma GCC unroll 4
+        for (int i = 0; i < 4; i++) {
+            d[i] = mul_high_lane_d(n[i], m[i], sign);
+        }
         return;
     }
     size = simd_oprsz(desc);
