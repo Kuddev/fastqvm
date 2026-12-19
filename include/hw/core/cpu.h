@@ -566,6 +566,14 @@ struct CPUState {
     /* track IOMMUs whose translations we've cached in the TCG TLB */
     GArray *iommu_notifiers;
 
+    /* Local TLB indexes that may contain ASID-dependent translations. */
+    MMUIdxMap tlb_ng_dirty;
+
+#ifdef CONFIG_TCG
+    /* Per-ASID SoftMMU TLB bank cache (allocated lazily in cputlb.c). */
+    struct CPUTLBAsidState *tlb_asid;
+#endif
+
     /*
      * MUST BE LAST in order to minimize the displacement to CPUArchState.
      */

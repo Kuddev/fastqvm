@@ -202,6 +202,17 @@ REG_FIELD(CPTR_EL3, TCPAC, 31, 1)
 #define TTBCR_ORGN1  (3U << 26)
 #define TTBCR_SH1    (1U << 28)
 #define TTBCR_EAE    (1U << 31)
+#define TTBCR_AS     (1ULL << 36)
+
+static inline uint32_t arm_el1_asid_from_val(CPUARMState *env, uint64_t val)
+{
+    uint32_t asid = extract64(val, 48, 16);
+
+    if (!(env->cp15.tcr_el[1] & TTBCR_AS)) {
+        asid &= 0xff;
+    }
+    return asid;
+}
 
 REG_FIELD(VTCR, T0SZ, 0, 6)
 REG_FIELD(VTCR, SL0, 6, 2)

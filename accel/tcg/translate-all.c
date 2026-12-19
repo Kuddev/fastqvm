@@ -693,3 +693,27 @@ void tcg_switch_jmp_cache(CPUState *cpu, uint32_t asid)
     jc->gen = tcg_new_jmp_gen(cpu, jc);
     tcg_note_jmp_gen(jc);
 }
+
+/*
+ * After a single-ASID TLB invalidation (e.g. ARM TLBI ASIDE1*) on @cpu, by
+ * @cpu itself: drop the cached generation for @asid so returning to it starts
+ * fresh, and advance the active generation if @cpu is currently in @asid.
+ * Other ASIDs' jump-cache entries remain valid.
+ */
+void tcg_inval_jmp_cache_asid(CPUState *cpu, uint32_t asid)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    unsigned i = asid % TB_JMP_ASID_SLOTS;
+
+    if (unlikely(jc == NULL)) {
+        return;
+    }
+    if (jc->asid_gen[i].key == asid + 1) {
+        jc->asid_gen[i].key = 0;
+    }
+    if (jc->asid == asid) {
+        tb_jmp_cache_ras_stale(jc);
+        jc->gen = tcg_new_jmp_gen(cpu, jc);
+        tcg_note_jmp_gen(jc);
+    }
+}

@@ -2927,15 +2927,16 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     if (el1 && ri->opc2 == 1 && changed) {
         /* A new TTBR1 base need not change the ASID. */
-        env->tlb_ng_dirty = UINT32_MAX;
+        env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
     }
     if (el1 && ri->opc2 == 0 && asid_changed) {
         vphone_asid_trace(env, value);
-        vphone_mark_switch(extract64(value, 48, 16));
+        vphone_mark_switch(arm_el1_asid_from_val(env, value));
     }
     /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
     if (asid_changed) {
         ARMCPU *cpu = env_archcpu(env);
+        CPUState *cs = CPU(cpu);
 
         raw_write(env, ri, value);
         /*
@@ -2947,22 +2948,24 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         if (el1) {
             bool a1 = env->cp15.tcr_el[1] & TTBCR_A1;
             uint64_t ttbr = a1 ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1];
+            uint32_t new_asid = arm_el1_asid_from_val(env, ttbr);
             MMUIdxMap keep = 0;
+            MMUIdxMap bankable = 0;
 
             /* Only vresearch101, a single-stage TTBR0 ASID switch. */
             if (ri->opc2 == 0 && !a1 && env->sprr_cfg.unified_perms &&
                 !arm_feature(env, ARM_FEATURE_EL2) &&
                 !arm_feature(env, ARM_FEATURE_EL3) &&
                 (env->cp15.sctlr_el[1] & SCTLR_M)) {
-                keep = (ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
-                        ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN) &
-                       ~env->tlb_ng_dirty;
+                keep = ((ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN |
+                         ARMMMUIdxBit_GE10_1 | ARMMMUIdxBit_GE10_1_PAN) &
+                        ~cs->tlb_ng_dirty) |
+                       ARMMMUIdxBit_Phys_NS | ARMMMUIdxBit_Phys_S;
+                bankable = ARMMMUIdxBit_E10_0;
             }
-            tlb_flush_asid_switch(CPU(cpu), extract64(ttbr, 48, 16), keep);
-            /* All marked indexes were flushed, including victim entries. */
-            env->tlb_ng_dirty = 0;
+            tlb_flush_asid_switch(cs, new_asid, keep, bankable);
         } else {
-            tlb_flush(CPU(cpu));
+            tlb_flush(cs);
         }
         return;
     }

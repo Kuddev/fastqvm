@@ -817,9 +817,6 @@ typedef struct CPUArchState {
     /* Optional fault info across tlb lookup. */
     ARMMMUFaultInfo *tlb_fi;
 
-    /* Local TLB indexes that may contain ASID-dependent translations. */
-    MMUIdxMap tlb_ng_dirty;
-
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -2977,6 +2974,8 @@ typedef enum ARMMMUIdxBit {
     TO_CORE_BIT(E30_3_PAN),
     TO_CORE_BIT(Stage2),
     TO_CORE_BIT(Stage2_S),
+    TO_CORE_BIT(Phys_S),
+    TO_CORE_BIT(Phys_NS),
 
     TO_CORE_BIT(GE10_1),
     TO_CORE_BIT(GE10_1_PAN),

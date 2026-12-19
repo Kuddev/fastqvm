@@ -11,6 +11,7 @@
 #include "qemu/qht.h"
 #include "qapi/error.h"
 #include "system/cpu-timers.h"
+#include "exec/cputlb.h"
 #include "exec/icount.h"
 #include "hw/core/cpu.h"
 #include "tcg/tcg.h"
@@ -166,6 +167,16 @@ static void tcg_dump_flush_info(GString *buf)
     g_string_append_printf(buf, "TLB full flushes    %zu\n", flush_full);
     g_string_append_printf(buf, "TLB partial flushes %zu\n", flush_part);
     g_string_append_printf(buf, "TLB elided flushes  %zu\n", flush_elide);
+    {
+        size_t hits = 0, misses = 0, evicts = 0, invals = 0;
+
+        tlb_asid_bank_counts(&hits, &misses, &evicts, &invals);
+        if (hits || misses || evicts || invals) {
+            g_string_append_printf(buf,
+                                   "TLB ASID banks      hit=%zu miss=%zu evict=%zu inval=%zu\n",
+                                   hits, misses, evicts, invals);
+        }
+    }
 }
 
 static void dump_exec_info(GString *buf)

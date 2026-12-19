@@ -132,11 +132,32 @@ void tlb_flush(CPUState *cpu);
  * @cpu: CPU whose TLB should be flushed (the current one)
  * @asid: the address space it switches to
  * @keep: MMU indexes known to hold only ASID-independent translations
+ * @bankable: MMU indexes eligible for per-ASID SoftMMU TLB banking
  *
- * Flush all other indexes and select the jump cache entries filled
+ * Switch @bankable indexes via per-ASID TLB banks when enabled, flush all
+ * remaining non-@keep indexes, and select the jump cache entries filled
  * under @asid in this epoch.
  */
-void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid, MMUIdxMap keep);
+void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
+                           MMUIdxMap keep, MMUIdxMap bankable);
+
+/**
+ * tlb_flush_asid_by_mmuidx:
+ * @cpu: CPU whose TLB should be invalidated (the current one)
+ * @asid_idxmap: MMU indexes holding ASID-tagged translations to invalidate for @asid
+ * @ng_idxmap: global-preferred MMU indexes to flush only if @cpu->tlb_ng_dirty marks them
+ * @asid: the ASID being invalidated
+ */
+void tlb_flush_asid_by_mmuidx(CPUState *cpu, MMUIdxMap asid_idxmap,
+                              MMUIdxMap ng_idxmap, uint32_t asid);
+
+void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                              MMUIdxMap asid_idxmap,
+                                              MMUIdxMap ng_idxmap,
+                                              uint32_t asid);
+
+void tlb_asid_bank_counts(size_t *hits, size_t *misses,
+                          size_t *evicts, size_t *invals);
 
 /**
  * tlb_flush_all_cpus_synced:
@@ -249,8 +270,26 @@ static inline void tlb_flush(CPUState *cpu)
 {
 }
 static inline void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
-                                         MMUIdxMap keep)
+                                         MMUIdxMap keep, MMUIdxMap bankable)
 {
+}
+static inline void tlb_flush_asid_by_mmuidx(CPUState *cpu,
+                                            MMUIdxMap asid_idxmap,
+                                            MMUIdxMap ng_idxmap,
+                                            uint32_t asid)
+{
+}
+static inline void
+tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                         MMUIdxMap asid_idxmap,
+                                         MMUIdxMap ng_idxmap,
+                                         uint32_t asid)
+{
+}
+static inline void tlb_asid_bank_counts(size_t *hits, size_t *misses,
+                                        size_t *evicts, size_t *invals)
+{
+    *hits = *misses = *evicts = *invals = 0;
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)
 {
