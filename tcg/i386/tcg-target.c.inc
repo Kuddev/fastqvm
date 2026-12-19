@@ -2144,7 +2144,7 @@ static const TCGOutOpMovcond outop_movcond = {
 #ifdef SINAPIS_RAS_X64
 /* These helper addresses never change during a translation cache reset. */
 static const void *const sinapis_exit_helpers[] = {
-    HELPER(vphone_ras_miss), HELPER(vphone_ibc_miss),
+    HELPER(vphone_ras_miss), HELPER(vphone_ibc_miss), HELPER(vphone_ibc_miss2),
     HELPER(vphone_xpage_slow), HELPER(vphone_lookup_fast), HELPER(lookup_tb_ptr),
 };
 static const tcg_insn_unit *sinapis_exit_pool;
@@ -2187,6 +2187,7 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
 
 #ifdef SINAPIS_RAS_X64
 bool sinapis_ras_x64;
+static bool sinapis_ras_two_way;
 
 /* The allocator has synchronized globals and assigned (env, pc, src).
  * Check the return stack using only volatile registers outside those
@@ -2202,6 +2203,8 @@ static void sinapis_out_ras(TCGContext *s, const tcg_insn_unit *dest)
     uint64_t flags = ((uint64_t)(tb_cflags(s->gen_tb) & ~CF_INVALID) << 32)
                      | s->gen_tb->flags;
     TCGLabel *miss = gen_new_label();
+    TCGLabel *retry = sinapis_ras_two_way ? gen_new_label() : miss;
+    TCGLabel *check = gen_new_label();
 
     QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8);
     QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) + 4 !=
@@ -2210,7 +2213,8 @@ static void sinapis_out_ras(TCGContext *s, const tcg_insn_unit *dest)
     tcg_out_ld(s, TCG_TYPE_I64, top, cache, cursor);
     tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, cache, top, 0,
                              offsetof(CPUJumpCache, ras[0].pc));
-    tcg_out_jxx(s, JCC_JNE, miss, true);
+    tcg_out_jxx(s, JCC_JNE, retry, true);
+    tcg_out_label(s, check);
     /* The zero cursor points at a permanently empty sentinel. */
     tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv | P_REXW, tb, cache, top, 0,
                              offsetof(CPUJumpCache, ras[0].tb));
@@ -2229,6 +2233,17 @@ static void sinapis_out_ras(TCGContext *s, const tcg_insn_unit *dest)
     /* This terminal helper is always followed by goto_ptr. */
     tcg_out_modrm_offset(s, OPC_GRP5, EXT5_JMPN_Ev, tb,
                          offsetof(TranslationBlock, tc.ptr));
+    if (sinapis_ras_two_way) {
+        /* Keep the first hit straight-line. A mismatch may skip one live
+         * frame. On failure the helper still sees the original cursor. */
+        tcg_out_label(s, retry);
+        tgen_arithi(s, ARITH_CMP | P_REXW, top, sizeof(VphoneRasEntry), 0);
+        tcg_out_jxx(s, JCC_JBE, miss, true);
+        tcg_out_addi(s, top, -(int)sizeof(VphoneRasEntry));
+        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, cache, top, 0,
+                                 offsetof(CPUJumpCache, ras[0].pc));
+        tcg_out_jxx(s, JCC_JE, check, true);
+    }
     tcg_out_label(s, miss);
     tcg_out_branch(s, 1, dest);
 }
@@ -5912,6 +5927,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 #ifdef SINAPIS_RAS_X64
     sinapis_ras_x64 = g_strcmp0(g_getenv("SINAPIS_TCG_RAS"), "0") &&
                       !g_getenv("VPHONE_RAS_STATS");
+    sinapis_ras_two_way = g_strcmp0(g_getenv("FASTQVM_IBC_2WAY"), "0") != 0;
 #endif
     /* Each pair is indexed by MemOp size and the load/store direction. */
     while ((uintptr_t)s->code_ptr & 7) {

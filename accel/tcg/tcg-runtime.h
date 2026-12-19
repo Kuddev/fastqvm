@@ -31,6 +31,7 @@ DEF_HELPER_FLAGS_3(vphone_ras_miss, TCG_CALL_NO_WG, cptr, env, i64, ptr)
 DEF_HELPER_FLAGS_4(vphone_xpage_slow, TCG_CALL_NO_WG, cptr,
                    env, i64, ptr, i32)
 DEF_HELPER_FLAGS_3(vphone_ibc_miss, TCG_CALL_NO_WG, cptr, env, i64, ptr)
+DEF_HELPER_FLAGS_3(vphone_ibc_miss2, TCG_CALL_NO_WG, cptr, env, i64, ptr)
 DEF_HELPER_FLAGS_0(vphone_ras_hit, TCG_CALL_NO_RWG, void)
 DEF_HELPER_FLAGS_0(vphone_ibc_hit, TCG_CALL_NO_RWG, void)
 
