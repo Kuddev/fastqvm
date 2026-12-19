@@ -416,6 +416,41 @@ FLOAT_CONVS(ui, d, float64, 64, u)
 #undef CONV_FTOI
 #undef FLOAT_CONVS
 
+/*
+ * Drop 1..54 low bits, rounding the magnitude once. The callers exclude
+ * overflow, underflow and non-Arm rounding modes before updating flags.
+ */
+static inline uint64_t vfp_round_shift(uint64_t value, int shift, bool neg,
+                                       FloatRoundMode mode, bool exact,
+                                       float_status *s)
+{
+    uint64_t unit = 1ULL << shift;
+    uint64_t rem = value & (unit - 1);
+    uint64_t result = value >> shift;
+
+    if (rem == 0) {
+        return result;
+    }
+    if (exact) {
+        float_raise(float_flag_inexact, s);
+    }
+    switch (mode) {
+    case float_round_nearest_even:
+        return result + (rem > unit / 2 ||
+                         (rem == unit / 2 && (result & 1)));
+    case float_round_ties_away:
+        return result + (rem >= unit / 2);
+    case float_round_up:
+        return result + !neg;
+    case float_round_down:
+        return result + neg;
+    case float_round_to_zero:
+        return result;
+    default:
+        assert_not_reached();
+    }
+}
+
 /* floating point conversion */
 float64 VFP_HELPER(fcvtd, s)(float32 x, float_status *status)
 {
@@ -1156,68 +1191,59 @@ float64 VFP_HELPER(muladd, d)(float64 a, float64 b, float64 c,
 }
 
 /* ARMv8 round to integral */
-dh_ctype_f16 HELPER(rinth_exact)(dh_ctype_f16 x, float_status *fp_status)
+static inline uint64_t vfp_round_normal(uint64_t x, int size, int frac,
+                                        int bias, bool exact, float_status *s)
 {
-    return float16_round_to_int(x, fp_status);
-}
+    uint64_t sign = x & (1ULL << (size - 1));
+    uint64_t mag = x ^ sign;
+    int exp = (int)(mag >> frac) - bias;
+    FloatRoundMode mode = get_float_rounding_mode(s);
 
-float32 HELPER(rints_exact)(float32 x, float_status *fp_status)
-{
-    return float32_round_to_int(x, fp_status);
-}
+    if (exp >= frac) {
+        return x;
+    }
+    if (exp < 0) {
+        /* Values below 1/2 all round like a value in [1/4, 1/2). */
+        uint64_t sig = (1ULL << frac) | (mag & ((1ULL << frac) - 1));
+        int shift = frac - MAX(exp, -2);
+        bool one = vfp_round_shift(sig, shift, sign, mode, exact, s);
 
-float64 HELPER(rintd_exact)(float64 x, float_status *fp_status)
-{
-    return float64_round_to_int(x, fp_status);
-}
-
-dh_ctype_f16 HELPER(rinth)(dh_ctype_f16 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float16 ret;
-
-    ret = float16_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
+        return sign | (one ? (uint64_t)bias << frac : 0);
     }
 
-    return ret;
+    /*
+     * At exponent zero the low bit of the odd bias stands for the
+     * implicit one. A carry can propagate directly into the exponent.
+     */
+    int shift = frac - exp;
+
+    return sign | (vfp_round_shift(mag, shift, sign, mode, exact, s) << shift);
 }
 
-float32 HELPER(rints)(float32 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float32 ret;
-
-    ret = float32_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
+#define VFP_RINT(NAME, TYPE, SIZE, FRAC, BIAS, EXACT)                   \
+TYPE HELPER(NAME)(TYPE x, float_status *s)                              \
+{                                                                       \
+    if (likely(float##SIZE##_is_normal(x) &&                            \
+               get_float_rounding_mode(s) <= float_round_ties_away)) {  \
+        return vfp_round_normal((float##SIZE)x, SIZE, FRAC, BIAS,       \
+                                EXACT, s);                              \
+    }                                                                   \
+    int old = get_float_exception_flags(s);                             \
+    TYPE r = float##SIZE##_round_to_int(x, s);                          \
+                                                                        \
+    if (!EXACT && !(old & float_flag_inexact)) {                        \
+        s->float_exception_flags &= ~float_flag_inexact;                \
+    }                                                                   \
+    return r;                                                           \
 }
 
-float64 HELPER(rintd)(float64 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float64 ret;
-
-    ret = float64_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
-}
+VFP_RINT(rinth_exact, dh_ctype_f16, 16, 10, 15, true)
+VFP_RINT(rints_exact, float32, 32, 23, 127, true)
+VFP_RINT(rintd_exact, float64, 64, 52, 1023, true)
+VFP_RINT(rinth, dh_ctype_f16, 16, 10, 15, false)
+VFP_RINT(rints, float32, 32, 23, 127, false)
+VFP_RINT(rintd, float64, 64, 52, 1023, false)
+#undef VFP_RINT
 
 /* Convert ARM rounding mode to softfloat */
 const FloatRoundMode arm_rmode_to_sf_map[] = {

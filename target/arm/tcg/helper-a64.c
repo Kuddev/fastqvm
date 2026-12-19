@@ -652,26 +652,15 @@ uint32_t HELPER(advsimd_acgt_f16)(uint32_t a, uint32_t b, float_status *fpst)
     return ADVSIMD_CMPRES(compare == float_relation_greater);
 }
 
-/* round to integral */
+/* Round to integral with the same exception rules as scalar VFP. */
 uint32_t HELPER(advsimd_rinth_exact)(uint32_t x, float_status *fp_status)
 {
-    return float16_round_to_int(x, fp_status);
+    return HELPER(rinth_exact)(x, fp_status);
 }
 
 uint32_t HELPER(advsimd_rinth)(uint32_t x, float_status *fp_status)
 {
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float16 ret;
-
-    ret = float16_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
+    return HELPER(rinth)(x, fp_status);
 }
 
 static int el_from_spsr(uint32_t spsr)
