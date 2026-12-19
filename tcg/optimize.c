@@ -48,6 +48,11 @@ typedef struct TempOptInfo {
     TCGOp *def;       /* Reusable scalar definition, if any. */
 } TempOptInfo;
 
+typedef struct LowWord {
+    TCGTemp *src, *dst;
+    uintptr_t version;
+} LowWord;
+
 typedef struct OptContext {
     TCGContext *tcg;
     TCGOp *prev_mb;
@@ -57,6 +62,9 @@ typedef struct OptContext {
     uintptr_t version;
     uintptr_t barrier_version;
     bool extra;
+    bool ir_opt;
+    LowWord low[2];  /* Enough for both operands of a comparison. */
+    unsigned next_low;
 
     IntervalTreeRoot mem_copy;
     QSIMPLEQ_HEAD(, MemCopyInfo) mem_free;
@@ -66,16 +74,25 @@ typedef struct OptContext {
     int carry_state;  /* -1 = non-constant, {0,1} = constant carry-in */
 } OptContext;
 
-static bool opt_extra_enabled(void)
+static void init_opt_flags(OptContext *ctx)
 {
+    enum { OPT_BASE = 1, OPT_EXTRA, OPT_EXTRA_IR };
     static gsize mode;
 
     if (g_once_init_enter(&mode)) {
-        const char *env = getenv("FASTQVM_TCG_OPT_EXTRA");
+        const char *extra = getenv("FASTQVM_TCG_OPT_EXTRA");
+        const char *ir = getenv("FASTQVM_A64_IR_OPT");
+        unsigned level = OPT_EXTRA_IR;
 
-        g_once_init_leave(&mode, env && !strcmp(env, "0") ? 2 : 1);
+        if (extra && !strcmp(extra, "0")) {
+            level = OPT_BASE;
+        } else if (ir && !strcmp(ir, "0")) {
+            level = OPT_EXTRA;
+        }
+        g_once_init_leave(&mode, level);
     }
-    return mode == 1;
+    ctx->extra = mode >= OPT_EXTRA;
+    ctx->ir_opt = mode == OPT_EXTRA_IR;
 }
 
 static inline TempOptInfo *ts_info(TCGTemp *ts)
@@ -791,12 +808,24 @@ static int fold_compare_def(OptContext *ctx, TCGOp *op, TCGArg *p1,
             cond = tcg_invert_cond(cond);
         }
         break;
+    case INDEX_op_extract:
     case INDEX_op_and:
         if (!TCG_TARGET_HAS_tst || val != 0 ||
             (cond != TCG_COND_EQ && cond != TCG_COND_NE)) {
             return -1;
         }
         cond = cond == TCG_COND_EQ ? TCG_COND_TSTEQ : TCG_COND_TSTNE;
+        if (def->opc == INDEX_op_extract) {
+            /* This includes AND masks canonicalized to low extracts. */
+            if (!ctx->ir_opt || ctx->tcg->nb_temps >= TCG_MAX_TEMPS) {
+                return -1;
+            }
+            mask = MAKE_64BIT_MASK(def->args[2], def->args[3]);
+            *p1 = def->args[1];
+            *p2 = arg_new_constant(ctx, mask);
+            *pcond = cond;
+            return -1;
+        }
         break;
     default:
         return -1;
@@ -2261,6 +2290,38 @@ static bool fold_exts(OptContext *ctx, TCGOp *op)
     return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
 }
 
+/*
+ * W comparisons often truncate the same two operands for flags and
+ * again for a branch. Reuse the i32 result only if both versions
+ * survive unchanged in the same basic block.
+ */
+static bool fold_low_word(OptContext *ctx, TCGOp *op, uint32_t z, uint32_t o)
+{
+    TCGTemp *src = arg_temp(op->args[1]);
+    TCGTemp *dst = arg_temp(op->args[0]);
+
+    if (src->type != TCG_TYPE_I64 || src->base_type != TCG_TYPE_I64 ||
+        dst->type != TCG_TYPE_I32 || dst->base_type != TCG_TYPE_I32 ||
+        src->kind == TEMP_FIXED || dst->kind == TEMP_FIXED ||
+        src->indirect_reg || dst->indirect_reg) {
+        return fold_masks_zo(ctx, op, z, o);
+    }
+    for (int i = 0; i < ARRAY_SIZE(ctx->low); i++) {
+        LowWord *w = &ctx->low[i];
+
+        if (w->version > ctx->barrier_version && w->src == src &&
+            src->state < w->version && w->dst->state == w->version) {
+            return tcg_opt_gen_mov(ctx, op, op->args[0], temp_arg(w->dst));
+        }
+    }
+    if (!fold_masks_zosa_int(ctx, op, z, o, 0, -1)) {
+        unsigned slot = ctx->next_low++ % ARRAY_SIZE(ctx->low);
+
+        ctx->low[slot] = (LowWord) { src, dst, dst->state };
+    }
+    return true;
+}
+
 static bool fold_extu(OptContext *ctx, TCGOp *op)
 {
     uint64_t z_mask, o_mask;
@@ -2276,6 +2337,10 @@ static bool fold_extu(OptContext *ctx, TCGOp *op)
 
     switch (op->opc) {
     case INDEX_op_extrl_i64_i32:
+        if (ctx->ir_opt) {
+            return fold_low_word(ctx, op, z_mask, o_mask);
+        }
+        /* fall through */
     case INDEX_op_extu_i32_i64:
         z_mask = (uint32_t)z_mask;
         o_mask = (uint32_t)o_mask;
@@ -3355,7 +3420,9 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
 void tcg_optimize(TCGContext *s)
 {
     TCGOp *op, *op_next;
-    OptContext ctx = { .tcg = s, .extra = opt_extra_enabled() };
+    OptContext ctx = { .tcg = s };
+
+    init_opt_flags(&ctx);
 
     /* Reserve one slot per existing temp. Initialize only on first use
      * in each EBB, without reading state_ptr left by an earlier pass. */
