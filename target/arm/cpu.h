@@ -1230,6 +1230,9 @@ struct ArchCPU {
     /* Apple PAC boot diversifier */
     uint64_t m_key_lo;
     uint64_t m_key_hi;
+
+    /* Private to the system TCG vCPU. Never part of guest state. */
+    struct ARMPTWCache *ptw_cache;
 };
 
 typedef struct ARMCPUInfo {

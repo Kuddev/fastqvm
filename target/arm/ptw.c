@@ -1584,6 +1584,57 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
     return prot_rw | PAGE_EXEC;
 }
 
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+static ARMVAParameters ptw_va_parameters(CPUARMState *env, S1Translate *ptw,
+                                         uint64_t va, uint64_t tcr, bool data,
+                                         bool el1_is_aa32)
+{
+    ARMPTWCache *cache = env_archcpu(env)->ptw_cache;
+    ARMMMUIdx idx = ptw->in_mmu_idx;
+    unsigned slot = idx - ARM_MMU_IDX_A;
+    ARMVAParamCache *entry;
+    ARMVAParameters param;
+    uint64_t bit;
+    bool dual;
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(cache->va) > 64);
+    if (unlikely(!cache || ptw->in_debug || slot >= ARRAY_SIZE(cache->va))) {
+        return aa64_va_parameters(env, va, idx, data, el1_is_aa32);
+    }
+
+    dual = regime_has_2_ranges(idx);
+    entry = &cache->va[slot];
+    bit = 1ULL << slot;
+    if (unlikely(!(cache->va_param_valid & bit) || entry->tcr != tcr ||
+                 entry->el1_is_aa32 != el1_is_aa32)) {
+        entry->tcr = tcr;
+        entry->el1_is_aa32 = el1_is_aa32;
+        entry->param[0] = aa64_va_parameters(env, 0, idx, true, el1_is_aa32);
+        if (dual) {
+            entry->param[1] = aa64_va_parameters(env, 1ULL << 55, idx,
+                                                 true, el1_is_aa32);
+        }
+        cache->va_param_valid |= bit;
+    }
+
+    /* Only TBI depends on the access type. Keep the data copy intact. */
+    param = entry->param[dual && extract64(va, 55, 1)];
+    if (!data && param.tbi) {
+        param.tbi = !(aa64_va_parameter_tbid(tcr, idx) & (1 << param.select));
+    }
+#ifdef CONFIG_DEBUG_TCG
+    ARMVAParameters ref = aa64_va_parameters(env, va, idx, data, el1_is_aa32);
+
+    assert(param.tsz == ref.tsz && param.ps == ref.ps && param.sh == ref.sh &&
+           param.select == ref.select && param.tbi == ref.tbi &&
+           param.epd == ref.epd && param.hpd == ref.hpd &&
+           param.tsz_oob == ref.tsz_oob && param.ds == ref.ds &&
+           param.ha == ref.ha && param.hd == ref.hd && param.gran == ref.gran);
+#endif
+    return param;
+}
+#endif
+
 static ARMVAParameters aa32_va_parameters(CPUARMState *env, uint32_t va,
                                           ARMMMUIdx mmu_idx)
 {
@@ -1827,9 +1878,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     if (aarch64) {
         int ps;
 
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+        param = ptw_va_parameters(env, ptw, address, tcr,
+                                  access_type != MMU_INST_FETCH,
+                                  !arm_el_is_aa64(env, 1));
+#else
         param = aa64_va_parameters(env, address, mmu_idx,
                                    access_type != MMU_INST_FETCH,
                                    !arm_el_is_aa64(env, 1));
+#endif
         level = 0;
 
         /*

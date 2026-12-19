@@ -1561,6 +1561,29 @@ typedef struct ARMVAParameters {
     ARMGranuleSize gran : 2;
 } ARMVAParameters;
 
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+typedef struct ARMVAParamCache {
+    uint64_t tcr;
+    bool el1_is_aa32;
+    ARMVAParameters param[2];
+} ARMVAParamCache;
+
+typedef struct ARMPTWCache {
+    /* Include NOTLB indices, which overlap core indices in the low bits. */
+    uint64_t va_param_valid;
+    ARMVAParamCache va[ARMMMUIdx_Stage1_GE1_PAN - ARM_MMU_IDX_A + 1];
+} ARMPTWCache;
+#endif
+
+static inline void arm_ptw_invalidate(ARMCPU *cpu)
+{
+#if defined(CONFIG_TCG) && defined(CONFIG_SOFTMMU)
+    if (cpu->ptw_cache) {
+        cpu->ptw_cache->va_param_valid = 0;
+    }
+#endif
+}
+
 /**
  * aa64_va_parameters: Return parameters for an AArch64 virtual address
  * @env: CPU
