@@ -2326,7 +2326,14 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
 
 static void tcg_out_jmp(TCGContext *s, const tcg_insn_unit *dest)
 {
-    tcg_out_branch(s, 0, dest);
+    intptr_t disp = tcg_pcrel_diff(s, dest) - 2;
+
+    if (x64_jit_extra && disp == (int8_t)disp) {
+        tcg_out8(s, OPC_JMP_short);
+        tcg_out8(s, disp);
+    } else {
+        tcg_out_branch(s, 0, dest);
+    }
 }
 
 static void tcg_out_nopn(TCGContext *s, int n)
