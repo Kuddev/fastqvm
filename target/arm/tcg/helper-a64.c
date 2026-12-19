@@ -2025,6 +2025,7 @@ static bool is_guarded_page(CPUARMState *env, target_ulong addr, uintptr_t ra)
                                   false, &host, &full, ra);
 
     assert(!(flags & TLB_INVALID_MASK));
+    (void)flags;
     return full->extra.arm.guarded;
 }
 
