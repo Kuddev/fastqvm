@@ -183,7 +183,7 @@ static inline void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t h, vaddr pc,
     jc->array[h].cs_base = tb->cs_base;
     jc->array[h].tc_ptr = tb->tc.ptr;
     jc->array[h].flags = tb->flags;
-    jc->array[h].cflags = tb->cflags;
+    jc->array[h].cflags = tb_cflags(tb);
     jc->array[h].gen = jc->gen;
     jc->array[h].bgen = jc->bgen[h >> TB_JMP_BUCKET_SHIFT];
     qatomic_set(&jc->array[h].tb, tb);

@@ -23,6 +23,8 @@
 #include "qapi/type-helpers.h"
 #include "hw/core/cpu.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/cpu-mmu-index.h"
+#include "system/memory.h"
 #include "trace.h"
 #include "exec/cpu-common.h"
 #include "exec/cpu-interrupt.h"
@@ -139,21 +141,25 @@ static void init_delay_params(SyncClocks *sc, CPUState *cpu)
 }
 
 struct tb_desc {
-    TCGTBCPUState s;
+    const TCGTBCPUState *s;
     CPUArchState *env;
     tb_page_addr_t page_addr0;
 };
+
+static inline bool tb_matches(const TranslationBlock *tb,
+                              const TCGTBCPUState *s)
+{
+    return tb->cs_base == s->cs_base && tb->flags == s->flags &&
+           tb_cflags(tb) == s->cflags &&
+           ((s->cflags & CF_PCREL) || tb->pc == s->pc);
+}
 
 static bool tb_lookup_cmp(const void *p, const void *d)
 {
     const TranslationBlock *tb = p;
     const struct tb_desc *desc = d;
 
-    if ((tb_cflags(tb) & CF_PCREL || tb->pc == desc->s.pc) &&
-        tb_page_addr0(tb) == desc->page_addr0 &&
-        tb->cs_base == desc->s.cs_base &&
-        tb->flags == desc->s.flags &&
-        tb_cflags(tb) == desc->s.cflags) {
+    if (tb_matches(tb, desc->s) && tb_page_addr0(tb) == desc->page_addr0) {
         /* check next page if needed */
         tb_page_addr_t tb_phys_page1 = tb_page_addr1(tb);
         if (tb_phys_page1 == -1) {
@@ -171,7 +177,7 @@ static bool tb_lookup_cmp(const void *p, const void *d)
              * is different for the new TB.  Therefore any exception raised
              * here by the faulting lookup is not premature.
              */
-            virt_page1 = TARGET_PAGE_ALIGN(desc->s.pc);
+            virt_page1 = TARGET_PAGE_ALIGN(desc->s->pc);
             phys_page1 = get_page_addr_code(desc->env, virt_page1);
             if (tb_phys_page1 == phys_page1) {
                 return true;
@@ -181,98 +187,124 @@ static bool tb_lookup_cmp(const void *p, const void *d)
     return false;
 }
 
-static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+static TranslationBlock *tb_htable_lookup(CPUState *cpu,
+                                          const TCGTBCPUState *s,
+                                          tb_page_addr_t phys_pc)
 {
-    tb_page_addr_t phys_pc;
-    struct tb_desc desc;
-    uint32_t h;
+    struct tb_desc desc = { s, cpu_env(cpu), phys_pc };
+    uint32_t h = tb_hash_func(phys_pc, (s->cflags & CF_PCREL ? 0 : s->pc),
+                              s->flags, s->cs_base, s->cflags);
 
-    desc.s = s;
-    desc.env = cpu_env(cpu);
-    phys_pc = get_page_addr_code(desc.env, s.pc);
-    if (phys_pc == -1) {
-        return NULL;
-    }
-    desc.page_addr0 = phys_pc;
-    h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
-                     s.flags, s.cs_base, s.cflags);
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
 }
 
-/**
- * tb_lookup:
- * @cpu: CPU that will execute the returned translation block
- * @pc: guest PC
- * @cs_base: arch-specific value associated with translation block
- * @flags: arch-specific translation block flags
- * @cflags: CF_* flags
- *
- * Look up a translation block inside the QHT using @pc, @cs_base, @flags and
- * @cflags. Uses @cpu's tb_jmp_cache. Might cause an exception, so have a
- * longjmp destination ready.
- *
- * Returns: an existing translation block or NULL.
- */
-/*
- * @sp by pointer, not value (vphone-linux): get_tb_cpu_state fills the
- * struct with scalar stores, and copying it straight into an argument with
- * 16-byte moves stalled store forwarding (40% of helper_lookup_tb_ptr's
- * samples sat on that one copy on an iOS guest).
- */
-static inline TranslationBlock *tb_lookup_ptr(CPUState *cpu,
-                                              const TCGTBCPUState *sp,
-                                              uint32_t hash,
-                                              const void **tc_ptr)
+#ifdef VPHONE_IBC_HAS_VICTIM
+static bool vphone_victim_enabled(void)
 {
-#define s (*sp)
+    static __thread int enabled = -1;
+
+    if (unlikely(enabled < 0)) {
+        const char *v = getenv("VPHONE_IBC_VICTIM");
+
+        enabled = !v || !*v || !strcmp(v, "1");
+    }
+    return enabled;
+}
+#endif
+
+/* The primary has already been probed. Only a key match can be renewed. */
+static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
+                                        uint32_t h, TranslationBlock *stale)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    int mmu_idx = cpu_mmu_index(cpu, true);
+    CPUTLBDescFast *f = cpu_tlb_fast(cpu, mmu_idx);
+    uintptr_t index = (s->pc >> TARGET_PAGE_BITS) &
+                      (f->mask >> CPU_TLB_ENTRY_BITS);
+    CPUTLBEntry *entry = &f->table[index];
+    tb_page_addr_t phys_pc;
     TranslationBlock *tb;
-    CPUJumpCache *jc;
 
-    /* we should never be trying to look up an INVALID tb */
-    tcg_debug_assert(!(s.cflags & CF_INVALID));
+    if (likely(qatomic_read(&entry->addr_code) == (s->pc & TARGET_PAGE_MASK))) {
+        CPUTLBEntryFull *full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
 
-    jc = cpu->tb_jmp_cache;
-    tb_jmp_cache_check_inval(cpu, jc);
-
-    tb = qatomic_read(&jc->array[hash].tb);
-    if (likely(tb &&
-               jc->array[hash].pc == s.pc &&
-               jc->array[hash].cs_base == s.cs_base &&
-               jc->array[hash].flags == s.flags &&
-               jc->array[hash].cflags == s.cflags)) {
-        if (likely(tb_jmp_cache_current(jc, hash))) {
-            *tc_ptr = jc->array[hash].tc_ptr;
+#ifdef VPHONE_IBC_HAS_VICTIM
+        /* A victim carries no generation. The fetch translation and live
+         * keys must agree, just as for the inline IBC. Leave both ways
+         * in place so alternating targets do not rewrite the line. */
+        tb = qatomic_read(&jc->array[h].victim);
+        if (tb && tb->vphone_host && tb->vphone_host == entry->addend + s->pc &&
+            tb_matches(tb, s) && vphone_victim_enabled()) {
             return tb;
         }
-        /*
-         * From before a TLB flush: still right if the pc maps to the code
-         * the TB was made from. (A TB over two pages goes the long way.)
-         */
-        if (tb_page_addr1(tb) == -1 &&
-            !(qatomic_read(&tb->cflags) & CF_INVALID) &&
-            tb_page_addr0(tb) == get_page_addr_code(cpu_env(cpu), s.pc)) {
-            tb_jmp_cache_renew(jc, hash);
-            goto hit;
+#endif
+        /* tlb_set_page_full stores a RAM offset only for RAM. ROMD can
+         * also have a plain fetch tag, but its offset is region-relative. */
+        if (likely(full->lg_page_size >= TARGET_PAGE_BITS &&
+                   memory_region_is_ram(full->section->mr))) {
+            phys_pc = full->xlat_offset + s->pc;
+            goto translated;
         }
     }
 
-    tb = tb_htable_lookup(cpu, s);
-    if (tb == NULL) {
+    phys_pc = get_page_addr_code(cpu_env(cpu), s->pc);
+    if (unlikely(phys_pc == -1)) {
         return NULL;
     }
 
-    tb_jmp_cache_fill(jc, hash, s.pc, tb);
+ translated:
+    if (stale && tb_page_addr1(stale) == -1 &&
+        tb_page_addr0(stale) == phys_pc && tb_cflags(stale) == s->cflags) {
+        tb_jmp_cache_renew(jc, h);
+        return stale;
+    }
 
-hit:
-    /*
-     * As long as tb is not NULL, the contents are consistent.  Therefore,
-     * the virtual PC has to match for non-CF_PCREL translations.
-     */
-    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
-    *tc_ptr = tb->tc.ptr;
+    tb = tb_htable_lookup(cpu, s, phys_pc);
+    if (tb) {
+        tb_jmp_cache_fill(jc, h, s->pc, tb);
+    }
     return tb;
 }
-#undef s
+
+/* Only the owner writes keys. Other CPUs may clear the pointer. */
+static inline TranslationBlock *tb_jmp_cache_probe(CPUJumpCache *jc,
+                                                   const TCGTBCPUState *s,
+                                                   uint32_t h)
+{
+    TranslationBlock *tb;
+
+    tcg_debug_assert(!(s->cflags & CF_INVALID));
+    tb = qatomic_read(&jc->array[h].tb);
+    if (likely(tb && jc->array[h].pc == s->pc &&
+               jc->array[h].cs_base == s->cs_base &&
+               jc->array[h].flags == s->flags &&
+               jc->array[h].cflags == s->cflags)) {
+        return tb;
+    }
+    return NULL;
+}
+
+/* Pass the state by pointer to avoid a wide load after scalar stores. */
+static inline TranslationBlock *tb_lookup_ptr(CPUState *cpu,
+                                              const TCGTBCPUState *s,
+                                              uint32_t h, const void **tc_ptr)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    TranslationBlock *tb;
+
+    tb_jmp_cache_check_inval(cpu, jc);
+    tb = tb_jmp_cache_probe(jc, s, h);
+
+    if (likely(tb && tb_jmp_cache_current(jc, h))) {
+        *tc_ptr = jc->array[h].tc_ptr;
+    } else {
+        tb = tb_lookup_slow(cpu, s, h, tb);
+        if (tb) {
+            *tc_ptr = tb->tc.ptr;
+        }
+    }
+    return tb;
+}
 
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
@@ -452,12 +484,46 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 }
 
 /*
- * vphone-linux: an indirect branch's lookup with the branching TB's own
- * cs_base, flags and cflags as arguments (such a branch changes none of
- * them): the jump cache entry for the current pc is checked against them
- * and the cache's generation, without recomputing the CPU state; anything
- * else takes helper_lookup_tb_ptr. For position-independent TBs, pc must
- * be the runtime branch destination, not the translator's guest address.
+ * tcg_cflags contains the persistent flags only. CF_BP_PAGE, CF_SINGLE_STEP,
+ * count limits and other one-shot overrides all fail the equality test.
+ * Let the generic lookup advance the epoch on a pending invalidation.
+ */
+static inline bool vphone_lookup_ready(CPUState *cpu, CPUJumpCache *jc,
+                                       uint32_t cflags)
+{
+    return qatomic_read(&jc->inval) == jc->inval_seen &&
+           QTAILQ_EMPTY(&cpu->breakpoints) && !cpu->singlestep_enabled &&
+           cpu->exception_index < 0 && cflags == qatomic_read(&cpu->tcg_cflags);
+}
+
+/* Keep the state object and indirect get_pc call off the primary hit. */
+static const void * __attribute__((noinline))
+vphone_lookup_miss(CPUArchState *env, vaddr pc, uint64_t cs_base,
+                   uint32_t flags, uint32_t cflags, uint32_t h,
+                   TranslationBlock *stale, TranslationBlock **target)
+{
+    CPUState *cpu = env_cpu(env);
+    TCGTBCPUState s = { .pc = pc, .cs_base = cs_base, .flags = flags,
+                        .cflags = cflags };
+    TranslationBlock *tb;
+
+    if (unlikely(cpu_loop_exit_requested(cpu) || cpu->cc->get_pc(cpu) != pc ||
+                 qatomic_read(&one_insn_per_tb) ||
+                 qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
+                                    CPU_LOG_EXEC))) {
+        return lookup_tb_ptr(env, pc, h, target);
+    }
+    tb = tb_lookup_slow(cpu, &s, h, stale);
+    if (target) {
+        *target = tb;
+    }
+    return tb ? tb->tc.ptr : tcg_code_gen_epilogue;
+}
+
+/*
+ * A64 supplies cpu_pc and unchanged translation keys for indirect branches
+ * without BTI. Checked direct branches also exclude an incoming BTYPE.
+ * One-shot TBs and runtime debug settings need the generic lookup.
  */
 static inline QEMU_ALWAYS_INLINE
 const void *vphone_lookup_slot(CPUArchState *env, uint64_t pc,
@@ -467,24 +533,23 @@ const void *vphone_lookup_slot(CPUArchState *env, uint64_t pc,
     CPUState *cpu = env_cpu(env);
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     uint32_t h = tb_jmp_cache_hash_func(pc);
+    TCGTBCPUState s = { .pc = pc, .cs_base = cs_base, .flags = flags,
+                        .cflags = cflags };
     TranslationBlock *tb;
 
-    tb_jmp_cache_check_inval(cpu, jc);
-    tb = qatomic_read(&jc->array[h].tb);
-    if (likely(tb && jc->array[h].pc == pc &&
-               jc->array[h].cs_base == cs_base &&
-               jc->array[h].flags == flags &&
-               jc->array[h].cflags == cflags &&
-               tb_jmp_cache_current(jc, h))) {
-        /* Give the predictors the TB from this probe, not a second load
-         * of a slot which another vCPU may have cleared in between. */
+    cpu->neg.can_do_io = true;
+    if (unlikely(!vphone_lookup_ready(cpu, jc, cflags))) {
+        return lookup_tb_ptr(env, pc, h, target);
+    }
+
+    tb = tb_jmp_cache_probe(jc, &s, h);
+    if (likely(tb && tb_jmp_cache_current(jc, h))) {
         if (target) {
             *target = tb;
         }
-        cpu->neg.can_do_io = true;
         return jc->array[h].tc_ptr;
     }
-    return lookup_tb_ptr(env, pc, h, target);
+    return vphone_lookup_miss(env, pc, cs_base, flags, cflags, h, tb, target);
 }
 
 const void *HELPER(vphone_lookup_fast)(CPUArchState *env, uint64_t pc,
