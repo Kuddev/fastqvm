@@ -3846,16 +3846,23 @@ static void move_label_uses(TCGLabel *to, TCGLabel *from)
     QSIMPLEQ_CONCAT(&to->branches, &from->branches);
 }
 
-/* Reachable analysis : remove unreachable code.  */
+/*
+ * Remove unreachable code and find the globals and TEMP_TB operands
+ * referenced by the surviving ops. Track the unique EBB of each TEMP_TB
+ * in state_ptr, or NULL if it crosses EBBs.
+ */
 static void __attribute__((noinline))
-reachable_code_pass(TCGContext *s)
+liveness_pass_0(TCGContext *s, TCGTempSet *seen)
 {
     TCGOp *op, *op_next, *op_prev;
+    TCGOp *ebb = QTAILQ_FIRST(&s->ops), *prev_ebb = NULL;
     bool dead = false;
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         bool remove = dead;
+        int nargs = 0;
         TCGLabel *label;
+        const TCGOpDef *def;
 
         switch (op->opc) {
         case INDEX_op_set_label:
@@ -3874,6 +3881,8 @@ reachable_code_pass(TCGContext *s)
              * middle label is out of the way.
              */
             if (op_prev->opc == INDEX_op_set_label) {
+                /* No operand has used the previous label as its EBB yet. */
+                ebb = prev_ebb;
                 move_label_uses(label, arg_label(op_prev->args[0]));
                 tcg_op_remove(s, op_prev);
                 op_prev = QTAILQ_PREV(op, link);
@@ -3905,14 +3914,14 @@ reachable_code_pass(TCGContext *s)
             } else {
                 /* Once we see a label, insns become live again.  */
                 dead = false;
-                remove = false;
+                prev_ebb = ebb;
+                ebb = op;
+                continue;
             }
             break;
 
         case INDEX_op_br:
         case INDEX_op_exit_tb:
-        case INDEX_op_goto_ptr:
-            /* Unconditional branches; everything following is dead.  */
             dead = true;
             break;
 
@@ -3921,19 +3930,46 @@ reachable_code_pass(TCGContext *s)
             if (tcg_call_flags(op) & TCG_CALL_NO_RETURN) {
                 dead = true;
             }
+            nargs = TCGOP_CALLO(op) + TCGOP_CALLI(op);
             break;
 
         case INDEX_op_insn_start:
             /* Never remove -- we need to keep these for unwind.  */
-            remove = false;
+            continue;
+
+        case INDEX_op_discard:
+            /* A discard references a global but does not extend a local. */
+            if (!remove && arg_temp(op->args[0])->kind >= TEMP_GLOBAL) {
+                set_bit(temp_idx(arg_temp(op->args[0])), seen->l);
+            }
             break;
 
+        case INDEX_op_goto_ptr:
+            dead = true;
+            QEMU_FALLTHROUGH;
         default:
+            def = &tcg_op_defs[op->opc];
+            nargs = def->nb_oargs + def->nb_iargs;
             break;
         }
 
         if (remove) {
             tcg_op_remove(s, op);
+            continue;
+        }
+
+        for (int i = 0; i < nargs; ++i) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (ts->kind == TEMP_TB) {
+                if (!test_and_set_bit(temp_idx(ts), seen->l)) {
+                    ts->state_ptr = ebb;
+                } else if (ts->state_ptr != ebb) {
+                    ts->state_ptr = NULL;
+                }
+            } else if (ts->kind == TEMP_GLOBAL || ts->kind == TEMP_FIXED) {
+                set_bit(temp_idx(ts), seen->l);
+            }
         }
     }
 }
@@ -4056,63 +4092,6 @@ static void la_cross_call(TCGTemp **temps, int nt)
                 set = tcg_target_available_regs[ts->type] & mask;
             }
             *pset = set;
-        }
-    }
-}
-
-/*
- * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
- * to TEMP_EBB, if possible.
- */
-static void __attribute__((noinline))
-liveness_pass_0(TCGContext *s, TCGTempSet *seen)
-{
-    TCGOp *op, *ebb;
-
-    /*
-     * Represent each EBB by the op at which it begins.  In the case of
-     * the first EBB, this is the first op, otherwise it is a label.
-     * Only read state_ptr for a TEMP_TB seen in this pass. It holds the
-     * unique EBB using that temp, or NULL for more than one EBB.
-     */
-    ebb = QTAILQ_FIRST(&s->ops);
-    QTAILQ_FOREACH(op, &s->ops, link) {
-        const TCGOpDef *def;
-        int nb_oargs, nb_iargs;
-
-        switch (op->opc) {
-        case INDEX_op_set_label:
-            ebb = op;
-            continue;
-        case INDEX_op_discard:
-            /* A discard references a global but does not extend a local. */
-            if (arg_temp(op->args[0])->kind >= TEMP_GLOBAL) {
-                set_bit(temp_idx(arg_temp(op->args[0])), seen->l);
-            }
-            continue;
-        case INDEX_op_call:
-            nb_oargs = TCGOP_CALLO(op);
-            nb_iargs = TCGOP_CALLI(op);
-            break;
-        default:
-            def = &tcg_op_defs[op->opc];
-            nb_oargs = def->nb_oargs;
-            nb_iargs = def->nb_iargs;
-            break;
-        }
-
-        for (int i = 0; i < nb_oargs + nb_iargs; ++i) {
-            TCGTemp *ts = arg_temp(op->args[i]);
-
-            if (ts->kind == TEMP_TB) {
-                if (!test_and_set_bit(temp_idx(ts), seen->l)) {
-                    ts->state_ptr = ebb;
-                } else if (ts->state_ptr != ebb) {
-                    ts->state_ptr = NULL;
-                }
-            } else if (ts->kind == TEMP_GLOBAL || ts->kind == TEMP_FIXED) {
-                set_bit(temp_idx(ts), seen->l);
-            }
         }
     }
 }
@@ -4511,7 +4490,7 @@ liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
                 }
             }
 
-            /* Record arguments that die in this opcode.  */
+            /* Record all deaths before making any repeated input live. */
             for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
                 ts = arg_temp(op->args[i]);
                 if (ts->state & TS_DEAD) {
@@ -4522,16 +4501,6 @@ liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
                 s->carry_live = false;
             }
 
-            /* Input arguments are live for preceding opcodes.  */
-            for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
-                ts = arg_temp(op->args[i]);
-                if (ts->state & TS_DEAD) {
-                    /* For operands that were dead, initially allow
-                       all regs for the type.  */
-                    *la_temp_pref(ts) = tcg_target_available_regs[ts->type];
-                    ts->state &= ~TS_DEAD;
-                }
-            }
             if (def->flags & TCG_OPF_CARRY_IN) {
                 s->carry_live = true;
             }
@@ -4543,12 +4512,17 @@ liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
                    have proper constraints.  That said, special case
                    moves to propagate preferences backward.  */
                 if (IS_DEAD_ARG(1)) {
-                    *la_temp_pref(arg_temp(op->args[0]))
-                        = *la_temp_pref(arg_temp(op->args[1]));
+                    ts = arg_temp(op->args[1]);
+                    ts->state &= ~TS_DEAD;
+                    la_live_pref(ts);
+                    *la_temp_pref(arg_temp(op->args[0])) = *la_temp_pref(ts);
                 }
                 break;
 
             default:
+                if (!nb_iargs) {
+                    break;
+                }
                 args_ct = opcode_args_ct(op);
                 for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
                     const TCGArgConstraint *ct = &args_ct[i];
@@ -4556,8 +4530,16 @@ liveness_pass_1(TCGContext *s, const TCGTempSet *seen)
 
                     ts = arg_temp(op->args[i]);
                     pset = la_temp_pref(ts);
-                    set = *pset;
-
+                    /*
+                     * Initialize a dying input on its first occurrence only.
+                     * Repeated inputs must see all preceding constraints.
+                     */
+                    if (ts->state & TS_DEAD) {
+                        ts->state &= ~TS_DEAD;
+                        set = tcg_target_available_regs[ts->type];
+                    } else {
+                        set = *pset;
+                    }
                     set &= ct->regs;
                     if (ct->ialias) {
                         set &= output_pref(op, ct->alias_index);
@@ -7211,7 +7193,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     tcg_optimize(s);
 
-    reachable_code_pass(s);
     liveness_pass_0(s, &seen);
     liveness_pass_1(s, &seen);
 
