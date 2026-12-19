@@ -50,6 +50,26 @@
 #include "sinapis-pixels.c.inc"
 #endif
 
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+void HELPER(sinapis_ldst1_slow)(CPUARMState *env, uint64_t addr, uint32_t oi,
+                                uint32_t rt, uint32_t rpt, uint32_t store)
+{
+    uintptr_t ra = GETPC();
+
+    for (unsigned r = 0; r < rpt; r++) {
+        uint64_t *reg = aa64_vfp_qreg(env, (rt + r) % 32);
+
+        for (unsigned i = 0; i < 2; i++, addr += 8) {
+            if (store) {
+                cpu_stq_mmu(env, addr, reg[i], oi, ra);
+            } else {
+                reg[i] = cpu_ldq_mmu(env, addr, oi, ra);
+            }
+        }
+    }
+}
+#endif
+
 /* C2.4.7 Multiply and divide */
 /* special cases for 0 and LLONG_MIN are mandated by the standard */
 uint64_t HELPER(udiv64)(uint64_t num, uint64_t den)

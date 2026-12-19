@@ -21,6 +21,7 @@
 #include "accel/tcg/vphone.h"
 #include "tcg/tcg-op-common.h"
 #include "tcg/sinapis-neon.h"
+#include "tcg-target-has.h"
 #if defined(HOST_X86_64) && defined(CONFIG_SOFTMMU) && \
     UINTPTR_MAX == UINT64_MAX && !defined(CONFIG_TCG_INTERPRETER) && \
     !defined(CONFIG_PLUGIN)
@@ -4837,11 +4838,11 @@ static bool a64_fast_ldst(DisasContext *s)
 #define X86_LDST_MORE    (1u << 30)
 #define X86_LDST_FP_PAIR (1u << 31)
 
-static void a64_ldst_window(DisasContext *s, int rn, int offset,
-                            bool store, bool end, bool qpair)
+static void a64_ldst_sequence(DisasContext *s, TCGOp *start, int rn, int offset,
+                              bool store, bool end, unsigned count)
 {
 #ifdef A64_X86_LDST
-    TCGArg *args[2];
+    TCGArg *args[4];
     unsigned n = 0;
     TCGOp *op;
 
@@ -4850,9 +4851,8 @@ static void a64_ldst_window(DisasContext *s, int rn, int offset,
         return;
     }
 
-    /* Only the immediate forms below participate. Reject a helper (e.g.
-     * SVE tail clearing), a label, or an unexpected memory operation. */
-    for (op = QTAILQ_NEXT(s->base.insn_start, link); op;
+    /* Reject helpers, labels and unexpected memory operations. */
+    for (op = QTAILQ_NEXT(start, link); op;
          op = QTAILQ_NEXT(op, link)) {
         const TCGOpDef *def = &tcg_op_defs[op->opc];
 
@@ -4869,7 +4869,7 @@ static void a64_ldst_window(DisasContext *s, int rn, int offset,
             return;
         }
     }
-    if (n != 1u + qpair) {
+    if (n != count) {
         return;
     }
 
@@ -4879,7 +4879,7 @@ static void a64_ldst_window(DisasContext *s, int rn, int offset,
         s->ldst.rn != rn || s->ldst.store != store) {
         s->ldst.first = NULL;
     }
-    for (unsigned i = 0; i < n; i++, offset += 16) {
+    for (unsigned i = 0; i < n; i++) {
         TCGArg *arg = args[i];
         MemOp mop = get_memop(*arg);
         unsigned atom = mop & MO_ATOM_MASK;
@@ -4890,6 +4890,7 @@ static void a64_ldst_window(DisasContext *s, int rn, int offset,
         TCGArg *first = s->ldst.first;
         int delta = offset - s->ldst.offset;
 
+        offset += size;
         /* TCG canonicalizes even a byte access to MO_ALIGN. */
         if ((mop & MO_BSWAP) || memop_alignment_bits(mop)) {
             s->ldst.first = NULL;
@@ -4921,6 +4922,12 @@ static void a64_ldst_window(DisasContext *s, int rn, int offset,
     s->ldst.rn = rn;
     s->ldst.next_insn = end ? 0 : s->base.num_insns + 1;
 #endif
+}
+
+static void a64_ldst_window(DisasContext *s, int rn, int offset,
+                            bool store, bool end, bool qpair)
+{
+    a64_ldst_sequence(s, s->base.insn_start, rn, offset, store, end, 1 + qpair);
 }
 
 static bool trans_STP(DisasContext *s, arg_ldstpair *a)
@@ -5617,98 +5624,155 @@ static bool trans_STLR_i(DisasContext *s, arg_ldapr_stlr_i *a)
     return true;
 }
 
-static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+static bool ldst_struct_enabled(void)
 {
-    TCGv_i64 clean_addr, tcg_rn, tcg_ebytes;
-    MemOp endian, align, mop;
+    static __thread int enabled;
 
-    int total;    /* total bytes */
-    int elements; /* elements per vector */
-    int r;
-    int size = a->sz;
-
-    if (!a->p && a->rm != 0) {
-        /* For non-postindexed accesses the Rm field must be 0 */
-        return false;
+    if (!enabled) {
+        enabled = g_strcmp0(g_getenv("FASTQVM_LDST_STRUCT"), "0") ? 1 : -1;
     }
-    if (size == 3 && !a->q && a->selem != 1) {
+    return enabled > 0;
+}
+
+static void gen_ldst1_regs(DisasContext *s, arg_ldst_mult *a, TCGv_i64 base,
+                           bool store, MemOp align)
+{
+    TCGLabel *slow = NULL, *done = NULL;
+    int idx = get_mem_index(s);
+    TCGOp *start;
+    MemOp mop = MO_LE | align | MO_64;
+
+    if (a->q) {
+        TCGv_i64 off = tcg_temp_new_i64();
+        TCGv_ptr wp = tcg_temp_new_ptr();
+
+        /*
+         * A fault on the second D must leave the first D committed. Keep
+         * the original accesses for page crossings and debug watchpoints.
+         */
+        slow = gen_new_label();
+        done = gen_new_label();
+        tcg_gen_andi_i64(off, base, ~TARGET_PAGE_MASK);
+        tcg_gen_brcondi_i64(TCG_COND_GTU, off,
+                            TARGET_PAGE_SIZE - 16 * a->rpt, slow);
+        tcg_gen_ld_ptr(wp, tcg_env, offsetof(CPUState, watchpoints.tqh_first)
+                       - sizeof(CPUState));
+        tcg_gen_brcondi_ptr(TCG_COND_NE, wp, 0, slow);
+        /* Match the original two independently atomic D accesses. */
+        mop = MO_LE | align | MO_128 | MO_ATOM_IFALIGN_PAIR;
+    }
+
+    start = tcg_last_op();
+    for (int r = 0; r < a->rpt; r++) {
+        int tt = (a->rt + r) % 32;
+        TCGv_i64 addr = tcg_temp_new_i64();
+
+        tcg_gen_addi_i64(addr, base, r * (a->q ? 16 : 8));
+        if (a->q) {
+            TCGv_i128 val = tcg_temp_new_i128();
+            int offset = vec_reg_offset(s, tt, 0, MO_128);
+
+            if (store) {
+                tcg_gen_ld_i128(val, tcg_env, offset);
+                tcg_gen_qemu_st_i128(val, addr, idx, mop);
+            } else {
+                tcg_gen_qemu_ld_i128(val, addr, idx, mop);
+                tcg_gen_st_i128(val, tcg_env, offset);
+            }
+        } else if (store) {
+            do_vec_st(s, tt, 0, addr, mop);
+        } else {
+            do_vec_ld(s, tt, 0, addr, mop);
+        }
+    }
+    /* The conditional branch and the slow helper bound a private window. */
+#ifdef A64_X86_LDST
+    s->ldst.first = NULL;
+#endif
+    a64_ldst_sequence(s, start, a->rn, 0, store, true, a->rpt);
+    if (a->q) {
+        MemOpIdx oi = make_memop_idx(MO_LE | MO_64 | align, idx);
+
+        tcg_gen_br(done);
+        gen_set_label(slow);
+        gen_helper_sinapis_ldst1_slow(tcg_env, base, tcg_constant_i32(oi),
+                                      tcg_constant_i32(a->rt),
+                                      tcg_constant_i32(a->rpt),
+                                      tcg_constant_i32(store));
+        gen_set_label(done);
+    }
+}
+#endif
+
+static bool do_ldst_mult(DisasContext *s, arg_ldst_mult *a, bool store)
+{
+    int size = a->sz;
+    int bytes = a->q ? 16 : 8;
+    int total = a->rpt * a->selem * bytes;
+    MemOp endian = size == MO_8 ? MO_LE : s->be_data;
+    MemOp align = s->align_mem ? pow2_align(size) : 0;
+    TCGv_i64 clean_addr, tcg_rn;
+
+    if ((!a->p && a->rm != 0) || (size == MO_64 && !a->q && a->selem != 1)) {
         return false;
     }
     if (!fp_access_check(s)) {
         return true;
     }
-
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
 
-    /* For our purposes, bytes are always little-endian.  */
-    endian = s->be_data;
-    if (size == 0) {
-        endian = MO_LE;
-    }
-
-    total = a->rpt * a->selem * (a->q ? 16 : 8);
+    /* Check the full range with the original element alignment. */
     tcg_rn = cpu_reg_sp(s, a->rn);
-
-    /*
-     * Issue the MTE check vs the logical repeat count, before we
-     * promote consecutive little-endian elements below.
-     */
-    clean_addr = gen_mte_checkN(s, tcg_rn, false, a->p || a->rn != 31, total,
+    clean_addr = gen_mte_checkN(s, tcg_rn, store, a->p || a->rn != 31, total,
                                 finalize_memop_asimd(s, size));
 
-    /*
-     * Consecutive little-endian elements from a single register
-     * can be promoted to a larger little-endian operation.
-     */
-    align = MO_ALIGN;
-    if (a->selem == 1 && endian == MO_LE) {
-        align = pow2_align(size);
-        size = 3;
-    }
-    if (!s->align_mem) {
-        align = 0;
-    }
-    mop = endian | size | align;
-
-#if defined(SINAPIS_X64_NEON) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+    if (a->selem == 1 && endian == MO_LE && ldst_struct_enabled() &&
+        (!a->q || (!HOST_BIG_ENDIAN && TCG_TARGET_HAS_qemu_ldst_i128))) {
+        gen_ldst1_regs(s, a, clean_addr, store, align);
+    } else
+#ifdef SINAPIS_X64_NEON
     if (a->selem == 4 && size == MO_8 &&
         sinapis_neon_available(SINAPIS_NEON_PIXELS)) {
         tcg_debug_assert(a->rpt == 1);
         gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
                                   tcg_constant_i32(get_mem_index(s)),
-                                  tcg_constant_i32(a->q));
+                                  tcg_constant_i32(a->q | (store << 1)));
     } else
 #endif
+#endif
     {
-        elements = (a->q ? 16 : 8) >> size;
-        tcg_ebytes = tcg_constant_i64(1 << size);
-        for (r = 0; r < a->rpt; r++) {
-            int e;
-            for (e = 0; e < elements; e++) {
-                int xs;
-                for (xs = 0; xs < a->selem; xs++) {
-                    int tt = (a->rt + r + xs) % 32;
-                    do_vec_ld(s, tt, e, clean_addr, mop);
-                    tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
+        if (a->selem == 1 && endian == MO_LE) {
+            size = MO_64;
+        }
+        MemOp mop = endian | size | align;
+        TCGv_i64 step = tcg_constant_i64(1 << size);
+
+        for (int r = 0; r < a->rpt; r++) {
+            for (int e = 0; e < (bytes >> size); e++) {
+                for (int c = 0; c < a->selem; c++) {
+                    int tt = (a->rt + r + c) % 32;
+
+                    if (store) {
+                        do_vec_st(s, tt, e, clean_addr, mop);
+                    } else {
+                        do_vec_ld(s, tt, e, clean_addr, mop);
+                    }
+                    tcg_gen_add_i64(clean_addr, clean_addr, step);
                 }
             }
         }
     }
 
-    /*
-     * For non-quad operations, setting a slice of the low 64 bits of
-     * the register clears the high 64 bits (in the ARM ARM pseudocode
-     * this is implicit in the fact that 'rval' is a 64 bit wide
-     * variable).  For quad operations, we might still need to zero
-     * the high bits of SVE.
-     */
-    for (r = 0; r < a->rpt * a->selem; r++) {
-        int tt = (a->rt + r) % 32;
-        clear_vec_high(s, a->q, tt);
+    /* Defer high-half and SVE tail clearing until all loads succeed. */
+    if (!store) {
+        for (int r = 0; r < a->rpt * a->selem; r++) {
+            clear_vec_high(s, a->q, (a->rt + r) % 32);
+        }
     }
-
     if (a->p) {
         if (a->rm == 31) {
             tcg_gen_addi_i64(tcg_rn, tcg_rn, total);
@@ -5719,94 +5783,14 @@ static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
     return true;
 }
 
+static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
+{
+    return do_ldst_mult(s, a, false);
+}
+
 static bool trans_ST_mult(DisasContext *s, arg_ldst_mult *a)
 {
-    TCGv_i64 clean_addr, tcg_rn, tcg_ebytes;
-    MemOp endian, align, mop;
-
-    int total;    /* total bytes */
-    int elements; /* elements per vector */
-    int r;
-    int size = a->sz;
-
-    if (!a->p && a->rm != 0) {
-        /* For non-postindexed accesses the Rm field must be 0 */
-        return false;
-    }
-    if (size == 3 && !a->q && a->selem != 1) {
-        return false;
-    }
-    if (!fp_access_check(s)) {
-        return true;
-    }
-
-    if (a->rn == 31) {
-        gen_check_sp_alignment(s);
-    }
-
-    /* For our purposes, bytes are always little-endian.  */
-    endian = s->be_data;
-    if (size == 0) {
-        endian = MO_LE;
-    }
-
-    total = a->rpt * a->selem * (a->q ? 16 : 8);
-    tcg_rn = cpu_reg_sp(s, a->rn);
-
-    /*
-     * Issue the MTE check vs the logical repeat count, before we
-     * promote consecutive little-endian elements below.
-     */
-    clean_addr = gen_mte_checkN(s, tcg_rn, true, a->p || a->rn != 31, total,
-                                finalize_memop_asimd(s, size));
-
-    /*
-     * Consecutive little-endian elements from a single register
-     * can be promoted to a larger little-endian operation.
-     */
-    align = MO_ALIGN;
-    if (a->selem == 1 && endian == MO_LE) {
-        align = pow2_align(size);
-        size = 3;
-    }
-    if (!s->align_mem) {
-        align = 0;
-    }
-    mop = endian | size | align;
-
-#if defined(SINAPIS_X64_NEON) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
-    if (a->selem == 4 && size == MO_8 &&
-        sinapis_neon_available(SINAPIS_NEON_PIXELS)) {
-        tcg_debug_assert(a->rpt == 1);
-        gen_helper_sinapis_pixels(tcg_env, clean_addr, tcg_constant_i32(a->rt),
-                                  tcg_constant_i32(get_mem_index(s)),
-                                  tcg_constant_i32(a->q | 2));
-    } else
-#endif
-    {
-        elements = (a->q ? 16 : 8) >> size;
-        tcg_ebytes = tcg_constant_i64(1 << size);
-        for (r = 0; r < a->rpt; r++) {
-            int e;
-            for (e = 0; e < elements; e++) {
-                int xs;
-                for (xs = 0; xs < a->selem; xs++) {
-                    int tt = (a->rt + r + xs) % 32;
-                    do_vec_st(s, tt, e, clean_addr, mop);
-                    tcg_gen_add_i64(clean_addr, clean_addr, tcg_ebytes);
-                }
-            }
-        }
-    }
-
-    if (a->p) {
-        if (a->rm == 31) {
-            tcg_gen_addi_i64(tcg_rn, tcg_rn, total);
-        } else {
-            tcg_gen_add_i64(tcg_rn, tcg_rn, cpu_reg(s, a->rm));
-        }
-    }
-    return true;
+    return do_ldst_mult(s, a, true);
 }
 
 static bool trans_ST_single(DisasContext *s, arg_ldst_single *a)

@@ -16,6 +16,9 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+DEF_HELPER_6(sinapis_ldst1_slow, void, env, i64, i32, i32, i32, i32)
+#endif
 #if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
 DEF_HELPER_5(sinapis_pixels, void, env, i64, i32, i32, i32)
 #endif
