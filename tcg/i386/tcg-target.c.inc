@@ -2606,10 +2606,10 @@ static void tcg_out_tlb_index(TCGContext *s, TCGReg entry, TCGReg addr, int ofs)
     int shift = TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS;
 
     QEMU_BUILD_BUG_ON(CPU_TLB_INDEX_ADDR_BITS > 32);
-    /* The mask discards the rotated bits. RORX beats MOV + SHR in
-     * size only when both instructions would require a REX prefix. */
-    if (x64_jit_extra && have_bmi2 && entry >= TCG_REG_R8 &&
-        entry != addr && shift > 1) {
+    /* The mask discards the rotated bits. With a REX prefix on MOV,
+     * RORX saves an instruction even when SHR needs no prefix. */
+    if (x64_jit_extra && have_bmi2 && entry != addr && shift > 1 &&
+        (entry >= TCG_REG_R8 || addr >= TCG_REG_R8)) {
         tcg_out_vex_modrm(s, OPC_RORX, entry, 0, addr);
         tcg_out8(s, shift);
     } else {
