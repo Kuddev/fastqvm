@@ -791,12 +791,17 @@ void HELPER(name)(void *vd, void *vn, void *vm, CPUARMState *env,          \
  * USHL use only the low byte of the count. Move that byte to the sign
  * position for the direction test, including on a shift of -128.
  */
-#define A64_QSHL(name, suffix, bits, sign, round)                          \
+#define NEON_GVEC_QSHL(name, type, suffix, bits, sign, round)              \
 void HELPER(name)(void *vd, void *vn, void *vm, CPUARMState *env,          \
                   uint32_t desc)                                           \
 {                                                                          \
     intptr_t size = simd_oprsz(desc);                                      \
     uint8x16_t qc = vdupq_n_u8(0);                                         \
+    if (bits == 64 && size == 8) {                                         \
+        NEON_FN(*(type *)vd, *(type *)vn, *(type *)vm);                    \
+        clear_tail(vd, 8, simd_maxsz(desc));                               \
+        return;                                                            \
+    }                                                                      \
     for (intptr_t i = 0; i < size; i += 16) {                              \
         bool half = size - i == 8;                                         \
         __typeof__(vdupq_n_##suffix(0)) x, y, limit;                       \
@@ -830,8 +835,6 @@ void HELPER(name)(void *vd, void *vn, void *vm, CPUARMState *env,          \
     }                                                                      \
     clear_tail(vd, size, simd_maxsz(desc));                                \
 }
-#define NEON_GVEC_QSHL(name, type, suffix, bits, sign, round)              \
-    A64_QSHL(name, suffix, bits, sign, round)
 #elif defined(HAVE_X86_SSE2)
 #define NEON_GVEC_QSHL(name, type, suffix, bits, sign, round)              \
 X86_SHIFT(name, type, bits, sign, round, true)                             \
@@ -1020,7 +1023,6 @@ uint64_t HELPER(neon_qrshl_s64)(CPUARMState *env, uint64_t val, uint64_t shift)
 #undef NEON_GVEC_QSHL_B
 #undef NEON_GVEC_QSHL
 #undef X86_SHIFT
-#undef A64_QSHL
 #undef AVX2_FN
 
 uint32_t HELPER(neon_add_u8)(uint32_t a, uint32_t b)
