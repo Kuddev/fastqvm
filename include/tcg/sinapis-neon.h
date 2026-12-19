@@ -4,6 +4,8 @@
 
 #include "tcg/tcg.h"
 
+typedef void SinapisNeonBinaryFn(unsigned, TCGv_vec, TCGv_vec, TCGv_vec);
+
 typedef enum SinapisNeonPermute {
     SINAPIS_NEON_ZIP,
     SINAPIS_NEON_UZP,
@@ -55,6 +57,8 @@ typedef enum SinapisNeonLevel {
  * a rounded equal-weight blend of unsigned bytes or words. */
 #define SINAPIS_BLEND_AVG 0x100
 
+void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                         unsigned esz, bool q, bool widen, bool sign);
 void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q);
 void sinapis_neon_unary(SinapisNeonUnary op, TCGArg rd, TCGArg rn,
                         unsigned esz, bool q);

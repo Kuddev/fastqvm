@@ -9721,7 +9721,8 @@ static void neon_byte_sum(DisasContext *s, arg_qrr_e *a, bool widen, bool sign)
 #endif
 
 static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
-                             MemOp src_sign, NeonGenTwo64OpFn *fn)
+                             MemOp src_sign, NeonGenTwo64OpFn *fn,
+                             SinapisNeonBinaryFn *vec_fn)
 {
     TCGv_i64 tcg_res, tcg_elt;
     MemOp src_mop = a->esz | src_sign;
@@ -9736,6 +9737,14 @@ static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
     }
 
 #ifdef SINAPIS_X64_NEON
+    if ((!widen || a->esz != MO_8) &&
+        sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_reduce(vec_fn, vec_full_reg_offset(s, a->rd),
+                            vec_full_reg_offset(s, a->rn), a->esz, a->q,
+                            widen, src_sign != 0);
+        clear_vec_high(s, false, a->rd);
+        return true;
+    }
     if (a->esz == MO_8 && fn == tcg_gen_add_i64 &&
         sinapis_neon_available(SINAPIS_NEON_INTEGER)) {
         neon_byte_sum(s, a, widen, src_sign != 0);
@@ -9756,13 +9765,20 @@ static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
     return true;
 }
 
-TRANS(ADDV, do_int_reduction, a, false, 0, tcg_gen_add_i64)
-TRANS(SADDLV, do_int_reduction, a, true, MO_SIGN, tcg_gen_add_i64)
-TRANS(UADDLV, do_int_reduction, a, true, 0, tcg_gen_add_i64)
-TRANS(SMAXV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smax_i64)
-TRANS(UMAXV, do_int_reduction, a, false, 0, tcg_gen_umax_i64)
-TRANS(SMINV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smin_i64)
-TRANS(UMINV, do_int_reduction, a, false, 0, tcg_gen_umin_i64)
+TRANS(ADDV, do_int_reduction, a, false, 0, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(SADDLV, do_int_reduction, a, true, MO_SIGN, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(UADDLV, do_int_reduction, a, true, 0, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(SMAXV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smax_i64,
+      tcg_gen_smax_vec)
+TRANS(UMAXV, do_int_reduction, a, false, 0, tcg_gen_umax_i64,
+      tcg_gen_umax_vec)
+TRANS(SMINV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smin_i64,
+      tcg_gen_smin_vec)
+TRANS(UMINV, do_int_reduction, a, false, 0, tcg_gen_umin_i64,
+      tcg_gen_umin_vec)
 
 /*
  * do_fp_reduction helper

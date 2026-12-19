@@ -30,6 +30,60 @@ bool sinapis_neon_available(SinapisNeonLevel required)
     return mode >= required;
 }
 
+void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                         unsigned esz, bool q, bool widen, bool sign)
+{
+    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
+    unsigned bytes = q ? 16 : 8;
+
+    tcg_debug_assert(esz <= (q ? MO_32 : MO_16));
+    tcg_gen_ld_vec(v, tcg_env, rn);
+    if (widen) {
+        TCGv_vec fill;
+
+        /* Extend before adding. Build the sign in the original lanes so
+         * that SADDLV.4S needs no arithmetic right shift of a qword. */
+        tcg_debug_assert(esz >= MO_16 && fn == tcg_gen_add_vec);
+        if (sign) {
+            fill = tcg_temp_new_vec(TCG_TYPE_V128);
+            tcg_gen_sari_vec(esz, fill, v, (8 << esz) - 1);
+        } else {
+            fill = tcg_constant_vec(TCG_TYPE_V128, esz, 0);
+        }
+        if (q) {
+            vec_gen_op3(INDEX_op_x86_punpckh_vec, esz, t, v, fill);
+        }
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, esz, v, v, fill);
+        if (sign) {
+            tcg_temp_free_vec(fill);
+        }
+        esz++;
+        if (q) {
+            tcg_gen_add_vec(esz, v, v, t);
+        }
+        bytes = 16;
+    }
+
+    /* Only the low half of the active bytes contributes to the next step. */
+    while (bytes > (1u << esz)) {
+        bytes >>= 1;
+        vec_gen_3(INDEX_op_x86_psrldq_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(t), tcgv_vec_arg(v), bytes);
+        fn(esz, v, v, t);
+    }
+
+    /* Even signed reductions zero-extend lane 0 into Dd. */
+    if (esz < MO_64) {
+        TCGv_vec mask = tcg_constant_vec(TCG_TYPE_V128, MO_64,
+                                         MAKE_64BIT_MASK(0, 8 << esz));
+        tcg_gen_and_vec(MO_64, v, v, mask);
+    }
+    tcg_gen_stl_vec(v, tcg_env, rd, TCG_TYPE_V64);
+    tcg_temp_free_vec(t);
+    tcg_temp_free_vec(v);
+}
+
 void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q)
 {
     TCGType type = q ? TCG_TYPE_V128 : TCG_TYPE_V64;
