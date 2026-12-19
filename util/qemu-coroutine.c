@@ -117,7 +117,7 @@ static Coroutine *coroutine_pool_get_local(void)
     CoroutinePoolBatch *batch = QSLIST_FIRST(local_pool);
     Coroutine *co;
 
-    if (unlikely(!batch)) {
+    if (unlikely(!batch || !batch->size)) {
         return NULL;
     }
 
@@ -125,9 +125,14 @@ static Coroutine *coroutine_pool_get_local(void)
     QSLIST_REMOVE_HEAD(&batch->list, pool_next);
     batch->size--;
 
-    if (batch->size == 0) {
+    /*
+     * Keep the last empty batch for the next put. A thread repeatedly
+     * running one coroutine would otherwise free and allocate it each time.
+     * Never hide a second batch behind an empty one.
+     */
+    if (batch->size == 0 && QSLIST_NEXT(batch, next)) {
         QSLIST_REMOVE_HEAD(local_pool, next);
-        coroutine_pool_batch_delete(batch);
+        g_free(batch);
     }
     return co;
 }
@@ -148,6 +153,13 @@ static void coroutine_pool_refill_local(void)
     }
 
     if (batch) {
+        CoroutinePoolBatch *empty = QSLIST_FIRST(local_pool);
+
+        if (empty) {
+            assert(!empty->size && !QSLIST_NEXT(empty, next));
+            QSLIST_REMOVE_HEAD(local_pool, next);
+            g_free(empty);
+        }
         QSLIST_INSERT_HEAD(local_pool, batch, next);
         local_pool_cleanup_init_once();
     }
