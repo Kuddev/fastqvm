@@ -11345,6 +11345,16 @@ static void shift_reg_imm(TCGv_i64 dst, TCGv_i64 src, int sf,
 
     if (shift_i == 0) {
         tcg_gen_mov_i64(dst, src);
+    } else if (a64_ir_opt && !sf && shift_type != A64_SHIFT_TYPE_ROR) {
+        /* Shifted W operands feed only the low word of the arithmetic
+         * result and flags. Select bits [31:shift_i] for right shifts. */
+        if (shift_type == A64_SHIFT_TYPE_LSL) {
+            tcg_gen_shli_i64(dst, src, shift_i);
+        } else if (shift_type == A64_SHIFT_TYPE_LSR) {
+            tcg_gen_extract_i64(dst, src, shift_i, 32 - shift_i);
+        } else {
+            tcg_gen_sextract_i64(dst, src, shift_i, 32 - shift_i);
+        }
     } else {
         shift_reg(dst, src, sf, shift_type, tcg_constant_i64(shift_i));
     }
@@ -11858,16 +11868,6 @@ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
 TRANS_FEAT(XPACI, aa64_pauth, do_xpac, a->rd, gen_helper_xpaci)
 TRANS_FEAT(XPACD, aa64_pauth, do_xpac, a->rd, gen_helper_xpacd)
 
-/*
- * The final W write or flag calculation truncates the result. Only a
- * nonzero LSR can shift high bits into the low word, since ASR extends
- * its own sign bit and ROR uses an i32 rotate.
- */
-static bool a64_shift_input_wide(bool sf, int st, int sa)
-{
-    return sf || (a64_ir_opt && (!sa || st != A64_SHIFT_TYPE_LSR));
-}
-
 static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
                          ArithTwoOp *fn, ArithTwoOp *inv_fn, bool setflags)
 {
@@ -11877,7 +11877,7 @@ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
         return false;
     }
 
-    tcg_rm = read_cpu_reg(s, a->rm, a64_shift_input_wide(a->sf, a->st, a->sa));
+    tcg_rm = read_cpu_reg(s, a->rm, a->sf || a64_ir_opt);
     if (a->sa) {
         shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
     }
@@ -11984,8 +11984,8 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
     } else {
         tcg_rn = read_cpu_reg(s, a->rn, a->sf || setflags);
     }
-    tcg_rm = read_cpu_reg(s, a->rm, (setflags && !a->sa) ||
-                          a64_shift_input_wide(a->sf, a->st, a->sa));
+    tcg_rm = read_cpu_reg(s, a->rm, a->sf || a64_ir_opt ||
+                          (setflags && !a->sa));
 
     shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
 
