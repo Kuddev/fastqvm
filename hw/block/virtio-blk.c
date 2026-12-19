@@ -300,8 +300,14 @@ static void virtio_blk_submit_multireq(VirtIOBlock *s, MultiReqBuffer *mrb)
 
     max_transfer = blk_get_max_transfer(mrb->reqs[0]->dev->blk);
 
-    qsort(mrb->reqs, mrb->num_reqs, sizeof(*mrb->reqs),
-          &multireq_compare);
+    /* Keep the original sort for ties as well as out-of-order requests. */
+    for (i = 1; i < mrb->num_reqs; i++) {
+        if (mrb->reqs[i - 1]->sector_num >= mrb->reqs[i]->sector_num) {
+            qsort(mrb->reqs, mrb->num_reqs, sizeof(*mrb->reqs),
+                  &multireq_compare);
+            break;
+        }
+    }
 
     for (i = 0; i < mrb->num_reqs; i++) {
         VirtIOBlockReq *req = mrb->reqs[i];
