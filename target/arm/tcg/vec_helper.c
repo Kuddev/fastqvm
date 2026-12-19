@@ -3058,13 +3058,93 @@ DO_VRINT_RMODE(gvec_vrint_rm_s, helper_rints, uint32_t)
 #undef DO_VRINT_RMODE
 
 #ifdef TARGET_AARCH64
+#ifdef HAVE_A64_NEON
+static inline HostVector tblx_neon(CPUARMState *env, unsigned rn,
+                                   unsigned len, HostVector idx,
+                                   HostVector dest, bool tbx)
+{
+    /* Z registers have a larger stride than the 16-byte table chunks. */
+    uint8x16x4_t t;
+
+    t.val[0] = vld1q_u8((const uint8_t *)aa64_vfp_qreg(env, rn));
+    if (len == 16) {
+        return tbx ? vqtbx1q_u8(dest, t.val[0], idx)
+                   : vqtbl1q_u8(t.val[0], idx);
+    }
+    t.val[1] = vld1q_u8((const uint8_t *)aa64_vfp_qreg(env, (rn + 1) & 31));
+    if (len == 32) {
+        uint8x16x2_t pair = { { t.val[0], t.val[1] } };
+
+        return tbx ? vqtbx2q_u8(dest, pair, idx) : vqtbl2q_u8(pair, idx);
+    }
+    t.val[2] = vld1q_u8((const uint8_t *)aa64_vfp_qreg(env, (rn + 2) & 31));
+    if (len == 48) {
+        uint8x16x3_t triple = { { t.val[0], t.val[1], t.val[2] } };
+
+        return tbx ? vqtbx3q_u8(dest, triple, idx) : vqtbl3q_u8(triple, idx);
+    }
+    t.val[3] = vld1q_u8((const uint8_t *)aa64_vfp_qreg(env, (rn + 3) & 31));
+    return tbx ? vqtbx4q_u8(dest, t, idx) : vqtbl4q_u8(t, idx);
+}
+#elif defined(HAVE_X86_SSE2)
+static HostVector __attribute__((target("ssse3")))
+tblx_ssse3(CPUARMState *env, unsigned rn, unsigned len, HostVector idx,
+           HostVector dest, bool tbx)
+{
+    __m128i result = _mm_setzero_si128();
+
+    for (unsigned offset = 0; offset < len; offset += 16) {
+        __m128i table = load_vec(aa64_vfp_qreg(env, rn), false);
+        /*
+         * Wrap subtraction maps this register to 0..15. Saturating
+         * addition preserves the low nibble there and sets bit 7 for
+         * every other index, including 128..255 and wrapped negatives.
+         */
+        __m128i local = _mm_sub_epi8(idx, _mm_set1_epi8(offset));
+        __m128i ctrl = _mm_adds_epu8(local, _mm_set1_epi8(0x70));
+
+        result = _mm_or_si128(result, _mm_shuffle_epi8(table, ctrl));
+        rn = (rn + 1) & 31;
+    }
+    if (tbx) {
+        __m128i excess = _mm_subs_epu8(idx, _mm_set1_epi8(len - 1));
+        __m128i valid = _mm_cmpeq_epi8(excess, _mm_setzero_si128());
+
+        result = _mm_or_si128(result, _mm_andnot_si128(valid, dest));
+    }
+    return result;
+}
+#endif
+
 void HELPER(simd_tblx)(void *vd, void *vm, CPUARMState *env, uint32_t desc)
 {
-    const uint8_t *indices = vm;
     size_t oprsz = simd_oprsz(desc);
     uint32_t rn = extract32(desc, SIMD_DATA_SHIFT, 5);
     bool is_tbx = extract32(desc, SIMD_DATA_SHIFT + 5, 1);
     uint32_t table_len = desc >> (SIMD_DATA_SHIFT + 6);
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+#ifdef HAVE_X86_SSE2
+    if (__builtin_cpu_supports("ssse3"))
+#endif
+    {
+        bool half = oprsz == 8;
+        HostVector idx = load_vec(vm, half);
+        HostVector dest = is_tbx ? load_vec(vd, half) : (HostVector){ 0 };
+        HostVector r;
+
+#ifdef HAVE_A64_NEON
+        r = tblx_neon(env, rn, table_len, idx, dest, is_tbx);
+#else
+        r = tblx_ssse3(env, rn, table_len, idx, dest, is_tbx);
+#endif
+        store_vec(vd, r, half);
+        clear_tail(vd, oprsz, simd_maxsz(desc));
+        return;
+    }
+#endif
+#ifndef HAVE_A64_NEON
+    const uint8_t *indices = vm;
     union {
         uint8_t b[16];
         uint64_t d[2];
@@ -3101,6 +3181,7 @@ void HELPER(simd_tblx)(void *vd, void *vm, CPUARMState *env, uint32_t desc)
 
     memcpy(vd, &result, 16);
     clear_tail(vd, oprsz, simd_maxsz(desc));
+#endif
 }
 #endif
 
@@ -3758,16 +3839,70 @@ DO_CLAMP(gvec_uclamp_h, uint16_t)
 DO_CLAMP(gvec_uclamp_s, uint32_t)
 DO_CLAMP(gvec_uclamp_d, uint64_t)
 
+#ifdef HAVE_X86_SSE2
+static void __attribute__((target("ssse3")))
+cnt_ssse3(void *vd, const void *vn, intptr_t size)
+{
+    const __m128i counts = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3,
+                                         1, 2, 2, 3, 2, 3, 3, 4);
+    const __m128i mask = _mm_set1_epi8(15);
+
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        __m128i v = load_vec(vn + i, half);
+        __m128i lo = _mm_and_si128(v, mask);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+
+        store_vec(vd + i, _mm_add_epi8(_mm_shuffle_epi8(counts, lo),
+                                       _mm_shuffle_epi8(counts, hi)), half);
+    }
+}
+
+static inline HostVector cnt_sse2(HostVector v)
+{
+    __m128i m1 = _mm_set1_epi8(0x55);
+    __m128i m2 = _mm_set1_epi8(0x33);
+
+    v = _mm_sub_epi8(v, _mm_and_si128(_mm_srli_epi16(v, 1), m1));
+    v = _mm_add_epi8(_mm_and_si128(v, m2),
+                     _mm_and_si128(_mm_srli_epi16(v, 2), m2));
+    return _mm_and_si128(_mm_add_epi8(v, _mm_srli_epi16(v, 4)),
+                         _mm_set1_epi8(15));
+}
+#endif
+
 /* Bit count in each 8-bit word. */
 void HELPER(gvec_cnt_b)(void *vd, void *vn, uint32_t desc)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
+    intptr_t size = simd_oprsz(desc);
+
+#ifdef HAVE_X86_SSE2
+    if (__builtin_cpu_supports("ssse3")) {
+        cnt_ssse3(vd, vn, size);
+        clear_tail(vd, size, simd_maxsz(desc));
+        return;
+    }
+#endif
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        HostVector v = load_vec(vn + i, half);
+
+#ifdef HAVE_A64_NEON
+        v = vcntq_u8(v);
+#else
+        v = cnt_sse2(v);
+#endif
+        store_vec(vd + i, v, half);
+    }
+#else
     uint8_t *d = vd, *n = vn;
 
-    for (i = 0; i < opr_sz; ++i) {
+    for (intptr_t i = 0; i < size; ++i) {
         d[i] = ctpop8(n[i]);
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+#endif
+    clear_tail(vd, size, simd_maxsz(desc));
 }
 
 /* Reverse bits in each 8 bit word */
