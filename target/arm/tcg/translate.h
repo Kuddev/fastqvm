@@ -108,6 +108,13 @@ typedef struct DisasContext {
         uint8_t rd;
         bool sf;
     } rbit;
+    /* Consecutive A64 base + immediate accesses in this TB. */
+    struct {
+        TCGArg *first, *last;
+        int offset, next_insn;
+        uint8_t rn, align;
+        bool store, enabled;
+    } ldst;
     bool aarch64;
     bool thumb;
     bool lse2;

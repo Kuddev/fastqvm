@@ -2411,18 +2411,106 @@ static void tcg_out_ldst_call(TCGContext *s, MemOp opc, bool store)
     tcg_out_branch(s, 1, dest);
 }
 
+#ifdef TCG_SHARED_LDST_POOL
+/* See a64_ldst_window. No private bits may reach an MMU helper. */
+#define X86_LDST_REVERSE (1u << 28)
+#define X86_LDST_REUSE   (1u << 29)
+#define X86_LDST_MORE    (1u << 30)
+#define X86_LDST_FP_PAIR (1u << 31)
+QEMU_BUILD_BUG_ON(((MO_SIZE | MO_SIGN | MO_BSWAP | MO_AMASK |
+                    MO_ATOM_MASK) << 5) > UINT16_MAX);
+
+/*
+ * An ASIMD pair is two device transactions even with LSE2. A single wide
+ * helper could change device alignment, watchpoint and second-fault FAR.
+ * Keep the second operand and address across the first call in the unused
+ * tail of the outgoing call area (also beyond Win64 shadow space).
+ */
+static void tcg_out_fp_pair_slow(TCGContext *s, const TCGLabelQemuLdst *l)
+{
+    enum { DATA = TCG_STATIC_CALL_ARGS_SIZE - 16, ADDR = DATA + 8 };
+    TCGLabelQemuLdst elem = *l;
+    MemOp pair = get_memop(l->oi);
+    MemOp size = (pair & MO_SIZE) - 1;
+    MemOp atom = pair & MO_ATOM_MASK;
+    MemOp mop = size | (atom == MO_ATOM_WITHIN16_PAIR ? MO_ATOM_WITHIN16 :
+                         atom == MO_ATOM_NONE ? MO_ATOM_NONE : MO_ATOM_IFALIGN);
+
+    QEMU_BUILD_BUG_ON(DATA < TCG_TARGET_CALL_STACK_OFFSET + 8);
+    tcg_debug_assert(size == MO_32 || size == MO_64);
+    elem.oi = make_memop_idx(mop, get_mmuidx(l->oi));
+    elem.type = TCG_TYPE_I64;
+    elem.datahi_reg = -1;
+    tcg_out_st(s, TCG_TYPE_I64, l->addr_reg, TCG_REG_RSP, ADDR);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_RSP, DATA);
+    } else {
+        tcg_out_st(s, TCG_TYPE_I64,
+                   size == MO_32 ? l->datalo_reg : l->datahi_reg,
+                   TCG_REG_RSP, DATA);
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+
+    /* Both helper return addresses identify the original guest insn. */
+    elem.addr_reg = TCG_REG_R10;
+    tcg_out_ld(s, TCG_TYPE_I64, elem.addr_reg, TCG_REG_RSP, ADDR);
+    tcg_out_addi(s, elem.addr_reg, 1 << size);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHL | P_REXW, TCG_REG_RAX, 32);
+            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_R10, TCG_REG_RSP, DATA);
+            tgen_arithr(s, ARITH_OR | P_REXW, TCG_REG_RAX, TCG_REG_R10);
+            tcg_out_mov(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RAX);
+        } else {
+            tcg_out_mov(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_RAX);
+            tcg_out_ld(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RSP, DATA);
+        }
+    } else {
+        elem.datalo_reg = TCG_REG_R11;
+        tcg_out_ld(s, TCG_TYPE_I64, elem.datalo_reg, TCG_REG_RSP, DATA);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHR | P_REXW, elem.datalo_reg, 32);
+        }
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+}
+#endif
+
 /*
  * Generate code for the slow path for a load at the end of block
  */
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
+#ifdef TCG_SHARED_LDST_POOL
+    bool more = l->oi & X86_LDST_MORE;
+    l->oi &= ~X86_LDST_MORE;
+#endif
     MemOp opc = get_memop(l->oi);
 
     tcg_out_qemu_ldst_resolve(s, l);
-    tcg_out_ld_helper_args(s, l, &ldst_helper_param);
-    tcg_out_ldst_call(s, opc, false);
-    tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, opc, false);
+        tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+    }
 
+#ifdef TCG_SHARED_LDST_POOL
+    if (more) {
+        /* No addend survives a helper. Zero is always a safe miss. */
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_L0, 0);
+    }
+#endif
     tcg_out_jmp(s, l->raddr);
     return true;
 }
@@ -2432,12 +2520,30 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
  */
 static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
+#ifdef TCG_SHARED_LDST_POOL
+    bool more = l->oi & X86_LDST_MORE;
+    l->oi &= ~X86_LDST_MORE;
+#endif
     MemOp opc = get_memop(l->oi);
 
     tcg_out_qemu_ldst_resolve(s, l);
-    tcg_out_st_helper_args(s, l, &ldst_helper_param);
-    tcg_out_ldst_call(s, opc, true);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_st_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, opc, true);
+    }
 
+#ifdef TCG_SHARED_LDST_POOL
+    if (more) {
+        /* A helper can resize the table. Never probe the old entry. */
+        static const CPUTLBEntry miss = { .addr_write = UINTPTR_MAX };
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_L0, (uintptr_t)&miss);
+    }
+#endif
     tcg_out_jmp(s, l->raddr);
     return true;
 }
@@ -2772,7 +2878,7 @@ static bool sinapis_out_shadow_access(TCGContext *s, TCGLabelQemuLdst *l,
 /* Both the normal fast path and a shadow miss use the same alignment,
  * page-crossing and permission checks. Leave the entry in L0 on a hit. */
 static void tcg_out_tlb_cmp(TCGContext *s, TCGLabelQemuLdst *l, unsigned align,
-                            bool shadow_miss)
+                            bool shadow_miss, bool bare_page)
 {
     MemOpIdx oi = l->oi;
     TCGReg addr = l->addr_reg;
@@ -2784,7 +2890,7 @@ static void tcg_out_tlb_cmp(TCGContext *s, TCGLabelQemuLdst *l, unsigned align,
     TCGType ttype = TCG_TYPE_I32;
     int trexw = 0;
     unsigned mem_index = get_mmuidx(oi);
-    unsigned s_mask = (1 << s_bits) - 1;
+    unsigned s_mask = bare_page ? 0 : (1 << s_bits) - 1;
     int fast_ofs = tlb_mask_table_ofs(s, mem_index);
 
     if (TCG_TARGET_REG_BITS == 64) {
@@ -2833,7 +2939,7 @@ static void tcg_out_qemu_ldst_resolve(TCGContext *s, TCGLabelQemuLdst *l)
         if (l->fault_site) {
             sinapis_out_fault_recheck(s, l, helper);
         }
-        tcg_out_tlb_cmp(s, l, l->shadow_align, !l->fault_site);
+        tcg_out_tlb_cmp(s, l, l->shadow_align, !l->fault_site, false);
         tcg_out_jxx(s, JCC_JNE, helper, true);
         tcg_out_tlb_addend(s);
         /* Rejoin before the single original memory operation. The helper
@@ -2848,6 +2954,87 @@ static void tcg_out_qemu_ldst_resolve(TCGContext *s, TCGLabelQemuLdst *l)
     }
 #endif
 }
+
+#ifdef TCG_SHARED_LDST_POOL
+static void tcg_out_window_miss(TCGContext *s, TCGLabelQemuLdst *l,
+                                unsigned slot, int jcc)
+{
+    tcg_out_opc(s, OPC_JCC_long + jcc, 0, 0, 0);
+    l->label_ptr[slot] = s->code_ptr;
+    s->code_ptr += 4;
+}
+
+/*
+ * The qemu_ld/st L constraint excludes L0/L1 from all inputs. The call
+ * clobber has already freed them, except for possible load outputs. Pin
+ * only the scratch registers used by this window, up to the last member.
+ * Every member retains its own address, call clobber and fault return PC.
+ */
+static bool tcg_out_ldst_window(TCGContext *s, HostAddress *h,
+                                TCGLabelQemuLdst *l, MemOpIdx oi)
+{
+    const TCGReg entry = TCG_REG_L0, scratch = TCG_REG_L1;
+    TCGRegSet regs = l->is_ld ? 1u << entry : SOFTMMU_RESERVE_REGS;
+    TCGReg addr = l->addr_reg;
+    bool more = oi & X86_LDST_MORE;
+
+    if (oi & X86_LDST_REUSE) {
+        if ((s->reserved_regs & regs) != regs) {
+            return false;   /* The producer could not reserve its output. */
+        }
+        if (l->is_ld) {
+            tcg_out_modrm(s, OPC_TESTL | P_REXW, entry, entry);
+            tcg_out_window_miss(s, l, 0, JCC_JE);
+        } else {
+            /*
+             * Only the owner can replace the entry, but a remote dirty
+             * reset can set NOTDIRTY between any two guest stores.
+             */
+            tcg_out_modrm_offset(s, OPC_GRP3_Ev | P_DATA16, EXT3_TESTi,
+                                 entry, offsetof(CPUTLBEntry, addr_write));
+            tcg_out16(s, TARGET_PAGE_SIZE - 1);
+            tcg_out_window_miss(s, l, 0, JCC_JNE);
+            h->index = scratch;
+        }
+        if (!more) {
+            s->reserved_regs &= ~regs;
+        }
+    } else {
+        unsigned span = extract32(oi, 16, 12);
+        unsigned align = h->aa.align;
+        unsigned size = memop_size(get_memop(oi));
+
+        if (!more || s->reg_to_temp[entry] ||
+            (!l->is_ld && s->reg_to_temp[scratch])) {
+            return false;
+        }
+        tcg_debug_assert(span >= size && span <= TARGET_PAGE_SIZE);
+        s->reserved_regs |= regs;
+        tcg_out_tlb_cmp(s, l, 0, false, true);
+        tcg_out_window_miss(s, l, 0, JCC_JNE);
+
+        /* XOR with the bare tag yields the page offset. Rotate any bad
+         * alignment bits to the top for a single unsigned range test. */
+        tgen_arithr(s, ARITH_XOR, scratch, addr);
+        if (oi & X86_LDST_REVERSE) {
+            tgen_arithi(s, ARITH_SUB, scratch, span - size, 0);
+        }
+        if (align) {
+            tcg_out_shifti(s, SHIFT_ROR, scratch, align);
+        }
+        tgen_arithi(s, ARITH_CMP, scratch,
+                    (TARGET_PAGE_SIZE - span) >> align, 0);
+        tcg_out_window_miss(s, l, 1, JCC_JA);
+        h->index = l->is_ld ? entry : scratch;
+        tcg_out_ld(s, TCG_TYPE_PTR, h->index, entry,
+                   offsetof(CPUTLBEntry, addend));
+    }
+    if (more) {
+        l->oi |= X86_LDST_MORE;
+    }
+    return true;
+}
+#endif
 
 static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
                                            TCGReg addr, MemOpIdx oi, bool is_ld)
@@ -2864,13 +3051,29 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     ldst->is_ld = is_ld;
     ldst->oi = oi;
     ldst->addr_reg = addr;
+#ifdef TCG_SHARED_LDST_POOL
+    if (oi & (X86_LDST_MORE | X86_LDST_REUSE)) {
+        ldst->oi &= UINT16_MAX | X86_LDST_FP_PAIR;
+    }
+    if ((oi & (X86_LDST_FP_PAIR | X86_LDST_MORE)) &&
+        (opc & MO_ATOM_MASK) == MO_ATOM_WITHIN16_PAIR) {
+        /* Match the element alignment assumed by a64_ldst_window. */
+        h->aa.align = s_bits - 1;
+    }
+#endif
 #if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
     if (!(opc & MO_BSWAP) && s_bits <= MO_128 && h->aa.align <= s_bits &&
         sinapis_out_shadow_access(s, ldst, h->aa.align, 1u << s_bits)) {
         return ldst;
     }
 #endif
-    tcg_out_tlb_cmp(s, ldst, h->aa.align, false);
+#ifdef TCG_SHARED_LDST_POOL
+    if ((oi & (X86_LDST_REUSE | X86_LDST_MORE)) &&
+        tcg_out_ldst_window(s, h, ldst, oi)) {
+        return ldst;
+    }
+#endif
+    tcg_out_tlb_cmp(s, ldst, h->aa.align, false, false);
     tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
     ldst->label_ptr[0] = s->code_ptr;
     s->code_ptr += 4;
@@ -2878,9 +3081,27 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     return ldst;
 }
 
+/*
+ * R13 as SIB base requires a displacement even at offset zero. With
+ * scale one the addend can be the base instead. Keep the original VA
+ * for the dynamic VMOVDQA alignment test on Intel hosts.
+ */
+static inline TCGReg tcg_ldst_short_sib(HostAddress *h)
+{
+    TCGReg addr = h->base;
+
+    if (TCG_TARGET_REG_BITS == 64 && addr == TCG_REG_R13 &&
+        h->index >= 0 && h->ofs == 0) {
+        h->base = h->index;
+        h->index = addr;
+    }
+    return addr;
+}
+
 static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, TCGType type, MemOp memop)
 {
+    TCGReg addr = tcg_ldst_short_sib(&h);
     bool use_movbe = false;
     int rexw = (type == TCG_TYPE_I32 ? 0 : P_REXW);
     int movop = OPC_MOVL_GvEv;
@@ -3018,7 +3239,7 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
             TCGLabel *l2 = gen_new_label();
             int jcc;
 
-            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, h.base, 15, true, false);
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
             tcg_out_jxx(s, jcc, l1, true);
 
             tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_VxWx + h.seg,
@@ -3087,6 +3308,7 @@ static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
 static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, MemOp memop)
 {
+    TCGReg addr = tcg_ldst_short_sib(&h);
     bool use_movbe = false;
     int movop = OPC_MOVL_EvGv;
 
@@ -3173,7 +3395,7 @@ static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
             TCGLabel *l2 = gen_new_label();
             int jcc;
 
-            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, h.base, 15, true, false);
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
             tcg_out_jxx(s, jcc, l1, true);
 
             tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_WxVx + h.seg,
@@ -5961,7 +6183,10 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
 static void tcg_out_tb_start(TCGContext *s)
 {
-    /* nothing to do */
+#ifdef TCG_SHARED_LDST_POOL
+    /* Code buffer overflow can abandon a window during register allocation. */
+    s->reserved_regs &= ~SOFTMMU_RESERVE_REGS;
+#endif
 }
 
 static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
