@@ -986,10 +986,10 @@ void HELPER(gexit)(CPUARMState *env)
     return;
 }
 
-void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+static inline QEMU_ALWAYS_INLINE void dc_zva_block(CPUARMState *env,
+                                                  uint64_t vaddr_in,
+                                                  int blocklen, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
-
     /*
      * Implement DC ZVA, which zeroes a fixed-length block of memory.
      * Note that we do not implement the (architecturally mandated)
@@ -997,7 +997,6 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
      * (which matches the usual QEMU behaviour of not implementing either
      * alignment faults or any memory attribute handling).
      */
-    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
     uint64_t vaddr = vaddr_in & ~(blocklen - 1);
     int mmu_idx = arm_env_mmu_index(env);
     void *mem;
@@ -1030,6 +1029,19 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
     }
 
     memset(mem, 0, blocklen);
+}
+
+void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+{
+    uintptr_t ra = GETPC();
+    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
+
+    /* Specialize alignment and RAM stores for a 64-byte cache line. */
+    if (likely(blocklen == 64)) {
+        dc_zva_block(env, vaddr_in, 64, ra);
+    } else {
+        dc_zva_block(env, vaddr_in, blocklen, ra);
+    }
 }
 
 void HELPER(unaligned_access)(CPUARMState *env, uint64_t addr,
