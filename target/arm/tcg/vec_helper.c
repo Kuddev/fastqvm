@@ -602,8 +602,9 @@ do_sqdmulh(void *vd, void *vn, void *vm, void *va, uint32_t *vq,
                        acc, sub, round, simd);
         return;
     }
-    size = simd_oprsz(desc);
-    if (vq && size == 8) {
+    /* OPRSZ is either 0 for a short operation or 2 for MAXSZ == 8. */
+    if (vq && (extract32(desc, 0, SIMD_DATA_SHIFT) == (2 << SIMD_OPRSZ_SHIFT) ||
+               extract32(desc, SIMD_OPRSZ_SHIFT, SIMD_OPRSZ_BITS) == 0)) {
         if (bits == 32) {
             int32_t *d = vd, *n = vn, *m = vm;
             int32_t mm = indexed ? m[H4(idx)] : 0;
@@ -620,6 +621,7 @@ do_sqdmulh(void *vd, void *vn, void *vm, void *va, uint32_t *vq,
         clear_tail(vd, 8, simd_maxsz(desc));
         return;
     }
+    size = simd_oprsz(desc);
     sqdmulh_blocks(vd, vn, vm, va, vq, size, bits, idx, indexed,
                    acc, sub, round, simd);
 #else
