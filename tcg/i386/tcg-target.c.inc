@@ -2411,6 +2411,72 @@ static void tcg_out_ldst_call(TCGContext *s, MemOp opc, bool store)
     tcg_out_branch(s, 1, dest);
 }
 
+#ifdef TCG_SHARED_LDST_POOL
+/* Private annotations on direct qemu_ld/st ops, never passed to helpers. */
+#define X86_LDST_FP_PAIR (1u << 31)
+
+/*
+ * An ASIMD pair is two device transactions even with LSE2. A single wide
+ * helper could change device alignment, watchpoint and second-fault FAR.
+ * Keep the second operand and address across the first call in the unused
+ * tail of the outgoing call area (also beyond Win64 shadow space).
+ */
+static void tcg_out_fp_pair_slow(TCGContext *s, const TCGLabelQemuLdst *l)
+{
+    enum { DATA = TCG_STATIC_CALL_ARGS_SIZE - 16, ADDR = DATA + 8 };
+    TCGLabelQemuLdst elem = *l;
+    MemOp pair = get_memop(l->oi);
+    MemOp size = (pair & MO_SIZE) - 1;
+    MemOp atom = pair & MO_ATOM_MASK;
+    MemOp mop = size | (atom == MO_ATOM_WITHIN16_PAIR ? MO_ATOM_WITHIN16 :
+                         atom == MO_ATOM_NONE ? MO_ATOM_NONE : MO_ATOM_IFALIGN);
+
+    QEMU_BUILD_BUG_ON(DATA < TCG_TARGET_CALL_STACK_OFFSET + 8);
+    tcg_debug_assert(size == MO_32 || size == MO_64);
+    elem.oi = make_memop_idx(mop, get_mmuidx(l->oi));
+    elem.type = TCG_TYPE_I64;
+    elem.datahi_reg = -1;
+    tcg_out_st(s, TCG_TYPE_I64, l->addr_reg, TCG_REG_RSP, ADDR);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_RSP, DATA);
+    } else {
+        tcg_out_st(s, TCG_TYPE_I64,
+                   size == MO_32 ? l->datalo_reg : l->datahi_reg,
+                   TCG_REG_RSP, DATA);
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+
+    /* Both helper return addresses identify the original guest insn. */
+    elem.addr_reg = TCG_REG_R10;
+    tcg_out_ld(s, TCG_TYPE_I64, elem.addr_reg, TCG_REG_RSP, ADDR);
+    tcg_out_addi(s, elem.addr_reg, 1 << size);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHL | P_REXW, TCG_REG_RAX, 32);
+            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_R10, TCG_REG_RSP, DATA);
+            tgen_arithr(s, ARITH_OR | P_REXW, TCG_REG_RAX, TCG_REG_R10);
+            tcg_out_mov(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RAX);
+        } else {
+            tcg_out_mov(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_RAX);
+            tcg_out_ld(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RSP, DATA);
+        }
+    } else {
+        elem.datalo_reg = TCG_REG_R11;
+        tcg_out_ld(s, TCG_TYPE_I64, elem.datalo_reg, TCG_REG_RSP, DATA);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHR | P_REXW, elem.datalo_reg, 32);
+        }
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+}
+#endif
+
 /*
  * Generate code for the slow path for a load at the end of block
  */
@@ -2419,9 +2485,16 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     MemOp opc = get_memop(l->oi);
 
     tcg_out_qemu_ldst_resolve(s, l);
-    tcg_out_ld_helper_args(s, l, &ldst_helper_param);
-    tcg_out_ldst_call(s, opc, false);
-    tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, opc, false);
+        tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+    }
 
     tcg_out_jmp(s, l->raddr);
     return true;
@@ -2435,8 +2508,15 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     MemOp opc = get_memop(l->oi);
 
     tcg_out_qemu_ldst_resolve(s, l);
-    tcg_out_st_helper_args(s, l, &ldst_helper_param);
-    tcg_out_ldst_call(s, opc, true);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_st_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, opc, true);
+    }
 
     tcg_out_jmp(s, l->raddr);
     return true;
@@ -2864,6 +2944,13 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     ldst->is_ld = is_ld;
     ldst->oi = oi;
     ldst->addr_reg = addr;
+#ifdef TCG_SHARED_LDST_POOL
+    if ((oi & X86_LDST_FP_PAIR) &&
+        (opc & MO_ATOM_MASK) == MO_ATOM_WITHIN16_PAIR) {
+        /* Only pack naturally aligned elements on the direct path. */
+        h->aa.align = s_bits - 1;
+    }
+#endif
 #if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
     if (!(opc & MO_BSWAP) && s_bits <= MO_128 && h->aa.align <= s_bits &&
         sinapis_out_shadow_access(s, ldst, h->aa.align, 1u << s_bits)) {
