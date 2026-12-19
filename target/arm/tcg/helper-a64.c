@@ -713,7 +713,8 @@ static void cpsr_write_from_spsr_elx(CPUARMState *env,
     cpsr_write(env, val, mask, CPSRWriteRaw);
 }
 
-void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+G_GNUC_NO_INLINE
+static void exception_return_slow(CPUARMState *env, uint64_t new_pc)
 {
     ARMCPU *cpu = env_archcpu(env);
     int cur_el = arm_current_el(env);
@@ -889,6 +890,62 @@ illegal_return:
     helper_rebuild_hflags_a64(env, cur_el);
     qemu_log_mask(LOG_GUEST_ERROR, "Illegal exception return at EL%d: "
                   "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
+}
+
+void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+    uint32_t spsr = env->banked_spsr[aarch64_banked_spsr_index(1)];
+    uint32_t mode = spsr & (PSTATE_M | PSTATE_nRW | PSTATE_IL);
+    int new_el, tbii;
+
+    /*
+     * With EL1 the highest EL, EL1 is A64 and HCR_EL2 is ineffective.
+     * Leave both guarded returns and GL0 changes (including the shared
+     * EL0 TLB flush) to the full path. Check before changing either SP.
+     */
+    if (unlikely(!is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 (env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                   BIT_ULL(ARM_FEATURE_EL2) |
+                                   BIT_ULL(ARM_FEATURE_EL3))) ||
+                 arm_current_el(env) != 1 ||
+                 (mode != PSTATE_MODE_EL0t && mode != PSTATE_MODE_EL1t &&
+                  mode != PSTATE_MODE_EL1h) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 cpu_isar_feature(aa64_rme, cpu) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 /* MDSCR_EL1.{SS,KDE,MDE} */
+                 (env->cp15.mdscr_el1 & (BIT(0) | BIT(13) | BIT(15))) ||
+                 cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
+                 !QTAILQ_EMPTY(&cs->watchpoints) ||
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR) ||
+                 !QLIST_EMPTY(&cpu->pre_el_change_hooks) ||
+                 !QLIST_EMPTY(&cpu->el_change_hooks))) {
+        exception_return_slow(env, new_pc);
+        return;
+    }
+
+    new_el = mode >> 2;
+    env->sp_el[env->pstate & PSTATE_SP] = env->xregs[31];
+    arm_clear_exclusive(env);
+    pstate_write(env, spsr & aarch64_pstate_valid_mask(&cpu->isar));
+    /* As in the full path, clear SS after populating the NZCV cache. */
+    env->pstate &= ~PSTATE_SS;
+    env->xregs[31] = env->sp_el[mode & PSTATE_SP];
+    helper_rebuild_hflags_a64(env, new_el);
+
+    /* Both targets use the two-range EL1 translation regime. */
+    tbii = EX_TBFLAG_A64(env->hflags, TBII);
+    if ((tbii >> extract64(new_pc, 55, 1)) & 1) {
+        new_pc = sextract64(new_pc, 0, 56);
+    }
+    env->pc = new_pc;
 }
 
 void HELPER(gexit)(CPUARMState *env)
