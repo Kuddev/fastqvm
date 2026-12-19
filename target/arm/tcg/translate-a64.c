@@ -398,26 +398,6 @@ static MemOp check_ordered_align(DisasContext *s, int rn, int imm,
     return finalize_memop(s, mop);
 }
 
-typedef struct DisasCompare64 {
-    TCGCond cond;
-    TCGv_i64 value;
-} DisasCompare64;
-
-static void a64_test_cc(DisasCompare64 *c64, int cc)
-{
-    DisasCompare c32;
-
-    arm_test_cc(&c32, cc);
-
-    /*
-     * Sign-extend the 32-bit value so that the GE/LT comparisons work
-     * properly.  The NE/EQ comparisons are also fine with this choice.
-      */
-    c64->cond = c32.cond;
-    c64->value = tcg_temp_new_i64();
-    tcg_gen_ext_i32_i64(c64->value, c32.value);
-}
-
 static void gen_rebuild_hflags(DisasContext *s)
 {
     gen_helper_rebuild_hflags_a64(tcg_env, tcg_constant_i32(s->current_el));
@@ -1072,6 +1052,7 @@ static inline bool use_goto_tb(DisasContext *s, uint64_t dest)
 
 static void gen_goto_tb(DisasContext *s, int n, int64_t diff)
 {
+    tcg_debug_assert(s->nzcv.kind == A64_NZCV_NONE);
     if (use_goto_tb(s, s->pc_curr + diff)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
@@ -1230,6 +1211,18 @@ static void clear_vec_high(DisasContext *s, bool is_q, int rd)
     unsigned ofs = fp_reg_offset(s, rd, MO_64);
     unsigned vsz = vec_full_reg_size(s);
 
+#ifdef SINAPIS_X64_NEON
+    /* Keep long SVE tails within gvec's four-store inline limit. Leave
+     * the first 16 bytes for the normal D/Q handling below. */
+    if (vsz >= 128 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        while (vsz > 16) {
+            unsigned chunk = MIN(vsz - 16, 128u);
+
+            vsz -= chunk;
+            tcg_gen_gvec_dup_imm(MO_64, ofs + vsz, chunk, chunk, 0);
+        }
+    }
+#endif
     /* Nop move, with side effect of clearing the tail. */
     tcg_gen_gvec_mov(MO_64, ofs, ofs, is_q ? 16 : 8, vsz);
 }
@@ -1538,8 +1531,7 @@ static inline void gen_set_NZ64(TCGv_i64 result)
     tcg_gen_or_i32(cpu_ZF, cpu_ZF, cpu_NF);
 }
 
-/* Set NZCV as for a logical operation: NZ as per result, CV cleared. */
-static inline void gen_logic_CC(int sf, TCGv_i64 result)
+static void gen_set_NZ(bool sf, TCGv_i64 result)
 {
     if (sf) {
         gen_set_NZ64(result);
@@ -1547,6 +1539,12 @@ static inline void gen_logic_CC(int sf, TCGv_i64 result)
         tcg_gen_extrl_i64_i32(cpu_ZF, result);
         tcg_gen_mov_i32(cpu_NF, cpu_ZF);
     }
+}
+
+/* Set NZCV as for a logical operation: NZ as per result, CV cleared. */
+static inline void gen_logic_CC(int sf, TCGv_i64 result)
+{
+    gen_set_NZ(sf, result);
     tcg_gen_movi_i32(cpu_CF, 0);
     tcg_gen_movi_i32(cpu_VF, 0);
 }
@@ -1557,12 +1555,11 @@ typedef enum {
     A64_CARRY_KEEP_FLAGS,
 } A64CarryMode;
 
-static bool gen_addsub_cv(TCGv_i64 dst, TCGv_i64 a, TCGv_i64 b,
-                          bool wide, bool sub, A64CarryMode mode)
-{
 #ifdef TCG_TARGET_HAS_addsub_cv
-    bool with_carry = mode != A64_SET_FLAGS;
+static bool a64_use_addsub_cv(bool with_carry, TCGv_i64 b)
+{
     static __thread int enabled = -1, carry_enabled;
+
     if (unlikely(enabled < 0)) {
         const char *v = getenv("SINAPIS_TCG_ADDSUB_CV");
         enabled = !v || *v != '0';
@@ -1570,7 +1567,17 @@ static bool gen_addsub_cv(TCGv_i64 dst, TCGv_i64 a, TCGv_i64 b,
         carry_enabled = !v || *v != '0';
     }
     /* Leave compare against zero to constant folding. */
-    if (with_carry ? carry_enabled : enabled && b != tcg_constant_i64(0)) {
+    return with_carry ? carry_enabled : enabled && b != tcg_constant_i64(0);
+}
+#endif
+
+static bool gen_addsub_cv(TCGv_i64 dst, TCGv_i64 a, TCGv_i64 b,
+                          bool wide, bool sub, A64CarryMode mode)
+{
+#ifdef TCG_TARGET_HAS_addsub_cv
+    bool with_carry = mode != A64_SET_FLAGS;
+
+    if (a64_use_addsub_cv(with_carry, b)) {
         if (mode == A64_CARRY_KEEP_FLAGS) {
             /* ADC/SBC consume C without replacing the guest flags. Dead
              * outputs let the allocator forward the last limb's carry. */
@@ -1702,6 +1709,296 @@ static void gen_sub_CC(int sf, TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
     } else {
         gen_sub32_CC(dest, t0, t1);
     }
+}
+
+/*
+ * All inputs are TB temporaries or constants. Only compute a result when
+ * the instruction writes a GPR, a condition needs it, or NZCV escapes.
+ */
+static TCGv_i64 a64_nzcv_result(A64NZCV *f)
+{
+    bool sub = f->kind == A64_NZCV_SUB;
+
+    if (f->res) {
+        return f->res;
+    }
+    f->res = tcg_temp_new_i64();
+#ifdef TCG_TARGET_HAS_addsub_cv
+    if (f->kind != A64_NZCV_LOGIC && a64_use_addsub_cv(false, f->rhs)) {
+        /* Dead C/V outputs cost no SETcc in the x86 emitter. */
+        f->cf = tcg_temp_new_i32();
+        f->vf = tcg_temp_new_i32();
+        tcg_gen_addsub_cv(f->res, f->cf, f->vf, f->lhs, f->rhs,
+                          tcg_constant_i32(sub), f->sf, sub);
+        return f->res;
+    }
+#endif
+    if (f->kind == A64_NZCV_LOGIC) {
+        tcg_gen_and_i64(f->res, f->lhs, f->rhs);
+    } else if (sub) {
+        tcg_gen_sub_i64(f->res, f->lhs, f->rhs);
+    } else {
+        tcg_gen_add_i64(f->res, f->lhs, f->rhs);
+    }
+    if (!f->sf) {
+        tcg_gen_ext32u_i64(f->res, f->res);
+    }
+    return f->res;
+}
+
+static void a64_defer_nzcv(DisasContext *s, A64NZCVKind kind, bool sf,
+                           int rd, TCGv_i64 lhs, TCGv_i64 rhs)
+{
+    /* A full writer kills the previous pending flags without a flush. */
+    s->nzcv = (A64NZCV) { .kind = kind, .sf = sf, .lhs = lhs, .rhs = rhs };
+    if (rd != 31) {
+        tcg_gen_mov_i64(cpu_X[rd], a64_nzcv_result(&s->nzcv));
+    }
+}
+
+static TCGv_i32 a64_low32(TCGv_i64 v)
+{
+    TCGv_i32 t = tcg_temp_new_i32();
+
+    tcg_gen_extrl_i64_i32(t, v);
+    return t;
+}
+
+/* Set an i32 predicate at the width of the comparison. */
+static void a64_setcond(bool sf, TCGCond cond, TCGv_i32 dst,
+                        TCGv_i64 lhs, TCGv_i64 rhs)
+{
+    if (sf) {
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        tcg_gen_setcond_i64(cond, t, lhs, rhs);
+        tcg_gen_extrl_i64_i32(dst, t);
+    } else {
+        tcg_gen_setcond_i32(cond, dst, a64_low32(lhs), a64_low32(rhs));
+    }
+}
+
+/* Reuse a live arithmetic result on hosts without addsub_cv. */
+static void a64_flush_cv(const A64NZCV *f)
+{
+    TCGv_i64 x = tcg_temp_new_i64();
+    TCGv_i64 y = tcg_temp_new_i64();
+
+    tcg_gen_xor_i64(x, f->res, f->lhs);
+    tcg_gen_xor_i64(y, f->lhs, f->rhs);
+    if (f->kind == A64_NZCV_SUB) {
+        /* No borrow. Overflow requires opposite signs. */
+        a64_setcond(f->sf, TCG_COND_GEU, cpu_CF, f->lhs, f->rhs);
+        tcg_gen_and_i64(x, x, y);
+    } else {
+        /* Unsigned wrap. Overflow requires like signs. */
+        a64_setcond(f->sf, TCG_COND_LTU, cpu_CF, f->res, f->lhs);
+        tcg_gen_andc_i64(x, x, y);
+    }
+    if (f->sf) {
+        tcg_gen_extrh_i64_i32(cpu_VF, x);
+    } else {
+        tcg_gen_extrl_i64_i32(cpu_VF, x);
+    }
+}
+
+static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 failed, TCGv_i32 mask);
+
+static void a64_flush_nzcv(DisasContext *s)
+{
+    A64NZCV *f = &s->nzcv;
+
+    if (f->kind == A64_NZCV_NONE) {
+        return;
+    }
+    if (f->kind == A64_NZCV_LOGIC) {
+        gen_logic_CC(f->sf, a64_nzcv_result(f));
+    } else if (!f->res) {
+        /* CMP/CMN with no live result can use the original flag generator. */
+        if (f->kind == A64_NZCV_SUB) {
+            gen_sub_CC(f->sf, tcg_temp_new_i64(), f->lhs, f->rhs);
+        } else {
+            gen_add_CC(f->sf, tcg_temp_new_i64(), f->lhs, f->rhs);
+        }
+    } else {
+        gen_set_NZ(f->sf, f->res);
+        if (f->cf) {
+            tcg_gen_mov_i32(cpu_CF, f->cf);
+            tcg_gen_mov_i32(cpu_VF, f->vf);
+        } else {
+            a64_flush_cv(f);
+        }
+    }
+    if (f->failed) {
+        TCGv_i32 bit = tcg_temp_new_i32();
+
+        tcg_gen_neg_i32(bit, f->failed);
+        gen_ccmp_fallback(f->fallback, bit, f->failed);
+    }
+    f->kind = A64_NZCV_NONE;
+}
+
+/*
+ * Only these non-trapping integer classes can carry deferred flags through
+ * disas_a64. A rejected encoding is flushed before the fallback decoders.
+ * All other instructions (including helpers, memory, FP, carry users and
+ * partial flag writers) start with architectural flags.
+ */
+static bool a64_can_defer_nzcv(uint32_t insn)
+{
+    return (insn & 0x1f000000) == 0x10000000 || /* ADR/ADRP */
+           (insn & 0x1f800000) == 0x11000000 || /* ADD/SUB immediate */
+           (insn & 0x1f000000) == 0x12000000 || /* logical/move wide */
+           (insn & 0x1f800000) == 0x13000000 || /* bitfield */
+           (insn & 0x7fa00000) == 0x13800000 || /* EXTR, exclude AUT*SPPC */
+           (insn & 0x1e000000) == 0x0a000000 || /* logical/ADD/SUB register */
+           (insn & 0x7fe0f000) == 0x1ac02000 || /* variable shifts */
+           (insn & 0x7fe00000) == 0x1b000000 || /* MADD/MSUB */
+           (insn & 0x3fe00800) == 0x1a800000 || /* CSEL family */
+           (insn & 0x3fe00410) == 0x3a400000 || /* CCMP/CCMN */
+           (insn & 0xff000000) == 0x54000000;   /* B.cond / BC.cond */
+}
+
+typedef struct DisasCompare64 {
+    TCGCond cond;
+    TCGv_i64 lhs, rhs;
+} DisasCompare64;
+
+/*
+ * Return operands at the producer's width. For CCMP this is the arithmetic
+ * arm only. The caller must also account for the immediate fallback.
+ */
+static bool a64_compare_operands(DisasContext *s, DisasCompare64 *c, int cc)
+{
+    A64NZCV *f = &s->nzcv;
+
+    if (f->kind == A64_NZCV_NONE) {
+        return false;
+    }
+    if (cc >= 14) {
+        c->cond = TCG_COND_ALWAYS;
+        c->lhs = c->rhs = tcg_constant_i64(0);
+        return true;
+    }
+    if (f->kind == A64_NZCV_SUB && (cc < 4 || cc >= 8)) {
+        static const TCGCond sub_cond[14] = {
+            TCG_COND_EQ, TCG_COND_NE, TCG_COND_GEU, TCG_COND_LTU,
+            0, 0, 0, 0, /* MI/PL need the difference, VS/VC need V. */
+            TCG_COND_GTU, TCG_COND_LEU, TCG_COND_GE, TCG_COND_LT,
+            TCG_COND_GT, TCG_COND_LE,
+        };
+
+        c->cond = sub_cond[cc];
+        c->lhs = f->lhs;
+        c->rhs = f->rhs;
+        return true;
+    }
+    if (f->kind == A64_NZCV_LOGIC) {
+        /* C = V = 0. HI is false, GE is PL and GT tests a positive result. */
+        static const TCGCond logic_cond[14] = {
+            TCG_COND_EQ, TCG_COND_NE, TCG_COND_NEVER, TCG_COND_ALWAYS,
+            TCG_COND_LT, TCG_COND_GE, TCG_COND_NEVER, TCG_COND_ALWAYS,
+            TCG_COND_NEVER, TCG_COND_ALWAYS, TCG_COND_GE, TCG_COND_LT,
+            TCG_COND_GT, TCG_COND_LE,
+        };
+
+        if (cc < 2 && !f->res) {
+            c->cond = cc ? TCG_COND_TSTNE : TCG_COND_TSTEQ;
+            c->lhs = f->lhs;
+            c->rhs = f->rhs;
+            return true;
+        }
+        c->cond = logic_cond[cc];
+        if (c->cond == TCG_COND_NEVER || c->cond == TCG_COND_ALWAYS) {
+            c->lhs = c->rhs = tcg_constant_i64(0);
+            return true;
+        }
+    } else if (cc < 2) {
+        c->cond = cc ? TCG_COND_NE : TCG_COND_EQ;
+    } else if (cc == 4 || cc == 5) {
+        c->cond = cc == 4 ? TCG_COND_LT : TCG_COND_GE;
+    } else {
+        /* Overflow and the other ADD conditions use architectural C/V. */
+        a64_flush_nzcv(s);
+        return false;
+    }
+    c->lhs = a64_nzcv_result(f);
+    c->rhs = tcg_constant_i64(0);
+    return true;
+}
+
+/* Evaluate the condition on the four-bit CCMP immediate at translation time. */
+static bool a64_imm_cc(unsigned nzcv, int cc)
+{
+    bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+    bool test[] = { z, c, n, v, c && !z, n == v, n == v && !z };
+
+    return cc >= 14 || (test[cc >> 1] ^ (cc & 1));
+}
+
+/* Return -1 if the condition fails, 0 if it holds. */
+static TCGv_i32 a64_ccmp_mask(const A64NZCV *f, DisasCompare64 *cmp, int cc)
+{
+    TCGCond inv = tcg_invert_cond(cmp->cond);
+    TCGv_i32 mask;
+
+    if (f->sf) {
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        tcg_gen_negsetcond_i64(inv, t, cmp->lhs, cmp->rhs);
+        mask = a64_low32(t);
+    } else {
+        mask = tcg_temp_new_i32();
+        tcg_gen_negsetcond_i32(inv, mask, a64_low32(cmp->lhs),
+                               a64_low32(cmp->rhs));
+    }
+
+    /* Select the constant condition if the preceding CCMP failed. */
+    if (f->failed) {
+        if (a64_imm_cc(f->fallback, cc)) {
+            tcg_gen_andc_i32(mask, mask, f->failed);
+        } else {
+            tcg_gen_or_i32(mask, mask, f->failed);
+        }
+    }
+    return mask;
+}
+
+static TCGv_i64 a64_cmp_extend(TCGCond cond, TCGv_i64 v)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    if (is_signed_cond(cond)) {
+        tcg_gen_ext32s_i64(t, v);
+    } else {
+        tcg_gen_ext32u_i64(t, v);
+    }
+    return t;
+}
+
+static void a64_test_cc(DisasContext *s, DisasCompare64 *c, int cc)
+{
+    DisasCompare c32;
+
+    if (a64_compare_operands(s, c, cc)) {
+        if (s->nzcv.failed) {
+            TCGv_i32 mask = a64_ccmp_mask(&s->nzcv, c, cc);
+
+            c->cond = TCG_COND_EQ;
+            c->lhs = tcg_temp_new_i64();
+            c->rhs = tcg_constant_i64(0);
+            tcg_gen_extu_i32_i64(c->lhs, mask);
+        } else if (!s->nzcv.sf) {
+            c->lhs = a64_cmp_extend(c->cond, c->lhs);
+            c->rhs = a64_cmp_extend(c->cond, c->rhs);
+        }
+        return;
+    }
+    arm_test_cc(&c32, cc);
+    c->cond = c32.cond;
+    c->lhs = tcg_temp_new_i64();
+    c->rhs = tcg_constant_i64(0);
+    tcg_gen_ext_i32_i64(c->lhs, c32.value);
 }
 
 /* dest = T0 + T1 + CF; do not compute flags. */
@@ -2363,6 +2660,7 @@ static void sinapis_side_exit(DisasContext *s, DisasLabel l, int64_t diff)
 {
     int i = s->vphone_nside++;
 
+    tcg_debug_assert(s->nzcv.kind == A64_NZCV_NONE);
     s->vphone_side[i].l = l;
     s->vphone_side[i].pc_curr = s->pc_curr;
     s->vphone_side[i].diff = diff;
@@ -2511,7 +2809,26 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
     if (a->cond < 0x0e) {
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
-        arm_gen_test_cc(a->cond, match.label);
+        DisasCompare64 c;
+
+        /* A conditional compare must merge its flags on both exits. */
+        if (s->nzcv.kind != A64_NZCV_NONE && s->nzcv.failed) {
+            a64_flush_nzcv(s);
+        }
+        if (a64_compare_operands(s, &c, a->cond)) {
+            bool sf = s->nzcv.sf;
+
+            /* Both the fall-through and a queued side exit observe NZCV. */
+            a64_flush_nzcv(s);
+            if (sf) {
+                tcg_gen_brcond_i64(c.cond, c.lhs, c.rhs, match.label);
+            } else {
+                tcg_gen_brcond_i32(c.cond, a64_low32(c.lhs), a64_low32(c.rhs),
+                                   match.label);
+            }
+        } else {
+            arm_gen_test_cc(a->cond, match.label);
+        }
         if (sinapis_side_exit_ok(s, a->imm)) {
             sinapis_side_exit(s, match, a->imm);
             return true;
@@ -2521,6 +2838,7 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         gen_goto_tb(s, 1, a->imm);
     } else {
         /* 0xe and 0xf are both "always" conditions */
+        a64_flush_nzcv(s);
         gen_goto_tb(s, 0, a->imm);
     }
     return true;
@@ -5983,8 +6301,30 @@ static bool trans_ADRP(DisasContext *s, arg_ri *a)
  */
 TRANS(ADD_i, gen_rri, a, 1, 1, tcg_gen_add_i64)
 TRANS(SUB_i, gen_rri, a, 1, 1, tcg_gen_sub_i64)
-TRANS(ADDS_i, gen_rri, a, 0, 1, a->sf ? gen_add64_CC : gen_add32_CC)
-TRANS(SUBS_i, gen_rri, a, 0, 1, a->sf ? gen_sub64_CC : gen_sub32_CC)
+
+static void gen_addsub_flags(DisasContext *s, bool sub, bool sf, int rd,
+                             TCGv_i64 lhs, TCGv_i64 rhs)
+{
+    if (s->nzcv_fusion) {
+        a64_defer_nzcv(s, sub ? A64_NZCV_SUB : A64_NZCV_ADD, sf, rd, lhs, rhs);
+    } else if (sub) {
+        gen_sub_CC(sf, cpu_reg(s, rd), lhs, rhs);
+    } else {
+        gen_add_CC(sf, cpu_reg(s, rd), lhs, rhs);
+    }
+}
+
+static bool do_addsub_imm_flags(DisasContext *s, arg_rri_sf *a, bool sub)
+{
+    TCGv_i64 lhs = s->nzcv_fusion ? read_cpu_reg_sp(s, a->rn, true)
+                                  : cpu_reg_sp(s, a->rn);
+
+    gen_addsub_flags(s, sub, a->sf, a->rd, lhs, tcg_constant_i64(a->imm));
+    return true;
+}
+
+TRANS(ADDS_i, do_addsub_imm_flags, a, false)
+TRANS(SUBS_i, do_addsub_imm_flags, a, true)
 
 /*
  * Add/subtract (immediate, with tags)
@@ -6119,6 +6459,11 @@ static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
         imm &= 0xffffffffull;
     }
 
+    if (set_cc && s->nzcv_fusion) {
+        a64_defer_nzcv(s, A64_NZCV_LOGIC, a->sf, a->rd,
+                       read_cpu_reg(s, a->rn, true), tcg_constant_i64(imm));
+        return true;
+    }
     tcg_rd = set_cc ? cpu_reg(s, a->rd) : cpu_reg_sp(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
 
@@ -8155,11 +8500,56 @@ TRANS_FEAT(FMLSL_v, aa64_fhm, do_fmlal, a, true, false)
 TRANS_FEAT(FMLAL2_v, aa64_fhm, do_fmlal, a, false, true)
 TRANS_FEAT(FMLSL2_v, aa64_fhm, do_fmlal, a, true, true)
 
-TRANS(ADDP_v, do_gvec_fn3, a, gen_gvec_addp)
-TRANS(SMAXP_v, do_gvec_fn3_no64, a, gen_gvec_smaxp)
-TRANS(SMINP_v, do_gvec_fn3_no64, a, gen_gvec_sminp)
-TRANS(UMAXP_v, do_gvec_fn3_no64, a, gen_gvec_umaxp)
-TRANS(UMINP_v, do_gvec_fn3_no64, a, gen_gvec_uminp)
+static bool do_neon_binary(DisasContext *s, arg_qrrr_e *a,
+                           SinapisNeonBinary op, bool sign,
+                           GVecGen3Fn *fallback)
+{
+    if (a->esz == MO_64) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_binary(op, vec_full_reg_offset(s, a->rd),
+                            vec_full_reg_offset(s, a->rn),
+                            vec_full_reg_offset(s, a->rm), a->esz, sign, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn3(s, a->q, a->rd, a->rn, a->rm, fallback, a->esz);
+    return true;
+}
+
+static bool do_neon_pairwise(DisasContext *s, arg_qrrr_e *a,
+                             SinapisNeonBinaryFn *fn, GVecGen3Fn *fallback)
+{
+    if (a->esz == MO_64 && (!a->q || fn != tcg_gen_add_vec)) {
+        return false;
+    }
+    if (!fp_access_check(s)) {
+        return true;
+    }
+#ifdef SINAPIS_X64_NEON
+    if (sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_pairwise(fn, vec_full_reg_offset(s, a->rd),
+                              vec_full_reg_offset(s, a->rn),
+                              vec_full_reg_offset(s, a->rm), a->esz, a->q);
+        clear_vec_high(s, a->q, a->rd);
+        return true;
+    }
+#endif
+    gen_gvec_fn3(s, a->q, a->rd, a->rn, a->rm, fallback, a->esz);
+    return true;
+}
+
+TRANS(ADDP_v, do_neon_pairwise, a, tcg_gen_add_vec, gen_gvec_addp)
+TRANS(SMAXP_v, do_neon_pairwise, a, tcg_gen_smax_vec, gen_gvec_smaxp)
+TRANS(SMINP_v, do_neon_pairwise, a, tcg_gen_smin_vec, gen_gvec_sminp)
+TRANS(UMAXP_v, do_neon_pairwise, a, tcg_gen_umax_vec, gen_gvec_umaxp)
+TRANS(UMINP_v, do_neon_pairwise, a, tcg_gen_umin_vec, gen_gvec_uminp)
 
 TRANS(AND_v, do_gvec_fn3, a, tcg_gen_gvec_and)
 TRANS(BIC_v, do_gvec_fn3, a, tcg_gen_gvec_andc)
@@ -8197,36 +8587,21 @@ TRANS(UQRSHL_v, do_gvec_fn3, a, gen_neon_uqrshl)
 
 TRANS(ADD_v, do_gvec_fn3, a, tcg_gen_gvec_add)
 TRANS(SUB_v, do_gvec_fn3, a, tcg_gen_gvec_sub)
-TRANS(SHADD_v, do_gvec_fn3_no64, a, gen_gvec_shadd)
-TRANS(UHADD_v, do_gvec_fn3_no64, a, gen_gvec_uhadd)
-TRANS(SHSUB_v, do_gvec_fn3_no64, a, gen_gvec_shsub)
-TRANS(UHSUB_v, do_gvec_fn3_no64, a, gen_gvec_uhsub)
-TRANS(SRHADD_v, do_gvec_fn3_no64, a, gen_gvec_srhadd)
-
-static bool trans_URHADD_v(DisasContext *s, arg_URHADD_v *a)
-{
-#ifdef SINAPIS_X64_NEON
-    if (a->esz <= MO_16 && sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
-        if (fp_access_check(s)) {
-            sinapis_neon_urhadd(vec_full_reg_offset(s, a->rd),
-                                vec_full_reg_offset(s, a->rn),
-                                vec_full_reg_offset(s, a->rm), a->esz, a->q);
-            clear_vec_high(s, a->q, a->rd);
-        }
-        return true;
-    }
-#endif
-    return do_gvec_fn3_no64(s, a, gen_gvec_urhadd);
-}
+TRANS(SHADD_v, do_neon_binary, a, SINAPIS_NEON_HADD, true, gen_gvec_shadd)
+TRANS(UHADD_v, do_neon_binary, a, SINAPIS_NEON_HADD, false, gen_gvec_uhadd)
+TRANS(SHSUB_v, do_neon_binary, a, SINAPIS_NEON_HSUB, true, gen_gvec_shsub)
+TRANS(UHSUB_v, do_neon_binary, a, SINAPIS_NEON_HSUB, false, gen_gvec_uhsub)
+TRANS(SRHADD_v, do_neon_binary, a, SINAPIS_NEON_RHADD, true, gen_gvec_srhadd)
+TRANS(URHADD_v, do_neon_binary, a, SINAPIS_NEON_RHADD, false, gen_gvec_urhadd)
 
 TRANS(SMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smax)
 TRANS(UMAX_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umax)
 TRANS(SMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_smin)
 TRANS(UMIN_v, do_gvec_fn3_no64, a, tcg_gen_gvec_umin)
-TRANS(SABA_v, do_gvec_fn3_no64, a, gen_gvec_saba)
-TRANS(UABA_v, do_gvec_fn3_no64, a, gen_gvec_uaba)
-TRANS(SABD_v, do_gvec_fn3_no64, a, gen_gvec_sabd)
-TRANS(UABD_v, do_gvec_fn3_no64, a, gen_gvec_uabd)
+TRANS(SABA_v, do_neon_binary, a, SINAPIS_NEON_ABA, true, gen_gvec_saba)
+TRANS(UABA_v, do_neon_binary, a, SINAPIS_NEON_ABA, false, gen_gvec_uaba)
+TRANS(SABD_v, do_neon_binary, a, SINAPIS_NEON_ABD, true, gen_gvec_sabd)
+TRANS(UABD_v, do_neon_binary, a, SINAPIS_NEON_ABD, false, gen_gvec_uabd)
 TRANS(MUL_v, do_gvec_fn3_no64, a, tcg_gen_gvec_mul)
 TRANS(PMUL_v, do_gvec_op3_ool, a, 0, gen_helper_gvec_pmul_b)
 TRANS(MLA_v, do_gvec_fn3_no64, a, gen_gvec_mla)
@@ -9462,8 +9837,8 @@ static bool trans_FCSEL(DisasContext *s, arg_FCSEL *a)
     read_vec_element(s, t_true, a->rn, 0, a->esz);
     read_vec_element(s, t_false, a->rm, 0, a->esz);
 
-    a64_test_cc(&c, a->cond);
-    tcg_gen_movcond_i64(c.cond, t_true, c.value, tcg_constant_i64(0),
+    a64_test_cc(s, &c, a->cond);
+    tcg_gen_movcond_i64(c.cond, t_true, c.lhs, c.rhs,
                         t_true, t_false);
 
     /*
@@ -9721,7 +10096,8 @@ static void neon_byte_sum(DisasContext *s, arg_qrr_e *a, bool widen, bool sign)
 #endif
 
 static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
-                             MemOp src_sign, NeonGenTwo64OpFn *fn)
+                             MemOp src_sign, NeonGenTwo64OpFn *fn,
+                             SinapisNeonBinaryFn *vec_fn)
 {
     TCGv_i64 tcg_res, tcg_elt;
     MemOp src_mop = a->esz | src_sign;
@@ -9736,6 +10112,14 @@ static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
     }
 
 #ifdef SINAPIS_X64_NEON
+    if ((!widen || a->esz != MO_8) &&
+        sinapis_neon_available(SINAPIS_NEON_PERMUTE)) {
+        sinapis_neon_reduce(vec_fn, vec_full_reg_offset(s, a->rd),
+                            vec_full_reg_offset(s, a->rn), a->esz, a->q,
+                            widen, src_sign != 0);
+        clear_vec_high(s, false, a->rd);
+        return true;
+    }
     if (a->esz == MO_8 && fn == tcg_gen_add_i64 &&
         sinapis_neon_available(SINAPIS_NEON_INTEGER)) {
         neon_byte_sum(s, a, widen, src_sign != 0);
@@ -9756,13 +10140,20 @@ static bool do_int_reduction(DisasContext *s, arg_qrr_e *a, bool widen,
     return true;
 }
 
-TRANS(ADDV, do_int_reduction, a, false, 0, tcg_gen_add_i64)
-TRANS(SADDLV, do_int_reduction, a, true, MO_SIGN, tcg_gen_add_i64)
-TRANS(UADDLV, do_int_reduction, a, true, 0, tcg_gen_add_i64)
-TRANS(SMAXV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smax_i64)
-TRANS(UMAXV, do_int_reduction, a, false, 0, tcg_gen_umax_i64)
-TRANS(SMINV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smin_i64)
-TRANS(UMINV, do_int_reduction, a, false, 0, tcg_gen_umin_i64)
+TRANS(ADDV, do_int_reduction, a, false, 0, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(SADDLV, do_int_reduction, a, true, MO_SIGN, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(UADDLV, do_int_reduction, a, true, 0, tcg_gen_add_i64,
+      tcg_gen_add_vec)
+TRANS(SMAXV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smax_i64,
+      tcg_gen_smax_vec)
+TRANS(UMAXV, do_int_reduction, a, false, 0, tcg_gen_umax_i64,
+      tcg_gen_umax_vec)
+TRANS(SMINV, do_int_reduction, a, false, MO_SIGN, tcg_gen_smin_i64,
+      tcg_gen_smin_vec)
+TRANS(UMINV, do_int_reduction, a, false, 0, tcg_gen_umin_i64,
+      tcg_gen_umin_vec)
 
 /*
  * do_fp_reduction helper
@@ -11231,14 +11622,21 @@ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
         return false;
     }
 
-    tcg_rd = cpu_reg(s, a->rd);
-    tcg_rn = cpu_reg(s, a->rn);
-
     tcg_rm = read_cpu_reg(s, a->rm, a->sf);
     if (a->sa) {
         shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
     }
 
+    if (setflags && s->nzcv_fusion) {
+        if (a->n) {
+            tcg_gen_not_i64(tcg_rm, tcg_rm);
+        }
+        a64_defer_nzcv(s, A64_NZCV_LOGIC, a->sf, a->rd,
+                       read_cpu_reg(s, a->rn, true), tcg_rm);
+        return true;
+    }
+    tcg_rd = cpu_reg(s, a->rd);
+    tcg_rn = cpu_reg(s, a->rn);
     (a->n ? inv_fn : fn)(tcg_rd, tcg_rn, tcg_rm);
     if (!a->sf) {
         tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
@@ -11290,18 +11688,15 @@ static inline bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
         return false;
     }
 
-    /* non-flag setting ops may use SP */
-    if (!setflags) {
-        tcg_rd = cpu_reg_sp(s, a->rd);
-    } else {
-        tcg_rd = cpu_reg(s, a->rd);
-    }
     tcg_rn = read_cpu_reg_sp(s, a->rn, a->sf);
 
     tcg_rm = read_cpu_reg(s, a->rm, a->sf);
     ext_and_shift_reg(tcg_rm, tcg_rm, a->st, a->sa);
 
-    if (!setflags) {
+    if (setflags) {
+        gen_addsub_flags(s, sub_op, a->sf, a->rd, tcg_rn, tcg_rm);
+    } else {
+        tcg_rd = cpu_reg_sp(s, a->rd);
         if (sub_op) {
             tcg_gen_sub_i64(tcg_rd, tcg_rn, tcg_rm);
         } else {
@@ -11309,12 +11704,6 @@ static inline bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
         }
         if (!a->sf) {
             tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
-        }
-    } else {
-        if (sub_op) {
-            gen_sub_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
-        } else {
-            gen_add_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
         }
     }
     return true;
@@ -11334,7 +11723,6 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
         return false;
     }
 
-    tcg_rd = cpu_reg(s, a->rd);
     /* Flag-setting ops already truncate both operands. A nonzero right
      * shift still needs the narrow source before shifting. */
     tcg_rn = read_cpu_reg(s, a->rn, a->sf || setflags);
@@ -11342,7 +11730,10 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
 
     shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
 
-    if (!setflags) {
+    if (setflags) {
+        gen_addsub_flags(s, sub_op, a->sf, a->rd, tcg_rn, tcg_rm);
+    } else {
+        tcg_rd = cpu_reg(s, a->rd);
         if (sub_op) {
             tcg_gen_sub_i64(tcg_rd, tcg_rn, tcg_rm);
         } else {
@@ -11350,12 +11741,6 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
         }
         if (!a->sf) {
             tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
-        }
-    } else {
-        if (sub_op) {
-            gen_sub_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
-        } else {
-            gen_add_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
         }
     }
     return true;
@@ -11510,16 +11895,36 @@ TRANS_FEAT(SETF16, aa64_condm_4, do_setf, a->rn, 16)
 /* CCMP, CCMN */
 static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
 {
-    TCGv_i32 tcg_t0 = tcg_temp_new_i32();
-    TCGv_i32 tcg_t1 = tcg_temp_new_i32();
-    TCGv_i32 tcg_t2 = tcg_temp_new_i32();
-    TCGv_i64 tcg_tmp = tcg_temp_new_i64();
-    TCGv_i64 tcg_rn, tcg_y;
+    TCGv_i32 tcg_t0, tcg_t1;
+    TCGv_i64 tcg_tmp, tcg_rn, tcg_y;
     DisasCompare c;
-    unsigned nzcv;
-    bool has_andc;
 
-    /* Set T0 = !COND.  */
+    if (s->nzcv_fusion) {
+        DisasCompare64 cmp;
+        TCGv_i32 mask = NULL;
+
+        if (a->cond < 14) {
+            if (a64_compare_operands(s, &cmp, a->cond)) {
+                mask = a64_ccmp_mask(&s->nzcv, &cmp, a->cond);
+            } else {
+                arm_test_cc(&c, a->cond);
+                mask = tcg_temp_new_i32();
+                tcg_gen_negsetcondi_i32(tcg_invert_cond(c.cond), mask,
+                                        c.value, 0);
+            }
+        }
+        tcg_rn = read_cpu_reg(s, a->rn, true);
+        tcg_y = a->imm ? tcg_constant_i64(a->y) : read_cpu_reg(s, a->y, true);
+        a64_defer_nzcv(s, a->op ? A64_NZCV_SUB : A64_NZCV_ADD,
+                       a->sf, 31, tcg_rn, tcg_y);
+        s->nzcv.failed = mask;
+        s->nzcv.fallback = a->nzcv;
+        return true;
+    }
+
+    tcg_t0 = tcg_temp_new_i32();
+    tcg_t1 = tcg_temp_new_i32();
+    tcg_tmp = tcg_temp_new_i64();
     arm_test_cc(&c, a->cond);
     tcg_gen_setcondi_i32(tcg_invert_cond(c.cond), tcg_t0, c.value, 0);
 
@@ -11538,16 +11943,18 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
         gen_add_CC(a->sf, tcg_tmp, tcg_rn, tcg_y);
     }
 
-    /*
-     * If COND was false, force the flags to #nzcv.  Compute two masks
-     * to help with this: T1 = (COND ? 0 : -1), T2 = (COND ? -1 : 0).
-     * For tcg hosts that support ANDC, we can make do with just T1.
-     * In either case, allow the tcg optimizer to delete any unused mask.
-     */
     tcg_gen_neg_i32(tcg_t1, tcg_t0);
-    tcg_gen_subi_i32(tcg_t2, tcg_t0, 1);
+    gen_ccmp_fallback(a->nzcv, tcg_t0, tcg_t1);
+    return true;
+}
 
-    nzcv = a->nzcv;
+/* T0 is !COND, T1 is its all-bits mask. T2 is only needed without ANDC. */
+static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 tcg_t0, TCGv_i32 tcg_t1)
+{
+    TCGv_i32 tcg_t2 = tcg_temp_new_i32();
+    bool has_andc;
+
+    tcg_gen_subi_i32(tcg_t2, tcg_t0, 1);
     has_andc = tcg_op_supported(INDEX_op_andc, TCG_TYPE_I32, 0);
     if (nzcv & 8) { /* N */
         tcg_gen_or_i32(cpu_NF, cpu_NF, tcg_t1);
@@ -11585,25 +11992,23 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
             tcg_gen_and_i32(cpu_VF, cpu_VF, tcg_t2);
         }
     }
-    return true;
 }
 
 static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 zero = tcg_constant_i64(0);
     DisasCompare64 c;
 
-    a64_test_cc(&c, a->cond);
+    a64_test_cc(s, &c, a->cond);
 
     if (a->rn == 31 && a->rm == 31 && (a->else_inc ^ a->else_inv)) {
         /* CSET & CSETM.  */
         if (a->else_inv) {
             tcg_gen_negsetcond_i64(tcg_invert_cond(c.cond),
-                                   tcg_rd, c.value, zero);
+                                   tcg_rd, c.lhs, c.rhs);
         } else {
             tcg_gen_setcond_i64(tcg_invert_cond(c.cond),
-                                tcg_rd, c.value, zero);
+                                tcg_rd, c.lhs, c.rhs);
         }
     } else {
         TCGv_i64 t_true = cpu_reg(s, a->rn);
@@ -11616,7 +12021,7 @@ static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
         } else if (a->else_inc) {
             tcg_gen_addi_i64(t_false, t_false, 1);
         }
-        tcg_gen_movcond_i64(c.cond, tcg_rd, c.value, zero, t_true, t_false);
+        tcg_gen_movcond_i64(c.cond, tcg_rd, c.lhs, c.rhs, t_true, t_false);
     }
 
     if (!a->sf) {
@@ -13867,7 +14272,15 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
 static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
     DisasContext *s = container_of(db, DisasContext, base);
+    static __thread int enabled = -1;
 
+    if (unlikely(enabled < 0)) {
+        const char *v = getenv("FASTQVM_A64_NZCV_FUSION");
+
+        enabled = !v || *v != '0';
+    }
+    s->nzcv_fusion = enabled;
+    s->nzcv.kind = A64_NZCV_NONE;
     s->ldst.enabled = a64_fast_ldst(s);
 }
 
@@ -13931,6 +14344,11 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     s->fp_access_checked = 0;
     s->sve_access_checked = 0;
 
+    if (s->nzcv.kind != A64_NZCV_NONE &&
+        (s->pstate_il || !a64_can_defer_nzcv(insn))) {
+        a64_flush_nzcv(s);
+    }
+
     if (s->pstate_il) {
         /*
          * Illegal execution state. This has priority over BTI
@@ -13969,11 +14387,14 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         disas_sme_fa64(s, insn);
     }
 
-    if (!disas_a64(s, insn) &&
-        !disas_sme(s, insn) &&
-        !disas_sve(s, insn)) {
-        disas_a64_legacy(s, insn);
+    if (!disas_a64(s, insn)) {
+        a64_flush_nzcv(s);
+        if (!disas_sme(s, insn) && !disas_sve(s, insn)) {
+            disas_a64_legacy(s, insn);
+        }
     }
+    tcg_debug_assert(s->base.is_jmp == DISAS_NEXT ||
+                     s->nzcv.kind == A64_NZCV_NONE);
 
     /*
      * After execution of most insns, btype is reset to 0.
@@ -13988,6 +14409,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
 
+    a64_flush_nzcv(dc);
     if (unlikely(dc->ss_active)) {
         /* Note that this means single stepping WFI doesn't halt the CPU.
          * For conditional branch insns this is harmless unreachable code as
@@ -14054,6 +14476,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         }
     }
     sinapis_gen_side_exits(dc);
+    tcg_debug_assert(dc->nzcv.kind == A64_NZCV_NONE);
 }
 
 const TranslatorOps aarch64_translator_ops = {

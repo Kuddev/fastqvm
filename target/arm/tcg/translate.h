@@ -34,6 +34,22 @@ typedef struct DisasLabel {
     target_ulong pc_save;
 } DisasLabel;
 
+typedef enum A64NZCVKind {
+    A64_NZCV_NONE,
+    A64_NZCV_SUB,
+    A64_NZCV_ADD,
+    A64_NZCV_LOGIC,
+} A64NZCVKind;
+
+typedef struct A64NZCV {
+    A64NZCVKind kind;
+    bool sf;
+    uint8_t fallback; /* CCMP/CCMN immediate when failed is -1. */
+    TCGv_i64 lhs, rhs, res;
+    TCGv_i32 failed;  /* Conditional compare mask, NULL if unconditional. */
+    TCGv_i32 cf, vf; /* Optional outputs of addsub_cv. */
+} A64NZCV;
+
 typedef struct DisasContext {
     DisasContextBase base;
     const ARMISARegisters *isar;
@@ -101,6 +117,9 @@ typedef struct DisasContext {
     int current_el;
     ARMCPRegTable_ptr cp_regs;
     uint64_t features; /* CPU features bits */
+    /* Pending A64 flags never cross an exception or control-flow edge. */
+    bool nzcv_fusion;
+    A64NZCV nzcv;
     /* Input to the immediately preceding A64 RBIT in this TB. */
     struct {
         TCGv_i64 input;

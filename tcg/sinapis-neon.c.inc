@@ -30,21 +30,169 @@ bool sinapis_neon_available(SinapisNeonLevel required)
     return mode >= required;
 }
 
-void sinapis_neon_urhadd(TCGArg rd, TCGArg rn, TCGArg rm, unsigned esz, bool q)
+static void neon_abd(unsigned esz, TCGv_vec d, TCGv_vec a, TCGv_vec b,
+                     bool sign)
+{
+    TCGv_vec lo = tcg_temp_new_vec_matching(d);
+
+    /* Even INT_MAX - INT_MIN fits in an unsigned lane of the same size. */
+    if (sign) {
+        tcg_gen_smin_vec(esz, lo, a, b);
+        tcg_gen_smax_vec(esz, d, a, b);
+    } else {
+        tcg_gen_umin_vec(esz, lo, a, b);
+        tcg_gen_umax_vec(esz, d, a, b);
+    }
+    tcg_gen_sub_vec(esz, d, d, lo);
+    tcg_temp_free_vec(lo);
+}
+
+static void neon_halve(SinapisNeonBinary op, unsigned esz, bool sign,
+                       TCGv_vec d, TCGv_vec a, TCGv_vec b)
+{
+    if (esz == MO_8 || (esz == MO_16 && op != SINAPIS_NEON_HADD)) {
+        TCGType type = tcgv_vec_temp(d)->base_type;
+        unsigned bias = sign ? 1u << ((8 << esz) - 1) : 0;
+        TCGv_vec mask = NULL;
+
+        /* PAVG rounds up. Complement both inputs and the result to round
+         * down for HADD.B, merging the complements with the sign bias. */
+        if (op == SINAPIS_NEON_HADD) {
+            bias ^= 0xff;
+        }
+        if (bias) {
+            mask = tcg_constant_vec(type, esz, bias);
+            tcg_gen_xor_vec(esz, a, a, mask);
+            tcg_gen_xor_vec(esz, b, b, mask);
+        }
+        vec_gen_4(INDEX_op_x86_blend_vec, type, esz, tcgv_vec_arg(d),
+                  tcgv_vec_arg(a), tcgv_vec_arg(b), SINAPIS_BLEND_AVG);
+        if (op == SINAPIS_NEON_HSUB) {
+            /* a - ceil((a + b) / 2) = floor((a - b) / 2).
+             * The common sign bias cancels in the subtraction. */
+            tcg_gen_sub_vec(esz, d, a, d);
+        } else if (mask) {
+            tcg_gen_xor_vec(esz, d, d, mask);
+        }
+        return;
+    }
+
+    /* Shift the XOR once. Arithmetic shift accounts for the sign bit
+     * directly when the two inputs have opposite signs. */
+    tcg_gen_xor_vec(esz, d, a, b);
+    if (sign) {
+        tcg_gen_sari_vec(esz, d, d, 1);
+    } else {
+        tcg_gen_shri_vec(esz, d, d, 1);
+    }
+    if (op == SINAPIS_NEON_HSUB) {
+        /* a - b = (a ^ b) - 2 * (~a & b). */
+        tcg_gen_andc_vec(esz, a, b, a);
+        tcg_gen_sub_vec(esz, d, d, a);
+    } else if (op == SINAPIS_NEON_RHADD) {
+        tcg_gen_or_vec(esz, a, a, b);
+        tcg_gen_sub_vec(esz, d, a, d);
+    } else {
+        tcg_gen_and_vec(esz, a, a, b);
+        tcg_gen_add_vec(esz, d, a, d);
+    }
+}
+
+void sinapis_neon_binary(SinapisNeonBinary op, TCGArg rd, TCGArg rn, TCGArg rm,
+                         unsigned esz, bool sign, bool q)
 {
     TCGType type = q ? TCG_TYPE_V128 : TCG_TYPE_V64;
-    TCGv_vec a = tcg_temp_new_vec(type);
-    TCGv_vec b = tcg_temp_new_vec(type);
+    TCGv_vec d, a, b;
 
-    tcg_debug_assert(esz <= MO_16);
+    tcg_debug_assert(esz <= MO_32);
+    if (rn == rm) {
+        /* ABA preserves the active lanes when the difference is zero. */
+        if (op == SINAPIS_NEON_ABD || op == SINAPIS_NEON_HSUB) {
+            tcg_gen_st_vec(tcg_constant_vec(type, esz, 0), tcg_env, rd);
+        } else if (op != SINAPIS_NEON_ABA && rd != rn) {
+            d = tcg_temp_new_vec(type);
+            tcg_gen_ld_vec(d, tcg_env, rn);
+            tcg_gen_st_vec(d, tcg_env, rd);
+            tcg_temp_free_vec(d);
+        }
+        return;
+    }
+
+    a = tcg_temp_new_vec(type);
+    b = tcg_temp_new_vec(type);
+    d = tcg_temp_new_vec(type);
     tcg_gen_ld_vec(a, tcg_env, rn);
     tcg_gen_ld_vec(b, tcg_env, rm);
-    /* PAVG uses a widened unsigned sum, including the rounding bit. */
-    vec_gen_4(INDEX_op_x86_blend_vec, type, esz, tcgv_vec_arg(a),
-              tcgv_vec_arg(a), tcgv_vec_arg(b), SINAPIS_BLEND_AVG);
-    tcg_gen_st_vec(a, tcg_env, rd);
+    if (op == SINAPIS_NEON_ABD || op == SINAPIS_NEON_ABA) {
+        neon_abd(esz, d, a, b, sign);
+        if (op == SINAPIS_NEON_ABA) {
+            /* Reuse the original source when it is also the accumulator. */
+            if (rd != rn && rd != rm) {
+                tcg_gen_ld_vec(a, tcg_env, rd);
+            }
+            tcg_gen_add_vec(esz, d, d, rd == rm ? b : a);
+        }
+    } else {
+        neon_halve(op, esz, sign, d, a, b);
+    }
+    tcg_gen_st_vec(d, tcg_env, rd);
+    tcg_temp_free_vec(d);
     tcg_temp_free_vec(b);
     tcg_temp_free_vec(a);
+}
+
+void sinapis_neon_reduce(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                         unsigned esz, bool q, bool widen, bool sign)
+{
+    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
+    unsigned bytes = q ? 16 : 8;
+
+    tcg_debug_assert(esz <= (q ? MO_32 : MO_16));
+    tcg_gen_ld_vec(v, tcg_env, rn);
+    if (widen) {
+        TCGv_vec fill;
+
+        /* Extend before adding. Build the sign in the original lanes so
+         * that SADDLV.4S needs no arithmetic right shift of a qword. */
+        tcg_debug_assert(esz >= MO_16 && fn == tcg_gen_add_vec);
+        if (sign) {
+            fill = tcg_temp_new_vec(TCG_TYPE_V128);
+            tcg_gen_sari_vec(esz, fill, v, (8 << esz) - 1);
+        } else {
+            fill = tcg_constant_vec(TCG_TYPE_V128, esz, 0);
+        }
+        if (q) {
+            vec_gen_op3(INDEX_op_x86_punpckh_vec, esz, t, v, fill);
+        }
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, esz, v, v, fill);
+        if (sign) {
+            tcg_temp_free_vec(fill);
+        }
+        esz++;
+        if (q) {
+            tcg_gen_add_vec(esz, v, v, t);
+        }
+        bytes = 16;
+    }
+
+    /* Only the low half of the active bytes contributes to the next step. */
+    while (bytes > (1u << esz)) {
+        bytes >>= 1;
+        vec_gen_3(INDEX_op_x86_psrldq_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(t), tcgv_vec_arg(v), bytes);
+        fn(esz, v, v, t);
+    }
+
+    /* Even signed reductions zero-extend lane 0 into Dd. */
+    if (esz < MO_64) {
+        TCGv_vec mask = tcg_constant_vec(TCG_TYPE_V128, MO_64,
+                                         MAKE_64BIT_MASK(0, 8 << esz));
+        tcg_gen_and_vec(MO_64, v, v, mask);
+    }
+    tcg_gen_stl_vec(v, tcg_env, rd, TCG_TYPE_V64);
+    tcg_temp_free_vec(t);
+    tcg_temp_free_vec(v);
 }
 
 static void neon_reverse_lanes(TCGv_vec v, unsigned block, unsigned esz)
@@ -267,12 +415,62 @@ static void neon_zip(TCGv_vec a, TCGv_vec b, unsigned esz, bool high, bool q)
     }
 }
 
+static void neon_uzp_s(TCGv_vec d, TCGv_vec a, TCGv_vec b, bool odd)
+{
+    vec_gen_4(INDEX_op_x86_shufps_vec, TCG_TYPE_V128, MO_32,
+              tcgv_vec_arg(d), tcgv_vec_arg(a), tcgv_vec_arg(b),
+              odd ? 0xdd : 0x88);
+}
+
+void sinapis_neon_pairwise(SinapisNeonBinaryFn *fn, TCGArg rd, TCGArg rn,
+                           TCGArg rm, unsigned esz, bool q)
+{
+    /* One shuffle per source places even lanes below odd lanes. */
+    static const uint8_t masks[2][16] QEMU_ALIGNED(16) = {
+        { 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 },
+        { 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15 },
+    };
+    TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec b = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec odd = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_debug_assert(esz <= MO_32 || (q && esz == MO_64 &&
+                                      fn == tcg_gen_add_vec));
+    tcg_gen_ld_vec(a, tcg_env, rn);
+    tcg_gen_ld_vec(b, tcg_env, rm);
+    if (!q) {
+        /* Join only the low halves. For 2S the unpack also splits parity. */
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, esz == MO_32 ? MO_32 : MO_64,
+                    a, a, b);
+    }
+    if (esz < MO_32) {
+        tcg_gen_ld_vec(odd, tcg_constant_ptr(masks[esz]), 0);
+        vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, a, a, odd);
+        if (q) {
+            vec_gen_op3(INDEX_op_x86_pshufb_vec, MO_8, b, b, odd);
+        }
+    }
+    if (!q) {
+        vec_gen_3(INDEX_op_x86_psrldq_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(odd), tcgv_vec_arg(a), 8);
+    } else if (esz == MO_32) {
+        neon_uzp_s(odd, a, b, true);
+        neon_uzp_s(a, a, b, false);
+    } else {
+        vec_gen_op3(INDEX_op_x86_punpckh_vec, MO_64, odd, a, b);
+        vec_gen_op3(INDEX_op_x86_punpckl_vec, MO_64, a, a, b);
+    }
+    fn(esz, a, a, odd);
+    tcg_gen_stl_vec(a, tcg_env, rd, q ? TCG_TYPE_V128 : TCG_TYPE_V64);
+    tcg_temp_free_vec(odd);
+    tcg_temp_free_vec(b);
+    tcg_temp_free_vec(a);
+}
+
 static void neon_uzp(TCGv_vec a, TCGv_vec b, unsigned esz, bool odd, bool q)
 {
     if (esz == MO_32) {
-        vec_gen_4(INDEX_op_x86_shufps_vec, TCG_TYPE_V128, esz,
-                  tcgv_vec_arg(a), tcgv_vec_arg(a), tcgv_vec_arg(b),
-                  odd ? 0xdd : 0x88);
+        neon_uzp_s(a, a, b, odd);
         return;
     }
 
