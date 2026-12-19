@@ -65,10 +65,14 @@ static bool tb_cmp(const void *ap, const void *bp)
             tb_page_addr1(a) == tb_page_addr1(b));
 }
 
+static bool lazy_jmp_inval;
+
 void tb_htable_init(void)
 {
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
+    const char *e = getenv("VPHONE_JC_LAZY_INVAL");
 
+    lazy_jmp_inval = !(e && *e == '0');
     qht_init(&tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
 #ifdef _WIN32
     track_invalidations = !g_strcmp0(g_getenv("FASTQVM_CPU_PROFILE"), "1");
@@ -820,36 +824,22 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     qemu_spin_unlock(&dest->jmp_lock);
 }
 
-static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+static void tb_jmp_cache_inval_tb(TranslationBlock *tb, uint32_t cflags)
 {
     CPUState *cpu;
 
-    if (tb_cflags(tb) & CF_PCREL) {
-        static int lazy = -1;
+    if (cflags & CF_PCREL) {
+        /* Any virtual address can name this TB. Pair CF_INVALID with the
+         * reader's barrier even if an eager flush races an owner fill. */
+        smp_wmb();
+        CPU_FOREACH(cpu) {
+            CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-        if (unlikely(lazy < 0)) {
-            const char *e = getenv("VPHONE_JC_LAZY_INVAL");
-            lazy = !(e && *e == '0');
-        }
-        /* A TB may be at any virtual address */
-        if (lazy) {
-            /*
-             * vphone-linux: each CPU starts a new epoch at its next lookup
-             * (tb-jmp-cache.h 'inval'): emptying 2^17 entries on every CPU
-             * for each invalidation was 8% of QEMU during app switches.
-             * CF_INVALID is set before this barrier.
-             */
-            smp_wmb();
-            CPU_FOREACH(cpu) {
-                CPUJumpCache *jc = cpu->tb_jmp_cache;
-
-                if (jc) {
-                    qatomic_inc(&jc->inval);
+            if (jc) {
+                qatomic_inc(&jc->inval);
+                if (unlikely(!lazy_jmp_inval)) {
+                    tcg_flush_jmp_cache(cpu);
                 }
-            }
-        } else {
-            CPU_FOREACH(cpu) {
-                tcg_flush_jmp_cache(cpu);
             }
         }
     } else {
@@ -858,26 +848,36 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
         CPU_FOREACH(cpu) {
             CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
+            if (!jc) {
+                continue;
             }
+            /* Do not evict a replacement published by the owner. */
+            if (qatomic_read(&jc->array[h].tb) == tb) {
+                qatomic_cmpxchg(&jc->array[h].tb, tb, NULL);
+            }
+#ifdef VPHONE_IBC_HAS_VICTIM
+            if (qatomic_read(&jc->array[h].victim) == tb) {
+                qatomic_cmpxchg(&jc->array[h].victim, tb, NULL);
+            }
+#endif
         }
     }
 }
 
-/*
- * If @rm_from_page_list is set, call with the TB's pages'
- * locks held.
- */
-static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+/* Hold the page locks when removing from page lists. @link is the
+ * iterator's current link, if available, for single-page removal. */
+static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list,
+                                  TBLink *link)
 {
-    uint32_t h;
+    uint32_t h, orig_cflags;
     tb_page_addr_t phys_pc;
-    uint32_t orig_cflags = tb_cflags(tb);
+    bool incoming;
 
-    /* make sure no further incoming jumps will be chained to this TB */
     qemu_spin_lock(&tb->jmp_lock);
-    qatomic_set(&tb->cflags, tb->cflags | CF_INVALID);
+    orig_cflags = tb_cflags(tb);
+    qatomic_set(&tb->cflags, orig_cflags | CF_INVALID);
+    /* No new incoming jumps can be added after CF_INVALID is visible. */
+    incoming = tb->jmp_list_head != 0;
     qemu_spin_unlock(&tb->jmp_lock);
 
     /* remove the TB from the hash list */
@@ -894,12 +894,13 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
 #endif
 
     /* remove the TB from the page list */
-    if (rm_from_page_list) {
+    if (link && tb_page_addr1(tb) == -1) {
+        *link = tb->page_next[0];
+    } else if (rm_from_page_list) {
         tb_remove(tb);
     }
 
-    /* remove the TB from the hash list */
-    tb_jmp_cache_inval_tb(tb);
+    tb_jmp_cache_inval_tb(tb, orig_cflags);
 
     /* suppress this TB from the jump lists */
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
@@ -909,22 +910,17 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     }
 
     /* suppress any remaining jumps to this TB */
-    tb_jmp_unlink(tb);
+    if (incoming) {
+        tb_jmp_unlink(tb);
+    }
 
-    qatomic_set(&tb_ctx.tb_phys_invalidate_count,
-                tb_ctx.tb_phys_invalidate_count + 1);
+    qatomic_inc(&tb_ctx.tb_phys_invalidate_count);
 }
 
 static void tb_phys_invalidate__locked(TranslationBlock *tb, TBLink *link)
 {
     qemu_thread_jit_write();
-    if (likely(tb_page_addr1(tb) == -1)) {
-        /* The iterator already found the link under the page lock. */
-        *link = tb->page_next[0];
-        do_tb_phys_invalidate(tb, false);
-    } else {
-        do_tb_phys_invalidate(tb, true);
-    }
+    do_tb_phys_invalidate(tb, true, link);
     qemu_thread_jit_execute();
 }
 
@@ -935,10 +931,10 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
 {
     if (page_addr == -1 && tb_page_addr0(tb) != -1) {
         tb_lock_pages(tb);
-        do_tb_phys_invalidate(tb, true);
+        do_tb_phys_invalidate(tb, true, NULL);
         tb_unlock_pages(tb);
     } else {
-        do_tb_phys_invalidate(tb, false);
+        do_tb_phys_invalidate(tb, false, NULL);
     }
 }
 
@@ -1062,14 +1058,14 @@ static void tb_invalidate_range(CPUState *cpu, tb_page_addr_t start,
 
     pages = page_collection_lock(start, last);
     for (; index <= index_last; index++) {
+        struct page_entry *pe = q_tree_lookup(pages->tree, &index);
         tb_page_addr_t base = index << TARGET_PAGE_BITS;
 
-        struct page_entry *pe = q_tree_lookup(pages->tree, &index);
-
         if (pe) {
-            tb_invalidate_phys_page_range__locked(
-                cpu, pe->pd, MAX(base, start), MIN(base | ~TARGET_PAGE_MASK, last),
-                retaddr, false, &modified);
+            tb_page_addr_t end = MIN(base | ~TARGET_PAGE_MASK, last);
+
+            tb_invalidate_phys_page_range__locked(cpu, pe->pd, MAX(base, start),
+                                                 end, retaddr, false, &modified);
         }
     }
     page_collection_unlock(pages);

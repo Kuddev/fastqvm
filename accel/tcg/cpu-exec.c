@@ -279,6 +279,12 @@ static inline TranslationBlock *tb_jmp_cache_probe(CPUJumpCache *jc,
                jc->array[h].cs_base == s->cs_base &&
                jc->array[h].flags == s->flags &&
                jc->array[h].cflags == s->cflags)) {
+        /* A targeted clear can race a fill. Only PC-relative TBs have
+         * the per-CPU invalidation counter to cover that race. */
+        if (unlikely(!(s->cflags & CF_PCREL)) &&
+            unlikely(tb_cflags(tb) & CF_INVALID)) {
+            return NULL;
+        }
         return tb;
     }
     return NULL;
