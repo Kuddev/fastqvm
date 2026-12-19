@@ -28,7 +28,9 @@
 
 #include "vec-f32-fast.h"
 
-#ifdef __x86_64__
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
 #include "host/cpuinfo.h"
 #include <immintrin.h>
 #endif
@@ -254,21 +256,6 @@ uint32_t HELPER(neon_qrdmlah_s16)(CPUARMState *env, uint32_t src1,
     return deposit32(e1, 16, 16, e2);
 }
 
-void HELPER(gvec_qrdmlah_s16)(void *vd, void *vn, void *vm,
-                              void *vq, uint32_t desc)
-{
-    uintptr_t opr_sz = simd_oprsz(desc);
-    int16_t *d = vd;
-    int16_t *n = vn;
-    int16_t *m = vm;
-    uintptr_t i;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], d[i], false, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
 uint32_t HELPER(neon_qrdmlsh_s16)(CPUARMState *env, uint32_t src1,
                                   uint32_t src2, uint32_t src3)
 {
@@ -277,193 +264,6 @@ uint32_t HELPER(neon_qrdmlsh_s16)(CPUARMState *env, uint32_t src1,
     uint16_t e2 = do_sqrdmlah_h(src1 >> 16, src2 >> 16, src3 >> 16,
                                 true, true, sat);
     return deposit32(e1, 16, 16, e2);
-}
-
-void HELPER(gvec_qrdmlsh_s16)(void *vd, void *vn, void *vm,
-                              void *vq, uint32_t desc)
-{
-    uintptr_t opr_sz = simd_oprsz(desc);
-    int16_t *d = vd;
-    int16_t *n = vn;
-    int16_t *m = vm;
-    uintptr_t i;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], d[i], true, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqdmulh_h)(void *vd, void *vn, void *vm,
-                            void *vq, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], 0, false, false, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmulh_h)(void *vd, void *vn, void *vm,
-                             void *vq, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], 0, false, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqdmulh_idx_h)(void *vd, void *vn, void *vm,
-                                void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    intptr_t elements = opr_sz / 2;
-    intptr_t eltspersegment = MIN(16 / 2, elements);
-
-    for (i = 0; i < elements; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, 0, false, false, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmulh_idx_h)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    intptr_t elements = opr_sz / 2;
-    intptr_t eltspersegment = MIN(16 / 2, elements);
-
-    for (i = 0; i < elements; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, 0, false, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmlah_idx_h)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    intptr_t elements = opr_sz / 2;
-    intptr_t eltspersegment = MIN(16 / 2, elements);
-
-    for (i = 0; i < elements; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, d[i + j], false, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmlsh_idx_h)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    intptr_t elements = opr_sz / 2;
-    intptr_t eltspersegment = MIN(16 / 2, elements);
-
-    for (i = 0; i < elements; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, d[i + j], true, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(sve2_sqrdmlah_h)(void *vd, void *vn, void *vm,
-                             void *va, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm, *a = va;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], a[i], false, true, &discard);
-    }
-}
-
-void HELPER(sve2_sqrdmlsh_h)(void *vd, void *vn, void *vm,
-                             void *va, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm, *a = va;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], a[i], true, true, &discard);
-    }
-}
-
-void HELPER(sve2_sqdmulh_h)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], 0, false, false, &discard);
-    }
-}
-
-void HELPER(sve2_sqrdmulh_h)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int16_t *d = vd, *n = vn, *m = vm;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; ++i) {
-        d[i] = do_sqrdmlah_h(n[i], m[i], 0, false, true, &discard);
-    }
-}
-
-void HELPER(sve2_sqdmulh_idx_h)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < 16 / 2; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, 0, false, false, &discard);
-        }
-    }
-}
-
-void HELPER(sve2_sqrdmulh_idx_h)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int16_t *d = vd, *n = vn, *m = (int16_t *)vm + H2(idx);
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 2; i += 16 / 2) {
-        int16_t mm = m[i];
-        for (j = 0; j < 16 / 2; ++j) {
-            d[i + j] = do_sqrdmlah_h(n[i + j], mm, 0, false, true, &discard);
-        }
-    }
 }
 
 /* Signed saturating rounding doubling multiply-accumulate high half, 32-bit */
@@ -492,21 +292,6 @@ uint32_t HELPER(neon_qrdmlah_s32)(CPUARMState *env, int32_t src1,
     return do_sqrdmlah_s(src1, src2, src3, false, true, sat);
 }
 
-void HELPER(gvec_qrdmlah_s32)(void *vd, void *vn, void *vm,
-                              void *vq, uint32_t desc)
-{
-    uintptr_t opr_sz = simd_oprsz(desc);
-    int32_t *d = vd;
-    int32_t *n = vn;
-    int32_t *m = vm;
-    uintptr_t i;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], d[i], false, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
 uint32_t HELPER(neon_qrdmlsh_s32)(CPUARMState *env, int32_t src1,
                                   int32_t src2, int32_t src3)
 {
@@ -514,192 +299,459 @@ uint32_t HELPER(neon_qrdmlsh_s32)(CPUARMState *env, int32_t src1,
     return do_sqrdmlah_s(src1, src2, src3, true, true, sat);
 }
 
-void HELPER(gvec_qrdmlsh_s32)(void *vd, void *vn, void *vm,
-                              void *vq, uint32_t desc)
-{
-    uintptr_t opr_sz = simd_oprsz(desc);
-    int32_t *d = vd;
-    int32_t *n = vn;
-    int32_t *m = vm;
-    uintptr_t i;
+/*
+ * Doubling multiply high, with optional accumulation. Keep the full product
+ * until after adding the accumulator and rounding bias. In particular,
+ * MIN * MIN can be cancelled by a negative accumulator without setting QC.
+ */
+#if defined(__aarch64__) && defined(__ARM_NEON) && !HOST_BIG_ENDIAN
+#define HAVE_A64_NEON
+typedef uint8x16_t HostVector;
 
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], d[i], true, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+static inline HostVector load_vec(const void *p, bool half)
+{
+    return half ? vcombine_u8(vld1_u8(p), vdup_n_u8(0)) : vld1q_u8(p);
 }
 
-void HELPER(neon_sqdmulh_s)(void *vd, void *vn, void *vm,
-                            void *vq, uint32_t desc)
+static inline void store_vec(void *p, HostVector v, bool half)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], 0, false, false, vq);
+    if (half) {
+        vst1_u8(p, vget_low_u8(v));
+    } else {
+        vst1q_u8(p, v);
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
 }
 
-void HELPER(neon_sqrdmulh_s)(void *vd, void *vn, void *vm,
-                             void *vq, uint32_t desc)
+static inline bool any_sat(HostVector v)
 {
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], 0, false, true, vq);
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
+    return vmaxvq_u8(v) != 0;
 }
 
-void HELPER(neon_sqdmulh_idx_s)(void *vd, void *vn, void *vm,
-                                void *vq, uint32_t desc)
+static inline HostVector QEMU_ALWAYS_INLINE
+sqdmulh_vec(HostVector n, HostVector m, HostVector a, int bits,
+            bool acc, bool sub, bool round, HostVector *qc)
 {
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    intptr_t elements = opr_sz / 4;
-    intptr_t eltspersegment = MIN(16 / 4, elements);
+    if (bits == 16) {
+        int16x8_t x = vreinterpretq_s16_u8(n);
+        int16x8_t y = vreinterpretq_s16_u8(m);
+        int16x8_t r;
+        uint16x8_t sat;
 
-    for (i = 0; i < elements; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, 0, false, false, vq);
+        if (acc) {
+            int16x8_t z = vreinterpretq_s16_u8(a);
+            int32x4_t lo = vshll_n_s16(vget_low_s16(z), 15);
+            int32x4_t hi = vshll_high_n_s16(z, 15);
+
+            if (sub) {
+                lo = vmlsl_s16(lo, vget_low_s16(x), vget_low_s16(y));
+                hi = vmlsl_high_s16(hi, x, y);
+            } else {
+                lo = vmlal_s16(lo, vget_low_s16(x), vget_low_s16(y));
+                hi = vmlal_high_s16(hi, x, y);
+            }
+            r = vqrshrn_high_n_s32(vqrshrn_n_s32(lo, 15), hi, 15);
+            /* A saturated value always differs from the wrapping result. */
+            int16x8_t t = vrshrn_high_n_s32(vrshrn_n_s32(lo, 15), hi, 15);
+
+            sat = veorq_u16(vreinterpretq_u16_s16(t), vreinterpretq_u16_s16(r));
+        } else {
+            r = round ? vqrdmulhq_s16(x, y) : vqdmulhq_s16(x, y);
+            sat = vceqq_s16(vmaxq_s16(x, y), vdupq_n_s16(INT16_MIN));
+        }
+        *qc |= vreinterpretq_u8_u16(sat);
+        return vreinterpretq_u8_s16(r);
+    } else {
+        int32x4_t x = vreinterpretq_s32_u8(n);
+        int32x4_t y = vreinterpretq_s32_u8(m);
+        int32x4_t r;
+        uint32x4_t sat;
+
+        if (acc) {
+            int32x4_t z = vreinterpretq_s32_u8(a);
+            int64x2_t lo = vshll_n_s32(vget_low_s32(z), 31);
+            int64x2_t hi = vshll_high_n_s32(z, 31);
+
+            if (sub) {
+                lo = vmlsl_s32(lo, vget_low_s32(x), vget_low_s32(y));
+                hi = vmlsl_high_s32(hi, x, y);
+            } else {
+                lo = vmlal_s32(lo, vget_low_s32(x), vget_low_s32(y));
+                hi = vmlal_high_s32(hi, x, y);
+            }
+            r = vqrshrn_high_n_s64(vqrshrn_n_s64(lo, 31), hi, 31);
+            int32x4_t t = vrshrn_high_n_s64(vrshrn_n_s64(lo, 31), hi, 31);
+
+            sat = veorq_u32(vreinterpretq_u32_s32(t), vreinterpretq_u32_s32(r));
+        } else {
+            r = round ? vqrdmulhq_s32(x, y) : vqdmulhq_s32(x, y);
+            sat = vceqq_s32(vmaxq_s32(x, y), vdupq_n_s32(INT32_MIN));
+        }
+        *qc |= vreinterpretq_u8_u32(sat);
+        return vreinterpretq_u8_s32(r);
+    }
+}
+#elif defined(__x86_64__) && defined(__SSE2__)
+#define HAVE_X86_SSE2
+typedef __m128i HostVector;
+
+static inline HostVector load_vec(const void *p, bool half)
+{
+    return half ? _mm_loadl_epi64(p) : _mm_loadu_si128(p);
+}
+
+static inline void store_vec(void *p, HostVector v, bool half)
+{
+    if (half) {
+        _mm_storel_epi64(p, v);
+    } else {
+        _mm_storeu_si128(p, v);
+    }
+}
+
+static inline bool any_sat(HostVector v)
+{
+    return _mm_movemask_epi8(v) != 0;
+}
+
+static inline __m128i __attribute__((target("ssse3")))
+mulhrs_h(__m128i x, __m128i y)
+{
+    return _mm_mulhrs_epi16(x, y);
+}
+
+static inline __m128i QEMU_ALWAYS_INLINE
+sqdmulh_h(__m128i x, __m128i y, __m128i a, bool acc, bool sub, bool round,
+          bool ssse3, __m128i *qc)
+{
+    __m128i r, sat;
+
+    if (acc) {
+        __m128i l = _mm_mullo_epi16(x, y);
+        __m128i h = _mm_mulhi_epi16(x, y);
+        __m128i lo = _mm_unpacklo_epi16(l, h);
+        __m128i hi = _mm_unpackhi_epi16(l, h);
+        __m128i bias = _mm_set1_epi16(INT16_MIN);
+        __m128i al = _mm_srai_epi32(_mm_unpacklo_epi16(bias, a), 1);
+        __m128i ah = _mm_srai_epi32(_mm_unpackhi_epi16(bias, a), 1);
+
+        lo = sub ? _mm_sub_epi32(al, lo) : _mm_add_epi32(al, lo);
+        hi = sub ? _mm_sub_epi32(ah, hi) : _mm_add_epi32(ah, hi);
+        /* Overflow iff the two top bits of the wide sum differ. */
+        *qc |= _mm_xor_si128(lo, _mm_slli_epi32(lo, 1)) &
+               _mm_set1_epi32(INT32_MIN);
+        *qc |= _mm_xor_si128(hi, _mm_slli_epi32(hi, 1)) &
+               _mm_set1_epi32(INT32_MIN);
+        return _mm_packs_epi32(_mm_srai_epi32(lo, 15), _mm_srai_epi32(hi, 15));
+    }
+    if (round && ssse3) {
+        r = mulhrs_h(x, y);
+    } else {
+        __m128i hi = _mm_mulhi_epi16(x, y);
+        __m128i lo = _mm_mullo_epi16(x, y);
+
+        /* (lo + 0x4000) >> 15 without overflowing a halfword. */
+        lo = round ? _mm_avg_epu16(_mm_srli_epi16(lo, 14), _mm_setzero_si128())
+                   : _mm_srli_epi16(lo, 15);
+        r = _mm_add_epi16(_mm_add_epi16(hi, hi), lo);
+    }
+    /* The most negative representable product is MIN * MAX >> 15
+     * = -32767. Only the wrapped positive overflow can produce MIN. */
+    sat = _mm_cmpeq_epi16(r, _mm_set1_epi16(INT16_MIN));
+    *qc |= sat;
+    return _mm_xor_si128(r, sat);
+}
+
+/* Extract bits [62:31] of the even and odd doublewords in lane order. */
+static inline __m128i zip_high_s(__m128i e, __m128i o)
+{
+    return _mm_or_si128(_mm_srli_epi64(_mm_slli_epi64(e, 1), 32),
+                         _mm_slli_epi64(_mm_srli_epi64(o, 31), 32));
+}
+
+static inline __m128i __attribute__((target("sse4.1")))
+mul_even_s(__m128i x, __m128i y)
+{
+    return _mm_mul_epi32(x, y);
+}
+
+/* PMULUDQ needs a correction in the high word for each negative operand. */
+static inline void QEMU_ALWAYS_INLINE
+widen_mul_s(__m128i x, __m128i y, bool sse41, __m128i *even, __m128i *odd)
+{
+    __m128i xo = _mm_srli_epi64(x, 32);
+    __m128i yo = _mm_srli_epi64(y, 32);
+
+    if (sse41) {
+        *even = mul_even_s(x, y);
+        *odd = mul_even_s(xo, yo);
+    } else {
+        __m128i corr = _mm_add_epi32(_mm_srai_epi32(x, 31) & y,
+                                     _mm_srai_epi32(y, 31) & x);
+
+        *even = _mm_sub_epi64(_mm_mul_epu32(x, y), _mm_slli_epi64(corr, 32));
+        *odd = _mm_sub_epi64(_mm_mul_epu32(xo, yo),
+                             corr & _mm_set1_epi64x(-INT64_C(4294967296)));
+    }
+}
+
+static inline __m128i QEMU_ALWAYS_INLINE
+sqdmulh_s(__m128i x, __m128i y, __m128i a, bool acc, bool sub, bool round,
+          bool sse41, __m128i *qc)
+{
+    __m128i bias = _mm_set1_epi64x(1 << 30);
+    __m128i e, o, r, sat;
+
+    widen_mul_s(x, y, sse41, &e, &o);
+    if (acc) {
+        /* Split a << 31 between the high word and bit 31. */
+        __m128i high = _mm_srai_epi32(a, 1);
+        __m128i low = _mm_slli_epi32(a, 31) | _mm_set1_epi32(1 << 30);
+        __m128i ae = _mm_unpacklo_epi32(low, high);
+        __m128i ao = _mm_unpackhi_epi32(low, high);
+        __m128i tmp = _mm_unpacklo_epi64(ae, ao);
+
+        ao = _mm_unpackhi_epi64(ae, ao);
+        ae = tmp;
+        e = sub ? _mm_sub_epi64(ae, e) : _mm_add_epi64(ae, e);
+        o = sub ? _mm_sub_epi64(ao, o) : _mm_add_epi64(ao, o);
+    } else if (round) {
+        e = _mm_add_epi64(e, bias);
+        o = _mm_add_epi64(o, bias);
+    }
+    r = zip_high_s(e, o);
+    if (acc) {
+        __m128i high = _mm_srli_epi64(e, 32) |
+                       (o & _mm_set1_epi64x(-INT64_C(4294967296)));
+        __m128i limit = _mm_xor_si128(_mm_srai_epi32(high, 31),
+                                      _mm_set1_epi32(INT32_MAX));
+
+        sat = _mm_srai_epi32(_mm_xor_si128(high, r), 31);
+        r = (limit & sat) | _mm_andnot_si128(sat, r);
+    } else {
+        sat = _mm_cmpeq_epi32(r, _mm_set1_epi32(INT32_MIN));
+        r = _mm_xor_si128(r, sat);
+    }
+    *qc |= sat;
+    return r;
+}
+#endif
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+static inline void QEMU_ALWAYS_INLINE
+sqdmulh_blocks(void *vd, void *vn, void *vm, void *va, uint32_t *vq,
+               intptr_t size, int bits, int idx, bool indexed,
+               bool acc, bool sub, bool round, bool advanced)
+{
+    HostVector qc = { 0 };
+
+    for (intptr_t i = 0; i < size; i += 16) {
+        bool half = size - i == 8;
+        HostVector n = load_vec(vn + i, half);
+        HostVector m, a = { 0 }, r;
+
+        if (!indexed) {
+            m = load_vec(vm + i, half);
+        } else if (bits == 16) {
+            int16_t v = ((int16_t *)(vm + i))[H2(idx)];
+#ifdef HAVE_A64_NEON
+            m = vreinterpretq_u8_s16(vdupq_n_s16(v));
+#else
+            m = _mm_set1_epi16(v);
+#endif
+        } else {
+            int32_t v = ((int32_t *)(vm + i))[H4(idx)];
+#ifdef HAVE_A64_NEON
+            m = vreinterpretq_u8_s32(vdupq_n_s32(v));
+#else
+            m = _mm_set1_epi32(v);
+#endif
+        }
+        if (acc) {
+            a = load_vec(va + i, half);
+        }
+#ifdef HAVE_A64_NEON
+        r = sqdmulh_vec(n, m, a, bits, acc, sub, round, &qc);
+#else
+        if (bits == 16) {
+            r = sqdmulh_h(n, m, a, acc, sub, round, advanced, &qc);
+        } else {
+            r = sqdmulh_s(n, m, a, acc, sub, round, advanced, &qc);
+        }
+#endif
+        store_vec(vd + i, r, half);
+    }
+    if (vq && any_sat(qc)) {
+        *vq = 1;
+    }
+}
+#endif
+
+static inline void QEMU_ALWAYS_INLINE
+do_sqdmulh(void *vd, void *vn, void *vm, void *va, uint32_t *vq,
+           uint32_t desc, int bits, bool indexed, bool sub, bool round,
+           bool acc, bool simd)
+{
+    intptr_t size;
+    int idx = indexed ? simd_data(desc) : 0;
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+    /* simd_desc(16, 16, idx) encodes OPRSZ == MAXSZ as 2. */
+    if (likely(extract32(desc, 0, SIMD_DATA_SHIFT) ==
+               (2 << SIMD_OPRSZ_SHIFT) + 1)) {
+        sqdmulh_blocks(vd, vn, vm, va, vq, 16, bits, idx, indexed,
+                       acc, sub, round, simd);
+        return;
+    }
+    size = simd_oprsz(desc);
+    if (vq && size == 8) {
+        if (bits == 32) {
+            int32_t *d = vd, *n = vn, *m = vm;
+            int32_t mm = indexed ? m[H4(idx)] : 0;
+
+            /* Two lanes need only two scalar products. */
+            for (int i = 0; i < 2; i++) {
+                d[i] = do_sqrdmlah_s(n[i], indexed ? mm : m[i],
+                                      acc ? d[i] : 0, sub, round, vq);
+            }
+        } else {
+            sqdmulh_blocks(vd, vn, vm, va, vq, 8, bits, idx, indexed,
+                           acc, sub, round, simd);
+        }
+        clear_tail(vd, 8, simd_maxsz(desc));
+        return;
+    }
+    sqdmulh_blocks(vd, vn, vm, va, vq, size, bits, idx, indexed,
+                   acc, sub, round, simd);
+#else
+    uint32_t discard;
+    int step;
+
+    size = simd_oprsz(desc);
+    step = indexed ? 16 : size;
+
+    for (intptr_t i = 0; i < size; i += step) {
+        int count = MIN(size - i, step) / (bits / 8);
+
+        if (bits == 16) {
+            int16_t *d = vd + i, *n = vn + i, *m = vm + i;
+            int16_t mm = indexed ? m[H2(idx)] : 0;
+            int16_t *a = acc ? va + i : NULL;
+
+            for (int j = 0; j < count; j++) {
+                d[j] = do_sqrdmlah_h(n[j], indexed ? mm : m[j], acc ? a[j] : 0,
+                                      sub, round, vq ? vq : &discard);
+            }
+        } else {
+            int32_t *d = vd + i, *n = vn + i, *m = vm + i;
+            int32_t mm = indexed ? m[H4(idx)] : 0;
+            int32_t *a = acc ? va + i : NULL;
+
+            for (int j = 0; j < count; j++) {
+                d[j] = do_sqrdmlah_s(n[j], indexed ? mm : m[j], acc ? a[j] : 0,
+                                      sub, round, vq ? vq : &discard);
+            }
         }
     }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmulh_idx_s)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    intptr_t elements = opr_sz / 4;
-    intptr_t eltspersegment = MIN(16 / 4, elements);
-
-    for (i = 0; i < elements; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, 0, false, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmlah_idx_s)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    intptr_t elements = opr_sz / 4;
-    intptr_t eltspersegment = MIN(16 / 4, elements);
-
-    for (i = 0; i < elements; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, d[i + j], false, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(neon_sqrdmlsh_idx_s)(void *vd, void *vn, void *vm,
-                                 void *vq, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    intptr_t elements = opr_sz / 4;
-    intptr_t eltspersegment = MIN(16 / 4, elements);
-
-    for (i = 0; i < elements; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < eltspersegment; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, d[i + j], true, true, vq);
-        }
-    }
-    clear_tail(d, opr_sz, simd_maxsz(desc));
-}
-
-void HELPER(sve2_sqrdmlah_s)(void *vd, void *vn, void *vm,
-                             void *va, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm, *a = va;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], a[i], false, true, &discard);
+#endif
+    if (vq) {
+        clear_tail(vd, size, simd_maxsz(desc));
     }
 }
 
-void HELPER(sve2_sqrdmlsh_s)(void *vd, void *vn, void *vm,
-                             void *va, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm, *a = va;
-    uint32_t discard;
+/*
+ * Specialize the entire loop so a target change never crosses a vector
+ * boundary. SSE2 uses split products for both element widths.
+ */
+#ifdef HAVE_X86_SSE2
+#define MULH_TARGET_16 __attribute__((target("ssse3")))
+#define MULH_TARGET_32 __attribute__((target("sse4.1"), flatten))
+#define MULH_IMPL(NAME, BITS, A, Q, ACC, IDX, SUB, ROUND)                 \
+static void MULH_TARGET_##BITS NAME##_simd(void *vd, void *vn, void *vm,  \
+                                          void *va, void *vq, uint32_t d) \
+{                                                                         \
+    do_sqdmulh(vd, vn, vm, A, Q, d, BITS, IDX, SUB, ROUND, ACC, true);    \
+}                                                                         \
+static void __attribute__((noinline))                                     \
+NAME##_base(void *vd, void *vn, void *vm, void *va, void *vq, uint32_t d) \
+{                                                                         \
+    do_sqdmulh(vd, vn, vm, A, Q, d, BITS, IDX, SUB, ROUND, ACC, false);   \
+}                                                                         \
+static inline void QEMU_ALWAYS_INLINE                                     \
+NAME##_impl(void *vd, void *vn, void *vm, void *va, void *vq, uint32_t d) \
+{                                                                         \
+    if (BITS == 32 ? (cpuinfo & CPUINFO_SSE41)                            \
+                   : ROUND && !ACC && __builtin_cpu_supports("ssse3")) {  \
+        NAME##_simd(vd, vn, vm, va, vq, d);                               \
+    } else {                                                              \
+        NAME##_base(vd, vn, vm, va, vq, d);                               \
+    }                                                                     \
+}
+#else
+#define MULH_IMPL(NAME, BITS, A, Q, ACC, IDX, SUB, ROUND)                 \
+static inline void QEMU_ALWAYS_INLINE                                     \
+NAME##_impl(void *vd, void *vn, void *vm, void *va, void *vq, uint32_t d) \
+{                                                                         \
+    do_sqdmulh(vd, vn, vm, A, Q, d, BITS, IDX, SUB, ROUND, ACC, true);    \
+}
+#endif
 
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], a[i], true, true, &discard);
-    }
+#define DO_NEON_MULH(NAME, BITS, ACC, IDX, SUB, ROUND)                    \
+MULH_IMPL(NAME, BITS, (ACC ? vd : NULL), vq, ACC, IDX, SUB, ROUND)        \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *vq, uint32_t desc)  \
+{                                                                         \
+    NAME##_impl(vd, vn, vm, NULL, vq, desc);                              \
 }
 
-void HELPER(sve2_sqdmulh_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], 0, false, false, &discard);
-    }
+#define DO_SVE_MULH(NAME, BITS, IDX, ROUND)                               \
+MULH_IMPL(NAME, BITS, NULL, NULL, false, IDX, false, ROUND)               \
+void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)            \
+{                                                                         \
+    NAME##_impl(vd, vn, vm, NULL, NULL, desc);                            \
 }
 
-void HELPER(sve2_sqrdmulh_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, opr_sz = simd_oprsz(desc);
-    int32_t *d = vd, *n = vn, *m = vm;
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 4; ++i) {
-        d[i] = do_sqrdmlah_s(n[i], m[i], 0, false, true, &discard);
-    }
+#define DO_SVE_MLAH(NAME, BITS, SUB)                                      \
+MULH_IMPL(NAME, BITS, va, NULL, true, false, SUB, true)                   \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *va, uint32_t desc)  \
+{                                                                         \
+    NAME##_impl(vd, vn, vm, va, NULL, desc);                              \
 }
 
-void HELPER(sve2_sqdmulh_idx_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    uint32_t discard;
+DO_NEON_MULH(neon_sqdmulh_h, 16, false, false, false, false)
+DO_NEON_MULH(neon_sqrdmulh_h, 16, false, false, false, true)
+DO_NEON_MULH(neon_sqdmulh_idx_h, 16, false, true, false, false)
+DO_NEON_MULH(neon_sqrdmulh_idx_h, 16, false, true, false, true)
+DO_NEON_MULH(gvec_qrdmlah_s16, 16, true, false, false, true)
+DO_NEON_MULH(gvec_qrdmlsh_s16, 16, true, false, true, true)
+DO_NEON_MULH(neon_sqrdmlah_idx_h, 16, true, true, false, true)
+DO_NEON_MULH(neon_sqrdmlsh_idx_h, 16, true, true, true, true)
+DO_SVE_MULH(sve2_sqdmulh_h, 16, false, false)
+DO_SVE_MULH(sve2_sqrdmulh_h, 16, false, true)
+DO_SVE_MULH(sve2_sqdmulh_idx_h, 16, true, false)
+DO_SVE_MULH(sve2_sqrdmulh_idx_h, 16, true, true)
+DO_SVE_MLAH(sve2_sqrdmlah_h, 16, false)
+DO_SVE_MLAH(sve2_sqrdmlsh_h, 16, true)
 
-    for (i = 0; i < opr_sz / 4; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < 16 / 4; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, 0, false, false, &discard);
-        }
-    }
-}
+DO_NEON_MULH(neon_sqdmulh_s, 32, false, false, false, false)
+DO_NEON_MULH(neon_sqrdmulh_s, 32, false, false, false, true)
+DO_NEON_MULH(neon_sqdmulh_idx_s, 32, false, true, false, false)
+DO_NEON_MULH(neon_sqrdmulh_idx_s, 32, false, true, false, true)
+DO_NEON_MULH(gvec_qrdmlah_s32, 32, true, false, false, true)
+DO_NEON_MULH(gvec_qrdmlsh_s32, 32, true, false, true, true)
+DO_NEON_MULH(neon_sqrdmlah_idx_s, 32, true, true, false, true)
+DO_NEON_MULH(neon_sqrdmlsh_idx_s, 32, true, true, true, true)
+DO_SVE_MULH(sve2_sqdmulh_s, 32, false, false)
+DO_SVE_MULH(sve2_sqrdmulh_s, 32, false, true)
+DO_SVE_MULH(sve2_sqdmulh_idx_s, 32, true, false)
+DO_SVE_MULH(sve2_sqrdmulh_idx_s, 32, true, true)
+DO_SVE_MLAH(sve2_sqrdmlah_s, 32, false)
+DO_SVE_MLAH(sve2_sqrdmlsh_s, 32, true)
 
-void HELPER(sve2_sqrdmulh_idx_s)(void *vd, void *vn, void *vm, uint32_t desc)
-{
-    intptr_t i, j, opr_sz = simd_oprsz(desc);
-    int idx = simd_data(desc);
-    int32_t *d = vd, *n = vn, *m = (int32_t *)vm + H4(idx);
-    uint32_t discard;
-
-    for (i = 0; i < opr_sz / 4; i += 16 / 4) {
-        int32_t mm = m[i];
-        for (j = 0; j < 16 / 4; ++j) {
-            d[i + j] = do_sqrdmlah_s(n[i + j], mm, 0, false, true, &discard);
-        }
-    }
-}
+#undef DO_NEON_MULH
+#undef MULH_IMPL
+#undef MULH_TARGET_16
+#undef MULH_TARGET_32
+#undef DO_SVE_MULH
+#undef DO_SVE_MLAH
 
 /* Signed saturating rounding doubling multiply-accumulate high half, 64-bit */
 static int64_t do_sat128_d(Int128 r)
