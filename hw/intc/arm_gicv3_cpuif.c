@@ -906,12 +906,18 @@ static inline int icc_num_aprs(GICv3CPUState *cs)
     return aprmax;
 }
 
+static inline uint32_t icc_active_bits(GICv3CPUState *cs, int i)
+{
+    return cs->icc_apr[GICV3_G0][i] | cs->icc_apr[GICV3_G1][i] |
+           cs->icc_apr[GICV3_G1NS][i];
+}
+
 static int icc_highest_active_prio(GICv3CPUState *cs)
 {
     /* Calculate the current running priority based on the set bits
      * in the Active Priority Registers.
      */
-    int i;
+    uint32_t apr;
 
     if (cs->nmi_support) {
         /*
@@ -930,14 +936,20 @@ static int icc_highest_active_prio(GICv3CPUState *cs)
         }
     }
 
-    for (i = 0; i < icc_num_aprs(cs); i++) {
-        uint32_t apr = cs->icc_apr[GICV3_G0][i] |
-            cs->icc_apr[GICV3_G1][i] | cs->icc_apr[GICV3_G1NS][i];
+    /* Up to five preemption bits, only APxR0 is implemented. */
+    apr = icc_active_bits(cs, 0);
+    if (apr) {
+        return ctz32(apr) << (icc_min_bpr(cs) + 1);
+    }
+    if (cs->prebits > 5) {
+        int count = icc_num_aprs(cs);
 
-        if (!apr) {
-            continue;
+        for (int i = 1; i < count; i++) {
+            apr = icc_active_bits(cs, i);
+            if (apr) {
+                return (i * 32 + ctz32(apr)) << (icc_min_bpr(cs) + 1);
+            }
         }
-        return (i * 32 + ctz32(apr)) << (icc_min_bpr(cs) + 1);
     }
     /* No current active interrupts: return idle priority */
     return 0xff;
@@ -1412,19 +1424,17 @@ static int icc_highest_active_group(GICv3CPUState *cs)
     }
 
     for (i = 0; i < ARRAY_SIZE(cs->icc_apr[0]); i++) {
-        int g0ctz = ctz32(cs->icc_apr[GICV3_G0][i]);
-        int g1ctz = ctz32(cs->icc_apr[GICV3_G1][i]);
-        int g1nsctz = ctz32(cs->icc_apr[GICV3_G1NS][i]);
+        uint32_t active = icc_active_bits(cs, i);
+        uint32_t first = active & -active;
 
-        if (g1nsctz < g0ctz && g1nsctz < g1ctz) {
-            return GICV3_G1NS;
+        if (!active) {
+            continue;
         }
-        if (g1ctz < g0ctz) {
-            return GICV3_G1;
-        }
-        if (g0ctz < 32) {
+        /* Preserve the tie break between groups at the lowest set bit. */
+        if (cs->icc_apr[GICV3_G0][i] & first) {
             return GICV3_G0;
         }
+        return cs->icc_apr[GICV3_G1][i] & first ? GICV3_G1 : GICV3_G1NS;
     }
     /* No set active bits? UNPREDICTABLE; return -1 so the caller
      * ignores the spurious EOI attempt.
@@ -2031,6 +2041,23 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
 
     trace_gicv3_icc_generate_sgi(gicv3_redist_affid(cs), irq, irm,
                                  aff, targetlist);
+
+    if (!irm && !targetlist) {
+        return;
+    }
+    if (!irm && is_power_of_2(targetlist)) {
+        /* Compare the whole affinity at once, even on sparse topologies. */
+        uint32_t target = (aff << 8) | ctz32(targetlist);
+
+        for (i = 0; i < s->num_cpu; i++) {
+            GICv3CPUState *ocs = &s->cpu[i];
+
+            if (gicv3_redist_affid(ocs) == target) {
+                gicv3_redist_send_sgi(ocs, grp, irq, ns);
+            }
+        }
+        return;
+    }
 
     for (i = 0; i < s->num_cpu; i++) {
         GICv3CPUState *ocs = &s->cpu[i];
