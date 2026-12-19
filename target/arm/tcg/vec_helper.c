@@ -1959,6 +1959,211 @@ static uint16_t vfp_touszh(float16 x, float_status *fpst)
     return float16_to_uint16_round_to_zero(x, fpst);
 }
 
+enum {
+    HALF_STOH = VF_MIN + 1, HALF_UTOH, HALF_TOS, HALF_TOU
+};
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+typedef uint16_t HalfVec __attribute__((vector_size(16)));
+typedef int16_t SignedHalfVec __attribute__((vector_size(16)));
+typedef uint32_t WordVec __attribute__((vector_size(16)));
+typedef int32_t SignedWordVec __attribute__((vector_size(16)));
+typedef float FloatVec __attribute__((vector_size(16)));
+
+/* Convert four nonnegative integers exactly to binary32, then round the
+ * significand to eleven bits. The caller handles zero and overflow. */
+static inline WordVec int_to_half(WordVec x, WordVec *lost)
+{
+    WordVec f = (WordVec)__builtin_convertvector((SignedWordVec)x, FloatVec);
+
+    *lost |= f & 0x1fff;
+    f += 0xfff + ((f >> 13) & 1);
+    return (f >> 13) - (112 << 10);
+}
+
+static inline HalfVec half_from_int(HalfVec x, bool sign, float_status *s)
+{
+    HalfVec neg = sign ? (HalfVec)((SignedHalfVec)x < 0) : (HalfVec){ 0 };
+    HalfVec mag = (x ^ neg) - neg;
+    WordVec lo, hi, lost = { 0 };
+    HalfVec r;
+
+#ifdef HAVE_A64_NEON
+    lo = vmovl_u16(vget_low_u16(mag));
+    hi = vmovl_high_u16(mag);
+#else
+    lo = (WordVec)_mm_unpacklo_epi16((__m128i)mag, _mm_setzero_si128());
+    hi = (WordVec)_mm_unpackhi_epi16((__m128i)mag, _mm_setzero_si128());
+#endif
+    lo = int_to_half(lo, &lost);
+    hi = int_to_half(hi, &lost);
+    lo &= 0x7fff;
+    hi &= 0x7fff;
+#ifdef HAVE_A64_NEON
+    r = vmovn_high_u32(vmovn_u32(lo), hi);
+#else
+    r = (HalfVec)_mm_packs_epi32((__m128i)lo, (__m128i)hi);
+#endif
+    if (any_sat((HostVector)(lost != 0))) {
+        float_raise(float_flag_inexact, s);
+    }
+    if (!sign && any_sat((HostVector)(mag >= 65520))) {
+        float_raise(float_flag_overflow | float_flag_inexact, s);
+    }
+    return (r & (HalfVec)(mag != 0)) | (neg & 0x8000);
+}
+
+/* Truncate normal numbers and signed zeros. For a nonzero finite half,
+ * the integer magnitude is the eleven-bit significand shifted by E - 25. */
+static inline HalfVec half_to_int(HalfVec x, bool sign, float_status *s)
+{
+    HalfVec mag = x & 0x7fff;
+    HalfVec neg = (HalfVec)((SignedHalfVec)x < 0);
+    HalfVec frac = (mag & 1023) | 1024;
+    HalfVec r, lost, invalid;
+
+#ifdef HAVE_A64_NEON
+    int16x8_t shift = (int16x8_t)(mag >> 10) - 25;
+
+    r = vshlq_u16(frac, shift);
+    lost = (HalfVec)(vshlq_u16(r, -shift) != frac);
+#else
+    /* Generate -2^((E-25) mod 16) exactly so PACKSSDW can represent
+     * -32768. Right shifts use the high word of the unsigned product. */
+    __m128i e = (__m128i)(((((mag >> 10) + 7) & 15) + 383) << 7);
+    __m128i z = _mm_setzero_si128();
+    __m128i lo = _mm_cvttps_epi32(_mm_castsi128_ps(_mm_unpacklo_epi16(z, e)));
+    __m128i hi = _mm_cvttps_epi32(_mm_castsi128_ps(_mm_unpackhi_epi16(z, e)));
+    __m128i factor = _mm_sub_epi16(z, _mm_packs_epi32(lo, hi));
+    HalfVec l = (HalfVec)_mm_mullo_epi16((__m128i)frac, factor);
+    HalfVec h = (HalfVec)_mm_mulhi_epu16((__m128i)frac, factor);
+    HalfVec small = (HalfVec)(mag < 0x3c00);
+    HalfVec right = (HalfVec)(mag < 0x6400);
+
+    r = ((right & h) | (~right & l)) & ~small;
+    lost = small | (right & (HalfVec)(l != 0));
+#endif
+    if (sign) {
+        invalid = (HalfVec)(mag > (0x77ff - neg));
+        r = ((r ^ neg) - neg);
+        r = (r & ~invalid) | ((neg ^ 0x7fff) & invalid);
+    } else {
+        invalid = neg & (HalfVec)(r != 0);
+        r &= ~neg;
+    }
+    if (any_sat((HostVector)invalid)) {
+        float_raise(float_flag_invalid | float_flag_invalid_cvti, s);
+    }
+    if (any_sat((HostVector)(lost & ~invalid & (HalfVec)(mag != 0)))) {
+        float_raise(float_flag_inexact, s);
+    }
+    return r;
+}
+
+static inline HalfVec half_special(HalfVec x)
+{
+    HalfVec mag = x & 0x7fff;
+
+    return (HalfVec)((mag > 0x7c00) | ((mag < 0x400) & (mag != 0)));
+}
+
+static inline bool QEMU_ALWAYS_INLINE
+half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op)
+{
+    HalfVec x = (HalfVec)load_vec(vn, half);
+    HalfVec y = vm ? (HalfVec)load_vec(vm, half) : (HalfVec){ 0 };
+    HalfVec r;
+
+    if (op == HALF_STOH || op == HALF_UTOH) {
+        if (s->float_rounding_mode != float_round_nearest_even ||
+            s->rebias_overflow) {
+            return false;
+        }
+        r = half_from_int(x, op == HALF_STOH, s);
+    } else if (op == HALF_TOS || op == HALF_TOU) {
+        if (any_sat((HostVector)(half_special(x) |
+                                 (HalfVec)((x & 0x7fff) == 0x7c00)))) {
+            return false;
+        }
+        r = half_to_int(x, op == HALF_TOS, s);
+    } else {
+        SignedHalfVec a, b;
+
+        if (any_sat((HostVector)(half_special(x) | half_special(y)))) {
+            return false;
+        }
+        if (op == VF_ACGT || op == VF_ACGE) {
+            a = (SignedHalfVec)(x & 0x7fff);
+            b = (SignedHalfVec)(y & 0x7fff);
+        } else {
+            /* Signed magnitude to two's complement, merging +/- zero. */
+            HalfVec nx = (HalfVec)((SignedHalfVec)x < 0);
+            HalfVec ny = (HalfVec)((SignedHalfVec)y < 0);
+
+            a = (SignedHalfVec)(((x & 0x7fff) ^ nx) - nx);
+            b = (SignedHalfVec)(((y & 0x7fff) ^ ny) - ny);
+        }
+        switch (op) {
+        case VF_CEQ:
+            r = (HalfVec)(a == b);
+            break;
+        case VF_CGT:
+        case VF_ACGT:
+            r = (HalfVec)(a > b);
+            break;
+        case VF_CGE:
+        case VF_ACGE:
+            r = (HalfVec)(a >= b);
+            break;
+        case VF_CLT:
+            r = (HalfVec)(a < b);
+            break;
+        case VF_CLE:
+            r = (HalfVec)(a <= b);
+            break;
+        case VF_MAX:
+            r = (x & (HalfVec)(a > b)) | (y & (HalfVec)(b > a)) | (x & y);
+            break;
+        case VF_MIN:
+            r = (x & (HalfVec)(a <= b)) | (y & (HalfVec)(b <= a));
+            break;
+        default:
+            g_assert_not_reached();
+        }
+    }
+    store_vec(vd, (HostVector)r, half);
+    return true;
+}
+#else
+#define half_block(D, N, M, HALF, S, OP) ((void)(M), false)
+#endif
+
+#define HALF_LOOP(M, OP, EXPR)                                             \
+    intptr_t size = simd_oprsz(desc);                                      \
+    uint16_t *d = vd, *n = vn, *m = M;                                     \
+    for (intptr_t i = 0; i < size / 2; i += 8) {                            \
+        if (!half_block(d + i, n + i, m ? m + i : NULL, size == 8,         \
+                        stat, OP)) {                                       \
+            for (intptr_t j = i; j < i + (size == 8 ? 4 : 8); j++) {       \
+                d[j] = EXPR;                                               \
+            }                                                              \
+        }                                                                  \
+    }                                                                      \
+    clear_tail(vd, size, simd_maxsz(desc))
+
+#define DO_HALF_2(NAME, FUNC, OP)                                          \
+void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
+{                                                                          \
+    HALF_LOOP(NULL, OP, FUNC(n[j], stat));                                 \
+}
+
+#define DO_HALF_3(NAME, FUNC, OP)                                          \
+void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
+                  float_status *stat, uint32_t desc)                       \
+{                                                                          \
+    HALF_LOOP(vm, OP, FUNC(n[j], m[j], stat));                             \
+}
+
 #define DO_2OP_FAST(NAME, FUNC, TYPE, FAST)                                \
 void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
 {                                                                          \
@@ -1994,10 +2199,10 @@ DO_2OP(gvec_uitos, helper_vfp_uitos, uint32_t)
 DO_2OP_FAST(gvec_tosizs, helper_vfp_tosizs, float32,
             vf32_convert(vd, vn, stat, oprsz, true))
 DO_2OP(gvec_touizs, helper_vfp_touizs, float32)
-DO_2OP(gvec_sstoh, int16_to_float16, int16_t)
-DO_2OP(gvec_ustoh, uint16_to_float16, uint16_t)
-DO_2OP(gvec_tosszh, vfp_tosszh, float16)
-DO_2OP(gvec_touszh, vfp_touszh, float16)
+DO_HALF_2(gvec_sstoh, int16_to_float16, HALF_STOH)
+DO_HALF_2(gvec_ustoh, uint16_to_float16, HALF_UTOH)
+DO_HALF_2(gvec_tosszh, vfp_tosszh, HALF_TOS)
+DO_HALF_2(gvec_touszh, vfp_touszh, HALF_TOU)
 
 #define WRAP_CMP0_FWD(FN, CMPOP, TYPE)                          \
     static TYPE TYPE##_##FN##0(TYPE op, float_status *stat)     \
@@ -2015,7 +2220,7 @@ DO_2OP(gvec_touszh, vfp_touszh, float16)
     WRAP_CMP0_##DIRN(FN, CMPOP, float16)                                   \
     WRAP_CMP0_##DIRN(FN, CMPOP, float32)                                   \
     WRAP_CMP0_##DIRN(FN, CMPOP, float64)                                   \
-    DO_2OP(gvec_f##FN##0_h, float16_##FN##0, float16)                      \
+    DO_HALF_2(gvec_f##FN##0_h, float16_##FN##0, OP)                        \
     DO_2OP_FAST(gvec_f##FN##0_s, float32_##FN##0, float32,                 \
                 vf_compare(vd, vn, NULL, oprsz, OP, false))                \
     DO_2OP_FAST(gvec_f##FN##0_d, float64_##FN##0, float64,                 \
@@ -2203,41 +2408,45 @@ DO_3OP(gvec_ah_fabd_h, float16_ah_abd, float16)
 DO_3OP_FP(gvec_ah_fabd_s, float32_ah_abd, 32, ABD)
 DO_3OP_FP(gvec_ah_fabd_d, float64_ah_abd, 64, ABD)
 
-DO_3OP(gvec_fceq_h, float16_ceq, float16)
+DO_HALF_3(gvec_fceq_h, float16_ceq, VF_CEQ)
 DO_3OP_CMP(gvec_fceq_s, float32_ceq, 32, VF_CEQ)
 DO_3OP_CMP(gvec_fceq_d, float64_ceq, 64, VF_CEQ)
 
-DO_3OP(gvec_fcge_h, float16_cge, float16)
+DO_HALF_3(gvec_fcge_h, float16_cge, VF_CGE)
 DO_3OP_CMP(gvec_fcge_s, float32_cge, 32, VF_CGE)
 DO_3OP_CMP(gvec_fcge_d, float64_cge, 64, VF_CGE)
 
-DO_3OP(gvec_fcgt_h, float16_cgt, float16)
+DO_HALF_3(gvec_fcgt_h, float16_cgt, VF_CGT)
 DO_3OP_CMP(gvec_fcgt_s, float32_cgt, 32, VF_CGT)
 DO_3OP_CMP(gvec_fcgt_d, float64_cgt, 64, VF_CGT)
 
-DO_3OP(gvec_facge_h, float16_acge, float16)
+DO_HALF_3(gvec_facge_h, float16_acge, VF_ACGE)
 DO_3OP_CMP(gvec_facge_s, float32_acge, 32, VF_ACGE)
 DO_3OP_CMP(gvec_facge_d, float64_acge, 64, VF_ACGE)
 
-DO_3OP(gvec_facgt_h, float16_acgt, float16)
+DO_HALF_3(gvec_facgt_h, float16_acgt, VF_ACGT)
 DO_3OP_CMP(gvec_facgt_s, float32_acgt, 32, VF_ACGT)
 DO_3OP_CMP(gvec_facgt_d, float64_acgt, 64, VF_ACGT)
 
-DO_3OP(gvec_fmax_h, float16_max, float16)
+DO_HALF_3(gvec_fmax_h, float16_max, VF_MAX)
 DO_3OP_CMP(gvec_fmax_s, float32_max, 32, VF_MAX)
 DO_3OP_CMP(gvec_fmax_d, float64_max, 64, VF_MAX)
 
-DO_3OP(gvec_fmin_h, float16_min, float16)
+DO_HALF_3(gvec_fmin_h, float16_min, VF_MIN)
 DO_3OP_CMP(gvec_fmin_s, float32_min, 32, VF_MIN)
 DO_3OP_CMP(gvec_fmin_d, float64_min, 64, VF_MIN)
 
-DO_3OP(gvec_fmaxnum_h, float16_maxnum, float16)
+DO_HALF_3(gvec_fmaxnum_h, float16_maxnum, VF_MAX)
 DO_3OP_CMP(gvec_fmaxnum_s, float32_maxnum, 32, VF_MAX)
 DO_3OP_CMP(gvec_fmaxnum_d, float64_maxnum, 64, VF_MAX)
 
-DO_3OP(gvec_fminnum_h, float16_minnum, float16)
+DO_HALF_3(gvec_fminnum_h, float16_minnum, VF_MIN)
 DO_3OP_CMP(gvec_fminnum_s, float32_minnum, 32, VF_MIN)
 DO_3OP_CMP(gvec_fminnum_d, float64_minnum, 64, VF_MIN)
+
+#undef DO_HALF_2
+#undef DO_HALF_3
+#undef HALF_LOOP
 
 DO_3OP(gvec_recps_nf_h, float16_recps_nf, float16)
 DO_3OP(gvec_recps_nf_s, float32_recps_nf, float32)
