@@ -1981,7 +1981,8 @@ static inline WordVec int_to_half(WordVec x, WordVec *lost)
     return (f >> 13) - (112 << 10);
 }
 
-static inline HalfVec half_from_int(HalfVec x, bool sign, float_status *s)
+static inline HalfVec half_from_int(HalfVec x, bool sign, float_status *s,
+                                    unsigned scale)
 {
     HalfVec neg = sign ? (HalfVec)((SignedHalfVec)x < 0) : (HalfVec){ 0 };
     HalfVec mag = (x ^ neg) - neg;
@@ -2007,26 +2008,40 @@ static inline HalfVec half_from_int(HalfVec x, bool sign, float_status *s)
     if (any_sat((HostVector)(lost != 0))) {
         float_raise(float_flag_inexact, s);
     }
-    if (!sign && any_sat((HostVector)(mag >= 65520))) {
+    if (!sign && !scale && any_sat((HostVector)(mag >= 65520))) {
         float_raise(float_flag_overflow | float_flag_inexact, s);
     }
+    r -= (uint16_t)(scale << 10);
     return (r & (HalfVec)(mag != 0)) | (neg & 0x8000);
 }
 
-/* Truncate normal numbers and signed zeros. For a nonzero finite half,
- * the integer magnitude is the eleven-bit significand shifted by E - 25. */
-static inline HalfVec half_to_int(HalfVec x, bool sign, float_status *s)
+/*
+ * Shift the eleven-bit significand by E - 25, where E includes the
+ * fixed-point scale. Keep the fraction in units of 2^-16. Below 1/2,
+ * a single sticky bit suffices for all five rounding modes.
+ */
+static inline HalfVec QEMU_ALWAYS_INLINE
+half_to_int(HalfVec x, bool sign, float_status *s, unsigned scale, int mode)
 {
     HalfVec mag = x & 0x7fff;
     HalfVec neg = (HalfVec)((SignedHalfVec)x < 0);
     HalfVec frac = (mag & 1023) | 1024;
-    HalfVec r, lost, invalid;
+    HalfVec r, tail, lost, invalid, over = { 0 };
+
+    if (scale) {
+        uint16_t delta = scale << 10;
+        uint16_t bound = 0x7c00 - delta;
+
+        over = (HalfVec)(mag >= bound);
+        mag += (HalfVec)(mag != 0) & delta;
+        mag = (over & 0x7bff) | (~over & mag);
+    }
 
 #ifdef HAVE_A64_NEON
     int16x8_t shift = (int16x8_t)(mag >> 10) - 25;
 
     r = vshlq_u16(frac, shift);
-    lost = (HalfVec)(vshlq_u16(r, -shift) != frac);
+    tail = vshlq_u16(frac, shift + 16);
 #else
     /* Generate -2^((E-25) mod 16) exactly so PACKSSDW can represent
      * -32768. Right shifts use the high word of the unsigned product. */
@@ -2041,20 +2056,43 @@ static inline HalfVec half_to_int(HalfVec x, bool sign, float_status *s)
     HalfVec right = (HalfVec)(mag < 0x6400);
 
     r = ((right & h) | (~right & l)) & ~small;
-    lost = small | (right & (HalfVec)(l != 0));
+    tail = right & l;
 #endif
+    lost = ((HalfVec)(mag < 0x3800) | (HalfVec)(tail != 0)) &
+           (HalfVec)(mag != 0);
+    switch (mode) {
+    case float_round_nearest_even:
+    case float_round_ties_away: {
+        HalfVec above = (HalfVec)(tail > 0x8000);
+        HalfVec tie = (HalfVec)(tail == 0x8000);
+
+        if (mode == float_round_nearest_even) {
+            tie &= (HalfVec)((r & 1) != 0);
+        }
+        r -= (above | tie) & (HalfVec)(mag >= 0x3800);
+        break;
+    }
+    case float_round_up:
+        r -= lost & ~neg;
+        break;
+    case float_round_down:
+        r -= lost & neg;
+        break;
+    default: /* toward zero */
+        break;
+    }
     if (sign) {
         invalid = (HalfVec)(mag > (0x77ff - neg));
         r = ((r ^ neg) - neg);
         r = (r & ~invalid) | ((neg ^ 0x7fff) & invalid);
     } else {
-        invalid = neg & (HalfVec)(r != 0);
-        r &= ~neg;
+        invalid = over | (neg & (HalfVec)(r != 0));
+        r = (r | over) & ~neg;
     }
     if (any_sat((HostVector)invalid)) {
         float_raise(float_flag_invalid | float_flag_invalid_cvti, s);
     }
-    if (any_sat((HostVector)(lost & ~invalid & (HalfVec)(mag != 0)))) {
+    if (any_sat((HostVector)(lost & ~invalid))) {
         float_raise(float_flag_inexact, s);
     }
     return r;
@@ -2068,7 +2106,8 @@ static inline HalfVec half_special(HalfVec x)
 }
 
 static inline bool QEMU_ALWAYS_INLINE
-half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op)
+half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op,
+           unsigned scale, int mode)
 {
     HalfVec x = (HalfVec)load_vec(vn, half);
     HalfVec y = vm ? (HalfVec)load_vec(vm, half) : (HalfVec){ 0 };
@@ -2076,16 +2115,27 @@ half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op)
 
     if (op == HALF_STOH || op == HALF_UTOH) {
         if (s->float_rounding_mode != float_round_nearest_even ||
-            s->rebias_overflow) {
+            s->rebias_overflow || scale > 16) {
             return false;
         }
-        r = half_from_int(x, op == HALF_STOH, s);
+        if (scale > 14) {
+            HalfVec neg = op == HALF_STOH ? (HalfVec)((SignedHalfVec)x < 0)
+                                          : (HalfVec){ 0 };
+            HalfVec mag = (x ^ neg) - neg;
+            uint16_t min = 1u << (scale - 14);
+
+            if (any_sat((HostVector)((mag != 0) & (mag < min)))) {
+                return false; /* Possible subnormal output and FZ16. */
+            }
+        }
+        r = half_from_int(x, op == HALF_STOH, s, scale);
     } else if (op == HALF_TOS || op == HALF_TOU) {
-        if (any_sat((HostVector)(half_special(x) |
+        if (scale > 16 || (unsigned)mode > float_round_ties_away ||
+            any_sat((HostVector)(half_special(x) |
                                  (HalfVec)((x & 0x7fff) == 0x7c00)))) {
             return false;
         }
-        r = half_to_int(x, op == HALF_TOS, s);
+        r = half_to_int(x, op == HALF_TOS, s, scale, mode);
     } else {
         SignedHalfVec a, b;
 
@@ -2135,15 +2185,15 @@ half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op)
     return true;
 }
 #else
-#define half_block(D, N, M, HALF, S, OP) ((void)(M), false)
+#define half_block(D, N, M, HALF, S, OP, SCALE, MODE) ((void)(M), false)
 #endif
 
-#define HALF_LOOP(M, OP, EXPR)                                             \
+#define HALF_LOOP(M, OP, SCALE, MODE, EXPR)                                \
     intptr_t size = simd_oprsz(desc);                                      \
     uint16_t *d = vd, *n = vn, *m = M;                                     \
     for (intptr_t i = 0; i < size / 2; i += 8) {                            \
         if (!half_block(d + i, n + i, m ? m + i : NULL, size == 8,         \
-                        stat, OP)) {                                       \
+                        stat, OP, SCALE, MODE)) {                          \
             for (intptr_t j = i; j < i + (size == 8 ? 4 : 8); j++) {       \
                 d[j] = EXPR;                                               \
             }                                                              \
@@ -2154,14 +2204,14 @@ half_block(void *vd, void *vn, void *vm, bool half, float_status *s, int op)
 #define DO_HALF_2(NAME, FUNC, OP)                                          \
 void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
 {                                                                          \
-    HALF_LOOP(NULL, OP, FUNC(n[j], stat));                                 \
+    HALF_LOOP(NULL, OP, 0, float_round_to_zero, FUNC(n[j], stat));         \
 }
 
 #define DO_HALF_3(NAME, FUNC, OP)                                          \
 void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
                   float_status *stat, uint32_t desc)                       \
 {                                                                          \
-    HALF_LOOP(vm, OP, FUNC(n[j], m[j], stat));                             \
+    HALF_LOOP(vm, OP, 0, float_round_to_zero, FUNC(n[j], m[j], stat));     \
 }
 
 #define DO_2OP_FAST(NAME, FUNC, TYPE, FAST)                                \
@@ -2446,7 +2496,6 @@ DO_3OP_CMP(gvec_fminnum_d, float64_minnum, 64, VF_MIN)
 
 #undef DO_HALF_2
 #undef DO_HALF_3
-#undef HALF_LOOP
 
 DO_3OP(gvec_recps_nf_h, float16_recps_nf, float16)
 DO_3OP(gvec_recps_nf_s, float32_recps_nf, float32)
@@ -4157,6 +4206,24 @@ DO_3OP_PAIR(gvec_uminp_s, MIN, uint32_t, H4, uint32x4_t, _u32)
 #undef PAIR_MAX
 #undef DO_3OP_PAIR
 
+#define DO_HALF_FIXED(NAME, FUNC, OP)                                      \
+void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
+{                                                                          \
+    int scale = simd_data(desc);                                           \
+    HALF_LOOP(NULL, OP, scale, float_round_to_zero,                        \
+              FUNC(n[j], scale, stat));                                    \
+}
+
+#define DO_HALF_RMODE(NAME, FUNC, OP)                                      \
+void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)   \
+{                                                                          \
+    int mode = simd_data(desc);                                            \
+    FloatRoundMode prev = get_float_rounding_mode(stat);                   \
+    set_float_rounding_mode(mode, stat);                                   \
+    HALF_LOOP(NULL, OP, 0, mode, FUNC(n[j], 0, stat));                     \
+    set_float_rounding_mode(prev, stat);                                   \
+}
+
 #define DO_VCVT_FIXED_FAST(NAME, FUNC, TYPE, FAST)                          \
     void HELPER(NAME)(void *vd, void *vn, float_status *stat, uint32_t desc)\
     {                                                                       \
@@ -4180,16 +4247,16 @@ DO_VCVT_FIXED(gvec_vcvt_ud, helper_vfp_uqtod, uint64_t)
 DO_VCVT_FIXED_FAST(gvec_vcvt_sf, helper_vfp_sltos, uint32_t,
                    !shift && vf32_convert(vd, vn, fpst, oprsz, false))
 DO_VCVT_FIXED(gvec_vcvt_uf, helper_vfp_ultos, uint32_t)
-DO_VCVT_FIXED(gvec_vcvt_sh, helper_vfp_shtoh, uint16_t)
-DO_VCVT_FIXED(gvec_vcvt_uh, helper_vfp_uhtoh, uint16_t)
+DO_HALF_FIXED(gvec_vcvt_sh, helper_vfp_shtoh, HALF_STOH)
+DO_HALF_FIXED(gvec_vcvt_uh, helper_vfp_uhtoh, HALF_UTOH)
 
 DO_VCVT_FIXED(gvec_vcvt_rz_ds, helper_vfp_tosqd_round_to_zero, uint64_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_du, helper_vfp_touqd_round_to_zero, uint64_t)
 DO_VCVT_FIXED_FAST(gvec_vcvt_rz_fs, helper_vfp_tosls_round_to_zero, uint32_t,
                    !shift && vf32_convert(vd, vn, fpst, oprsz, true))
 DO_VCVT_FIXED(gvec_vcvt_rz_fu, helper_vfp_touls_round_to_zero, uint32_t)
-DO_VCVT_FIXED(gvec_vcvt_rz_hs, helper_vfp_toshh_round_to_zero, uint16_t)
-DO_VCVT_FIXED(gvec_vcvt_rz_hu, helper_vfp_touhh_round_to_zero, uint16_t)
+DO_HALF_FIXED(gvec_vcvt_rz_hs, helper_vfp_toshh_round_to_zero, HALF_TOS)
+DO_HALF_FIXED(gvec_vcvt_rz_hu, helper_vfp_touhh_round_to_zero, HALF_TOU)
 
 #undef DO_VCVT_FIXED_FAST
 #undef DO_VCVT_FIXED
@@ -4220,11 +4287,14 @@ DO_VCVT_RMODE_FAST(gvec_vcvt_rm_ss, helper_vfp_tosls, uint32_t,
                    rmode == float_round_to_zero &&
                    vf32_convert(vd, vn, fpst, oprsz, true))
 DO_VCVT_RMODE(gvec_vcvt_rm_us, helper_vfp_touls, uint32_t)
-DO_VCVT_RMODE(gvec_vcvt_rm_sh, helper_vfp_toshh, uint16_t)
-DO_VCVT_RMODE(gvec_vcvt_rm_uh, helper_vfp_touhh, uint16_t)
+DO_HALF_RMODE(gvec_vcvt_rm_sh, helper_vfp_toshh, HALF_TOS)
+DO_HALF_RMODE(gvec_vcvt_rm_uh, helper_vfp_touhh, HALF_TOU)
 
 #undef DO_VCVT_RMODE_FAST
 #undef DO_VCVT_RMODE
+#undef DO_HALF_FIXED
+#undef DO_HALF_RMODE
+#undef HALF_LOOP
 
 #define DO_VRINT_RMODE(NAME, FUNC, TYPE)                                \
     void HELPER(NAME)(void *vd, void *vn, float_status *fpst, uint32_t desc) \
