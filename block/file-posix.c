@@ -2585,7 +2585,7 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
            QEMUIOVector *qiov, int type, int flags)
 {
     BDRVRawState *s = bs->opaque;
-    RawPosixAIOData acb;
+    QEMU_UNINITIALIZED RawPosixAIOData acb;
     int ret;
     uint64_t offset = *offset_ptr;
 
