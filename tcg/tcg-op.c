@@ -36,18 +36,47 @@
  */
 #define NI  __attribute__((noinline))
 
+/*
+ * Fixed-arity emitters normally append a fresh op.  Keep the allocation
+ * next to the argument stores so the arguments can stay in registers.
+ * Leave reuse (including the original capacity) and insertion before an
+ * existing op to tcg_emit_op.
+ */
+static inline QEMU_ALWAYS_INLINE
+TCGOp *gen_op(TCGOpcode opc, TCGType type, unsigned nargs)
+{
+    TCGContext *s = tcg_ctx;
+    TCGOp *op;
+
+    if (unlikely(s->emit_before_op || !QTAILQ_EMPTY(&s->free_ops))) {
+        op = tcg_emit_op(opc, nargs);
+    } else {
+        /* Match the minimum capacity and header reset in tcg_op_alloc. */
+        nargs = MAX(4, nargs);
+        op = tcg_malloc(sizeof(*op) + sizeof(TCGArg) * nargs);
+        memset(op, 0, offsetof(TCGOp, link));
+        op->opc = opc;
+        op->nargs = nargs;
+        tcg_debug_assert(op->nargs == nargs);
+        s->nb_ops++;
+        QTAILQ_INSERT_TAIL(&s->ops, op, link);
+    }
+    TCGOP_TYPE(op) = type;
+    return op;
+}
+
 TCGOp * NI tcg_gen_op1(TCGOpcode opc, TCGType type, TCGArg a1)
 {
-    TCGOp *op = tcg_emit_op(opc, 1);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 1);
+
     op->args[0] = a1;
     return op;
 }
 
 TCGOp * NI tcg_gen_op2(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2)
 {
-    TCGOp *op = tcg_emit_op(opc, 2);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 2);
+
     op->args[0] = a1;
     op->args[1] = a2;
     return op;
@@ -56,8 +85,8 @@ TCGOp * NI tcg_gen_op2(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2)
 TCGOp * NI tcg_gen_op3(TCGOpcode opc, TCGType type, TCGArg a1,
                        TCGArg a2, TCGArg a3)
 {
-    TCGOp *op = tcg_emit_op(opc, 3);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 3);
+
     op->args[0] = a1;
     op->args[1] = a2;
     op->args[2] = a3;
@@ -67,8 +96,8 @@ TCGOp * NI tcg_gen_op3(TCGOpcode opc, TCGType type, TCGArg a1,
 TCGOp * NI tcg_gen_op4(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
                        TCGArg a3, TCGArg a4)
 {
-    TCGOp *op = tcg_emit_op(opc, 4);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 4);
+
     op->args[0] = a1;
     op->args[1] = a2;
     op->args[2] = a3;
@@ -79,8 +108,8 @@ TCGOp * NI tcg_gen_op4(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
 TCGOp * NI tcg_gen_op5(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
                        TCGArg a3, TCGArg a4, TCGArg a5)
 {
-    TCGOp *op = tcg_emit_op(opc, 5);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 5);
+
     op->args[0] = a1;
     op->args[1] = a2;
     op->args[2] = a3;
@@ -92,8 +121,8 @@ TCGOp * NI tcg_gen_op5(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
 TCGOp * NI tcg_gen_op6(TCGOpcode opc, TCGType type, TCGArg a1, TCGArg a2,
                        TCGArg a3, TCGArg a4, TCGArg a5, TCGArg a6)
 {
-    TCGOp *op = tcg_emit_op(opc, 6);
-    TCGOP_TYPE(op) = type;
+    TCGOp *op = gen_op(opc, type, 6);
+
     op->args[0] = a1;
     op->args[1] = a2;
     op->args[2] = a3;
