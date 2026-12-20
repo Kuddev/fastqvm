@@ -28,7 +28,7 @@ size_t iov_from_buf_full(const struct iovec *iov, unsigned int iov_cnt,
     size_t done;
     unsigned int i;
     for (i = 0, done = 0; i < iov_cnt && done < bytes; i++) {
-        if (offset < iov[i].iov_len) {
+        if (likely(offset < iov[i].iov_len)) {
             size_t len = MIN(iov[i].iov_len - offset, bytes - done);
             memcpy(iov[i].iov_base + offset, buf + done, len);
             done += len;
@@ -46,7 +46,7 @@ size_t iov_to_buf_full(const struct iovec *iov, const unsigned int iov_cnt,
     size_t done;
     unsigned int i;
     for (i = 0, done = 0; i < iov_cnt && done < bytes; i++) {
-        if (offset < iov[i].iov_len) {
+        if (likely(offset < iov[i].iov_len)) {
             size_t len = MIN(iov[i].iov_len - offset, bytes - done);
             memcpy(buf + done, iov[i].iov_base + offset, len);
             done += len;
@@ -278,7 +278,7 @@ unsigned iov_copy(struct iovec *dst_iov, unsigned int dst_iov_cnt,
     for (; iov_cnt; iov++, iov_cnt--) {
         size_t len = iov->iov_len;
 
-        if (offset >= len) {
+        if (unlikely(offset >= len)) {
             offset -= len;
             /* A zero-byte slice inside a segment still emits one entry. */
             if (!offset && !bytes) {
@@ -287,8 +287,9 @@ unsigned iov_copy(struct iovec *dst_iov, unsigned int dst_iov_cnt,
             continue;
         }
         len = MIN(bytes, len - offset);
-        dst_iov[j].iov_base = iov->iov_base + offset;
-        dst_iov[j].iov_len = len;
+        dst_iov->iov_base = iov->iov_base + offset;
+        dst_iov->iov_len = len;
+        dst_iov++;
         j++;
         bytes -= len;
         if (!bytes || j == dst_iov_cnt) {
