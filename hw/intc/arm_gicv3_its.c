@@ -32,72 +32,93 @@ struct GICv3ITSClass {
     ResettablePhases parent_phases;
 };
 
+typedef struct ITSRAMRange {
+    hwaddr start;
+    hwaddr size;
+    const uint8_t *ptr;
+} ITSRAMRange;
+
 /*
- * Cache only the largest plain RAM section in the GIC DMA address space.
+ * Cache the two largest plain RAM sections in the GIC DMA address space.
  * DTEs, ITEs and CTEs are still fetched on every translation. In particular
  * a command, guest write or migration can change a table without changing
  * the address space at all.
  *
  * The BQL serializes the ITS MMIO callbacks and topology updates. Disable
- * the shortcut at begin and publish the new extent only at commit, after
+ * the shortcut at begin and publish new extents only at commit, after
  * the new FlatView has been installed.
  */
 typedef struct GICv3ITS {
     GICv3ITSState parent_obj;
     MemoryListener listener;
-    hwaddr ram_start;
-    hwaddr ram_size;
-    hwaddr next_size;
-    uint8_t *ram_ptr;
+    ITSRAMRange ram[2];
+    bool updating;
 } GICv3ITS;
 
 static void its_ram_begin(MemoryListener *listener)
 {
     GICv3ITS *its = container_of(listener, GICv3ITS, listener);
 
-    its->ram_ptr = NULL;
-    its->ram_size = 0;
-    its->next_size = 0;
+    its->updating = true;
+    memset(its->ram, 0, sizeof(its->ram));
 }
 
 static void its_ram_region(MemoryListener *listener, MemoryRegionSection *sec)
 {
     GICv3ITS *its = container_of(listener, GICv3ITS, listener);
     MemoryRegion *mr = sec->mr;
+    hwaddr start = sec->offset_within_address_space;
     hwaddr size = int128_getlo(sec->size);
+    hwaddr page_size = qemu_target_page_size();
+    hwaddr skip = -start & (page_size - 1);
+    unsigned slot = 1;
 
-    /* A partial page may be split off by flatview_add_to_dispatch(). */
-    if (size <= its->next_size || !memory_region_is_ram(mr) ||
-        !QEMU_IS_ALIGNED(sec->offset_within_address_space | size,
-                         qemu_target_page_size()) ||
+    /* Match the whole-page section in flatview_add_to_dispatch(). */
+    if (size <= skip) {
+        return;
+    }
+    size = ROUND_DOWN(size - skip, page_size);
+    if (size <= its->ram[1].size || !memory_region_is_ram(mr) ||
         sec->readonly || memory_region_is_ram_device(mr) ||
         memory_region_is_protected(mr) || memory_region_has_guest_memfd(mr) ||
         memory_region_has_ram_discard_manager(mr) ||
         memory_region_is_iommu(mr) || xen_enabled()) {
         return;
     }
-    its->next_size = size;
-    its->ram_start = sec->offset_within_address_space;
-    its->ram_ptr = memory_region_get_ram_ptr(mr) + sec->offset_within_region;
+    if (size > its->ram[0].size) {
+        its->ram[1] = its->ram[0];
+        slot = 0;
+    }
+    its->ram[slot] = (ITSRAMRange) {
+        .start = start + skip,
+        .size = size,
+        .ptr = memory_region_get_ram_ptr(mr) + sec->offset_within_region + skip,
+    };
 }
 
 static void its_ram_commit(MemoryListener *listener)
 {
     GICv3ITS *its = container_of(listener, GICv3ITS, listener);
 
-    its->ram_size = its->next_size;
+    its->updating = false;
 }
 
-static inline uint64_t its_table_load(GICv3ITSState *s, hwaddr addr,
-                                      unsigned size, MemTxResult *res)
+static inline QEMU_ALWAYS_INLINE uint64_t
+its_table_load(GICv3ITSState *s, hwaddr addr, unsigned size, MemTxResult *res)
 {
     GICv3ITS *its = container_of(s, GICv3ITS, parent_obj);
-    hwaddr offset = addr - its->ram_start;
+    const ITSRAMRange *ram = &its->ram[0];
+    hwaddr offset = addr - ram->start;
     AddressSpace *as = &s->gicv3->dma_as;
 
-    if (likely(offset < its->ram_size && size <= its->ram_size - offset)) {
+    if (unlikely(offset >= ram->size)) {
+        ram = &its->ram[1];
+        offset = addr - ram->start;
+    }
+    if (likely(offset < ram->size && size <= ram->size - offset &&
+               !its->updating)) {
         RCU_READ_LOCK_GUARD();
-        const uint8_t *p = its->ram_ptr + offset;
+        const uint8_t *p = ram->ptr + offset;
         uint64_t value;
 
         *res = MEMTX_OK;
