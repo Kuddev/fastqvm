@@ -1565,38 +1565,47 @@ uint64_t HELPER(neon_narrow_sat_s16)(CPUARMState *env, uint64_t x)
 }
 #endif
 
-/* Only the low 32-bits of output are significant. */
+/*
+ * The 64-to-32 helpers receive a single lane. Signed output fits iff
+ * sign-extending bit 31 reproduces x. Both unsigned destinations require
+ * zero in the upper word, including for signed-to-unsigned conversion.
+ */
+static inline uint32_t QEMU_ALWAYS_INLINE
+neon_narrow_sat32(CPUARMState *env, uint64_t x, bool src_signed, bool dst_signed)
+{
+    bool sat = dst_signed ? (int64_t)x != (int32_t)x : x > UINT32_MAX;
+
+    if (sat) {
+        SET_QC();
+#ifndef HAVE_A64_NEON
+        uint32_t sign = src_signed ? (int64_t)x >> 63 : 0;
+
+        return sign ^ (dst_signed ? INT32_MAX : UINT32_MAX);
+#endif
+    }
+#ifdef HAVE_A64_NEON
+    if (dst_signed) {
+        return vqmovnd_s64(x);
+    }
+    return src_signed ? vqmovund_s64(x) : vqmovnd_u64(x);
+#else
+    return x;
+#endif
+}
+
 uint64_t HELPER(neon_unarrow_sat32)(CPUARMState *env, uint64_t x)
 {
-    if (x & 0x8000000000000000ull) {
-        SET_QC();
-        return 0;
-    }
-    if (x > 0xffffffffu) {
-        SET_QC();
-        return 0xffffffffu;
-    }
-    return x;
+    return neon_narrow_sat32(env, x, true, false);
 }
 
-/* Only the low 32-bits of output are significant. */
 uint64_t HELPER(neon_narrow_sat_u32)(CPUARMState *env, uint64_t x)
 {
-    if (x > 0xffffffffu) {
-        SET_QC();
-        return 0xffffffffu;
-    }
-    return x;
+    return neon_narrow_sat32(env, x, false, false);
 }
 
-/* Only the low 32-bits of output are significant. */
 uint64_t HELPER(neon_narrow_sat_s32)(CPUARMState *env, uint64_t x)
 {
-    if ((int64_t)x != (int32_t)x) {
-        SET_QC();
-        return (uint32_t)((int64_t)x >> 63) ^ 0x7fffffff;
-    }
-    return (uint32_t)x;
+    return neon_narrow_sat32(env, x, true, true);
 }
 
 uint64_t HELPER(neon_widen_u8)(uint32_t x)
@@ -1707,9 +1716,9 @@ uint64_t HELPER(neon_addl_saturate_s32)(CPUARMState *env, uint64_t a, uint64_t b
 
     /* Equal sign bits cancel in the sum. Mask them before adding so
      * carry from the low word cannot propagate to the high word. */
-    if (((a ^ sum) & ~(a ^ b)) & ~mask) {
-        SET_QC();
-    }
+    uint64_t sat = (a ^ sum) & ~(a ^ b) & ~mask;
+
+    env->vfp.qc[0] = sat ? 1 : env->vfp.qc[0];
     return vget_lane_u64((uint64x1_t)vqadd_s32(vcreate_s32(a),
                                                vcreate_s32(b)), 0);
 #elif defined(HAVE_X86_SSE2)
