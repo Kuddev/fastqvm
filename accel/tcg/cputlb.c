@@ -89,7 +89,270 @@
  */
 QEMU_BUILD_BUG_ON(sizeof(vaddr) > sizeof(run_on_cpu_data));
 
+QEMU_BUILD_BUG_ON(TLB_FILL_TTBR1_GLOBAL & (TLB_FLAGS_MASK | TLB_SLOW_FLAGS_MASK));
+QEMU_BUILD_BUG_ON(sizeof(CPUNegativeOffsetState) -
+                  offsetof(CPUNegativeOffsetState,
+                           tlb.f[NB_MMU_MODES - 1].mask) > 128);
+QEMU_BUILD_BUG_ON(sizeof(CPUNegativeOffsetState) -
+                  offsetof(CPUNegativeOffsetState,
+                           tlb.f[NB_MMU_MODES - 1].table) > 128);
+
 #define ALL_MMUIDX_BITS ((1ULL << NB_MMU_MODES) - 1)
+
+/* Shared by the MMU modes of one vCPU. Only the owner replaces slots.
+ * Keep the dispatch section itself for fulltlb, never &pin.mrs: entries
+ * can outlive replacement of a cache slot. */
+typedef struct TLBSection {
+    MemoryRegionCache pin;
+    MemoryRegionSection *section;
+    ram_addr_t ram_base;
+} TLBSection;
+
+typedef struct CPUTLBRamCache {
+    TLBSection slots[2];
+    AddressSpaceDispatch *dispatch;
+    unsigned next;
+    MemoryRegion *main_ram;
+    bool stats;
+    uintptr_t peak;
+    uint64_t samples, probes, reads, writes, invalidations;
+    /* Remote resetters serialize under c.lock. Reports run unlocked. */
+    aligned_uint64_t revokes;
+} CPUTLBRamCache;
+
+/* The owner changes the interval only under c.lock. A remote dirty reset
+ * can revoke writes under the same lock, even after all the matching TLB
+ * entries have been evicted. Readers sample w_limit atomically. */
+static void physmap_invalidate(CPUTLBDescFast *fast)
+{
+    if (fast->linear.r_limit || fast->linear_seed) {
+        if (unlikely(fast->ram_cache->stats)) {
+            fast->ram_cache->invalidations++;
+        }
+        qatomic_set(&fast->linear.w_limit, 0);
+        fast->linear.r_limit = 0;
+        fast->linear_seed = false;
+        fast->seed_write = false;
+    }
+}
+
+/* Interval intersection modulo 2^bits, including a TBI alias or wrap.
+ * An unpublished first page must participate in all revocations too. */
+static inline bool physmap_overlaps(CPUTLBDescFast *fast, uintptr_t addr,
+                                     uintptr_t len, uintptr_t mask)
+{
+    CPUTLBLinearPhysmap *m = &fast->linear;
+    uintptr_t span = fast->linear_seed ? TARGET_PAGE_SIZE : m->r_limit;
+
+    return span && len && (((addr - m->va_base) & mask) < span ||
+                           ((m->va_base - addr) & mask) < len);
+}
+
+static inline void physmap_reset_dirty(CPUTLBDescFast *fast, uintptr_t start,
+                                        uintptr_t length)
+{
+    CPUTLBLinearPhysmap *m = &fast->linear;
+
+    if ((m->w_limit || fast->seed_write) &&
+        physmap_overlaps(fast, start - m->addend, length, UINTPTR_MAX)) {
+        fast->seed_write = false;
+        /* An x86 JIT store that observes zero can immediately retry the
+         * main table. Publish its NOTDIRTY tags before closing this gate. */
+        qatomic_store_release(&m->w_limit, 0);
+        if (unlikely(fast->ram_cache->stats)) {
+            CPUTLBRamCache *cache = fast->ram_cache;
+
+            qatomic_set_u64(&cache->revokes, cache->revokes + 1);
+        }
+    }
+}
+
+/* The target vouches for the final global TTBR1 leaf. Only bare SoftMMU
+ * tags grant access. Never interpolate an unobserved page, even within
+ * one block descriptor. Writes form a prefix and cannot skip a hole. */
+static void physmap_record(CPUTLBDescFast *fast, uintptr_t page,
+                            const CPUTLBEntry *tn, bool eligible)
+{
+    CPUTLBLinearPhysmap *m = &fast->linear;
+    CPUTLBRamCache *cache = fast->ram_cache;
+    uintptr_t size = TARGET_PAGE_SIZE;
+    uintptr_t off = page - m->va_base;
+    bool write = tn->addr_write == page;
+
+    if (!eligible || tn->addr_read != page || m->addend != tn->addend) {
+        if (physmap_overlaps(fast, page, size, UINTPTR_MAX)) {
+            physmap_invalidate(fast);
+        }
+        if (!eligible || tn->addr_read != page || m->r_limit) {
+            return;
+        }
+    }
+    if (unlikely(cache->stats)) {
+        cache->samples++;
+    }
+    if (!m->r_limit) {
+        if (!fast->linear_seed || m->addend != tn->addend ||
+            (off != size && off != -size)) {
+            m->va_base = page;
+            m->addend = tn->addend;
+            fast->linear_seed = true;
+            fast->seed_write = write;
+            return;
+        }
+        m->r_limit = size;
+        m->w_limit = fast->seed_write ? size : 0;
+        fast->linear_seed = fast->seed_write = false;
+    }
+    if (off == -size) {
+        m->va_base = page;
+        m->r_limit += size;
+        m->w_limit = write ? m->w_limit + size : 0;
+    } else if (off <= m->r_limit) {
+        if (off == m->r_limit) {
+            m->r_limit += size;
+        }
+        if (write && off == m->w_limit) {
+            m->w_limit += size;
+        } else if (!write && off < m->w_limit) {
+            m->w_limit = off;
+        }
+    }
+    if (unlikely(cache->stats)) {
+        cache->peak = MAX(cache->peak, m->r_limit);
+    }
+}
+
+static void physmap_report(CPUState *cpu, CPUTLBRamCache *cache)
+{
+    info_report("physmap cpu=%d samples=%" PRIu64 " peak_bytes=%" PRIuPTR
+                " probes=%" PRIu64 " reads=%" PRIu64 " writes=%" PRIu64
+                " invalidations=%" PRIu64 " revokes=%" PRIu64,
+                cpu->cpu_index, cache->samples, cache->peak, cache->probes,
+                cache->reads, cache->writes, cache->invalidations,
+                qatomic_read_u64(&cache->revokes));
+}
+
+static inline void *physmap_host(CPUState *cpu, int idx, vaddr addr,
+                                  MMUAccessType type, unsigned size)
+{
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, idx);
+    CPUTLBLinearPhysmap *m = &fast->linear;
+    uintptr_t off = addr - m->va_base;
+    uintptr_t limit;
+    CPUTLBRamCache *cache;
+
+    if (!m->r_limit || type == MMU_INST_FETCH) {
+        return NULL;
+    }
+    cache = fast->ram_cache;
+    if (unlikely(cache->stats)) {
+        if ((++cache->probes & 0xfffff) == 0) {
+            physmap_report(cpu, cache);
+        }
+    }
+    limit = type == MMU_DATA_STORE ? qatomic_read(&m->w_limit) : m->r_limit;
+    if (off >= limit || size > limit - off ||
+        size > -(addr | TARGET_PAGE_MASK) ||
+        !QTAILQ_EMPTY(&cpu->watchpoints) || cpu->singlestep_enabled ||
+        (cpu->tcg_cflags & CF_NOIRQ) ||
+        cache->slots[0].pin.fv != address_space_to_flatview(cpu->as) ||
+        cache->dispatch != cache->slots[0].pin.fv->dispatch) {
+        return NULL;
+    }
+    if (unlikely(cache->stats)) {
+        if (type == MMU_DATA_STORE) {
+            cache->writes++;
+        } else {
+            cache->reads++;
+        }
+    }
+    return (void *)((uintptr_t)addr + m->addend);
+}
+
+static void tlb_ram_clear(CPUTLBRamCache *cache)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->slots); i++) {
+        address_space_cache_destroy(&cache->slots[i].pin);
+    }
+    cache->next = 0;
+    cache->dispatch = NULL;
+}
+
+/* address_space_translate_for_iotlb starts at the published FlatView.
+ * Its dispatch sections are immutable after publication. Pinning the view
+ * prevents ABA across cpu_exec RCU epochs. Never dereference a borrowed
+ * section until the current view and dispatch have both matched. */
+static inline TLBSection *tlb_ram_lookup(CPUTLBRamCache *cache,
+                                         CPUState *cpu, hwaddr pa)
+{
+    FlatView *fv = address_space_to_flatview(cpu->as);
+
+    if (unlikely(cache->slots[0].pin.fv != fv ||
+                 cache->dispatch != fv->dispatch)) {
+        if (cache->slots[0].pin.fv) {
+            qemu_spin_lock(&cpu->neg.tlb.c.lock);
+            for (MMUIdxMap work = cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+                physmap_invalidate(cpu_tlb_fast(cpu, ctz32(work)));
+            }
+            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+            tlb_ram_clear(cache);
+        }
+        return NULL;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->slots); i++) {
+        TLBSection *slot = &cache->slots[i];
+
+        if (slot->pin.fv &&
+            pa - slot->pin.mrs.offset_within_address_space < slot->pin.len) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+/* Keep the temporary pin and retranslation off the cache-hit path. */
+static __attribute__((noinline))
+TLBSection *tlb_ram_insert(CPUTLBRamCache *cache, AddressSpace *as,
+                           MemoryRegionSection *s, hwaddr pa,
+                           hwaddr xlat, uintptr_t host, ram_addr_t ram)
+{
+    MemoryRegion *mr = s->mr;
+    hwaddr base = s->offset_within_address_space;
+    hwaddr len = int128_getlo(s->size);
+    hwaddr off = pa - base;
+    MemoryRegionCache pin = {};
+    TLBSection *slot;
+
+    /* Re-translate the original range in the source view. In particular
+     * an IOMMU's target section alone cannot authorize direct PA hits. */
+    if (!s->fv || s->fv != address_space_to_flatview(as) ||
+        (cache->slots[0].pin.fv && cache->slots[0].pin.fv != s->fv) ||
+        int128_gethi(s->size) || len > INT64_MAX || len > SIZE_MAX ||
+        off >= len || xlat != s->offset_within_region + off ||
+        ((base | len | s->offset_within_region) & ~TARGET_PAGE_MASK) ||
+        !mr->ram_block || memory_region_is_ram_device(mr) || mr->rom_device ||
+        mr->subpage || memory_region_is_iommu(mr) ||
+        memory_region_is_protected(mr) || memory_region_has_guest_memfd(mr) ||
+        memory_region_has_ram_discard_manager(mr) ||
+        qemu_ram_get_used_length(mr->ram_block) !=
+        qemu_ram_get_max_length(mr->ram_block)) {
+        return NULL;
+    }
+    if (address_space_cache_init(&pin, as, base, len, false) != (int64_t)len ||
+        !pin.ptr || pin.fv != s->fv || !MemoryRegionSection_eq(&pin.mrs, s) ||
+        (uintptr_t)pin.ptr + off != host) {
+        address_space_cache_destroy(&pin);
+        return NULL;
+    }
+    slot = &cache->slots[cache->next];
+    address_space_cache_destroy(&slot->pin);
+    slot->pin = pin;
+    slot->section = s;
+    slot->ram_base = ram - off;
+    cache->dispatch = pin.fv->dispatch;
+    cache->next ^= 1;
+    return slot;
+}
 
 static inline size_t tlb_n_entries(CPUTLBDescFast *fast)
 {
@@ -145,7 +408,8 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
-static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+static inline void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr page_addr,
+                                            vaddr npages)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     int i, i0;
@@ -163,12 +427,14 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
      * found their slot emptied. Called on @cpu itself, like the generation.
      */
     tb_jmp_cache_ras_stale(jc);
-    i0 = tb_jmp_cache_hash_page(page_addr);
-    /* a new generation of the page's bucket (tb-jmp-cache.h) */
-    if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
-        /* wrapped: an entry of the bucket could pass for current again */
-        for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-            qatomic_set(&jc->array[i0 + i].tb, NULL);
+    for (vaddr n = 0; n < npages; n++, page_addr += TARGET_PAGE_SIZE) {
+        i0 = tb_jmp_cache_hash_page(page_addr);
+        /* A new generation of the page's bucket (tb-jmp-cache.h). */
+        if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
+            /* Wrapped: an entry of the bucket could pass for current again. */
+            for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+                qatomic_set(&jc->array[i0 + i].tb, NULL);
+            }
         }
     }
 }
@@ -212,9 +478,40 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
  * high), since otherwise we are likely to have a significant amount of
  * conflict misses.
  */
+static unsigned tlb_min_bits(void)
+{
+    static __thread int bits = -1;
+
+    if (unlikely(bits < 0)) {
+        const char *e = getenv("FASTQVM_TLB_MIN_BITS");
+        if (!e || !*e) {
+            bits = vphone_tcg_defaults() ? 10 : CPU_TLB_DYN_MIN_BITS;
+        } else {
+            long v = strtol(e, NULL, 0);
+            if (v <= 0) {
+                bits = CPU_TLB_DYN_MIN_BITS;
+            } else if (v < CPU_TLB_DYN_MIN_BITS) {
+                bits = CPU_TLB_DYN_MIN_BITS;
+            } else if (v > CPU_TLB_DYN_MAX_BITS) {
+                bits = CPU_TLB_DYN_MAX_BITS;
+            } else {
+                bits = (int)v;
+            }
+        }
+    }
+    return (unsigned)bits;
+}
+
+static unsigned tlb_default_bits(void)
+{
+    unsigned min_b = tlb_min_bits();
+    return min_b > CPU_TLB_DYN_DEFAULT_BITS ? min_b : CPU_TLB_DYN_DEFAULT_BITS;
+}
+
 static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
                                   int64_t now)
 {
+    size_t min_size = (size_t)1 << tlb_min_bits();
     size_t old_size = tlb_n_entries(fast);
     size_t rate;
     size_t new_size = old_size;
@@ -224,6 +521,11 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
 
     if (desc->n_used_entries > desc->window_max_entries) {
         desc->window_max_entries = desc->n_used_entries;
+    }
+    /* Sparse conflict workloads can have low occupancy even after
+     * thousands of replacements. Hold the size for one more window. */
+    if (fast->ram_cache && desc->vindex >= old_size) {
+        desc->window_max_entries = MAX(desc->window_max_entries, old_size / 2);
     }
     rate = desc->window_max_entries * 100 / old_size;
 
@@ -246,7 +548,11 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         if (expected_rate > 70) {
             ceil *= 2;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+        new_size = MAX(ceil, min_size);
+    }
+
+    if (new_size < min_size) {
+        new_size = min_size;
     }
 
     if (new_size == old_size) {
@@ -308,6 +614,7 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
     bool clear_vtable = desc->vindex != 0 || desc->filled_count == UINT_MAX;
 
     sinapis_shadow_invalidate(fast);
+    physmap_invalidate(fast);
     desc->n_used_entries = 0;
     desc->large_page_addr = -1;
     desc->large_page_mask = -1;
@@ -340,7 +647,7 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
 
 static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = (size_t)1 << tlb_default_bits();
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
@@ -372,8 +679,9 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
  * All slot mutations and live<->dormant swaps hold cpu->neg.tlb.c.lock so
  * cross-vCPU tlb_reset_dirty() sees a consistent snapshot.
  */
-#define CPU_TLB_ASID_MAX_BANKS 16
-#define CPU_TLB_ASID_NONE      UINT32_MAX
+#define CPU_TLB_ASID_MAX_BANKS      16
+#define CPU_TLB_ASID_NONE           UINT32_MAX
+#define CPU_TLB_ASID_PENDING_JC_MAX 16
 
 typedef struct CPUTLBAsidSlot {
     uint32_t asid;
@@ -394,8 +702,29 @@ typedef struct CPUTLBAsidState {
     size_t misses;
     size_t evicts;
     size_t invals;
+    size_t remote_elided;
+    unsigned pending_jc_count;
+    bool pending_jc_all;
+    uint32_t pending_jc_asids[CPU_TLB_ASID_PENDING_JC_MAX];
     CPUTLBAsidSlot slots[CPU_TLB_ASID_MAX_BANKS];
 } CPUTLBAsidState;
+
+static void tlb_asid_queue_jc_inval_locked(CPUTLBAsidState *st, uint32_t asid)
+{
+    if (st->pending_jc_all) {
+        return;
+    }
+    for (unsigned i = 0; i < st->pending_jc_count; i++) {
+        if (st->pending_jc_asids[i] == asid) {
+            return;
+        }
+    }
+    if (st->pending_jc_count < CPU_TLB_ASID_PENDING_JC_MAX) {
+        st->pending_jc_asids[st->pending_jc_count++] = asid;
+    } else {
+        st->pending_jc_all = true;
+    }
+}
 
 static unsigned tlb_asid_nbanks(void)
 {
@@ -421,7 +750,7 @@ static unsigned tlb_asid_nbanks(void)
 
 static void tlb_asid_slot_init(CPUTLBAsidSlot *slot, int64_t now)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = (size_t)1 << tlb_default_bits();
 
     slot->asid = CPU_TLB_ASID_NONE;
     slot->lru_tick = 0;
@@ -456,6 +785,8 @@ static CPUTLBAsidState *tlb_asid_alloc(int banked_idx, unsigned nbanks)
 static void tlb_asid_invalidate_all_dormant_locked(CPUTLBAsidState *st)
 {
     st->active_asid = CPU_TLB_ASID_NONE;
+    st->pending_jc_all = false;
+    st->pending_jc_count = 0;
     for (unsigned i = 0; i < st->nbanks; i++) {
         CPUTLBAsidSlot *slot = &st->slots[i];
         if (slot->valid) {
@@ -521,14 +852,22 @@ static void tlb_asid_maybe_log_stats(void)
     uint32_t now = (uint32_t)(get_clock_realtime() / 1000000000);
     uint32_t last = qatomic_read(&last_sec);
     if (now - last >= 10 && qatomic_cmpxchg(&last_sec, last, now) == last) {
-        size_t hits, misses, evicts, invals;
+        size_t hits, misses, evicts, invals, elided = 0;
+        CPUState *c;
         tlb_asid_bank_counts(&hits, &misses, &evicts, &invals);
+        RCU_READ_LOCK_GUARD();
+        CPU_FOREACH(c) {
+            CPUTLBAsidState *st = qatomic_load_acquire(&c->tlb_asid);
+            if (st) {
+                elided += qatomic_read(&st->remote_elided);
+            }
+        }
         size_t total = hits + misses;
         fprintf(stderr,
-                "asidtlb hit=%zu miss=%zu (%.1f%%) evict=%zu inval=%zu\n",
+                "asidtlb hit=%zu miss=%zu (%.1f%%) evict=%zu inval=%zu remote_elided=%zu\n",
                 hits, misses,
                 total ? (double)hits * 100.0 / total : 0.0,
-                evicts, invals);
+                evicts, invals, elided);
     }
 }
 
@@ -536,7 +875,18 @@ void tlb_init(CPUState *cpu)
 {
     int64_t now = get_clock_realtime();
     int i;
+    CPUTLBRamCache *cache = vphone_tcg_defaults()
+                            ? g_new0(CPUTLBRamCache, 1) : NULL;
 
+    if (cache) {
+#if HOST_LONG_BITS == 64 && !defined(CONFIG_PLUGIN)
+        if (g_strcmp0(getenv("FASTQVM_LINEAR_PHYSMAP"), "0") &&
+            g_strcmp0(getenv("QEMU_TLB_UNSYNCED"), "1")) {
+            cache->main_ram = current_machine->ram;
+        }
+#endif
+        cache->stats = !g_strcmp0(getenv("FASTQVM_PHYSMAP_STATS"), "1");
+    }
     qemu_spin_init(&cpu->neg.tlb.c.lock);
 
     /* All tlbs are initialized flushed. */
@@ -545,14 +895,28 @@ void tlb_init(CPUState *cpu)
     cpu->tlb_ng_dirty = 0;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
-        tlb_mmu_init(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i), now);
+        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, i);
+
+        fast->ram_cache = cache;
+        fast->linear_enabled = cache && cache->main_ram;
+        fast->linear_seed = fast->seed_write = false;
+        fast->linear = (CPUTLBLinearPhysmap) {};
+        tlb_mmu_init(&cpu->neg.tlb.d[i], fast, now);
     }
 }
 
 void tlb_destroy(CPUState *cpu)
 {
     int i;
+    CPUTLBRamCache *cache = cpu_tlb_fast(cpu, 0)->ram_cache;
 
+    if (cache) {
+        if (cache->stats) {
+            physmap_report(cpu, cache);
+        }
+        tlb_ram_clear(cache);
+        g_free(cache);
+    }
     qemu_spin_destroy(&cpu->neg.tlb.c.lock);
     if (cpu->tlb_asid) {
         CPUTLBAsidState *st = cpu->tlb_asid;
@@ -821,7 +1185,27 @@ void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
     }
     cpu->tlb_ng_dirty &= ~non_banked;
 
+    bool drain_jc_all = st->pending_jc_all;
+    unsigned drain_jc_count = st->pending_jc_count;
+    uint32_t drain_jc_asids[CPU_TLB_ASID_PENDING_JC_MAX];
+    if (unlikely(drain_jc_all || drain_jc_count > 0)) {
+        if (!drain_jc_all) {
+            memcpy(drain_jc_asids, st->pending_jc_asids,
+                   drain_jc_count * sizeof(drain_jc_asids[0]));
+        }
+        st->pending_jc_all = false;
+        st->pending_jc_count = 0;
+    }
+
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    if (unlikely(drain_jc_all)) {
+        tcg_stale_jmp_cache(cpu);
+    } else if (unlikely(drain_jc_count > 0)) {
+        for (unsigned i = 0; i < drain_jc_count; i++) {
+            tcg_inval_jmp_cache_asid(cpu, drain_jc_asids[i]);
+        }
+    }
 
     tcg_switch_jmp_cache(cpu, asid);
 
@@ -1009,8 +1393,16 @@ static void tlb_barrier_fallback(CPUState *cpu, run_on_cpu_data d)
 {
 }
 
-static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
-                                  TLBFlushRangeData data)
+typedef bool (*TLBRemoteElideFunc)(CPUState *dst, const TLBFlushRangeData *d);
+
+static bool tlb_asid_try_remote_elide_asid_cb(CPUState *dst,
+                                              const TLBFlushRangeData *d);
+static bool tlb_asid_try_remote_elide_range_cb(CPUState *dst,
+                                               const TLBFlushRangeData *d);
+
+static void tlb_barrier_broadcast_filtered(CPUState *src_cpu, TLBFlushFunc fn,
+                                           TLBFlushRangeData data,
+                                           TLBRemoteElideFunc elide_fn)
 {
     TLBFlushBarrier *b = NULL;
     CPUState *dst, *targets[16];
@@ -1019,6 +1411,9 @@ static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
 
     CPU_FOREACH(dst) {
         if (dst != src_cpu) {
+            if (elide_fn && elide_fn(dst, &data)) {
+                continue;
+            }
             if (!b) {
                 b = g_new0(TLBFlushBarrier, 1);
                 b->fn = fn;
@@ -1065,6 +1460,12 @@ static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
         async_safe_run_on_cpu(src_cpu, tlb_barrier_fallback, RUN_ON_CPU_NULL);
     }
     tlb_barrier_unref(b);
+}
+
+static void tlb_barrier_broadcast(CPUState *src_cpu, TLBFlushFunc fn,
+                                  TLBFlushRangeData data)
+{
+    tlb_barrier_broadcast_filtered(src_cpu, fn, data, NULL);
 }
 
 static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
@@ -1209,12 +1610,16 @@ void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     TLBFlushRangeData *p;
 
     if (tlb_flush_mode() == 2) {
-        tlb_barrier_broadcast(src_cpu, tlb_barrier_asid, d);
+        tlb_barrier_broadcast_filtered(src_cpu, tlb_barrier_asid, d,
+                                       tlb_asid_try_remote_elide_asid_cb);
         return;
     }
 
     CPU_FOREACH(dst_cpu) {
         if (dst_cpu != src_cpu) {
+            if (tlb_asid_try_remote_elide_asid_cb(dst_cpu, &d)) {
+                continue;
+            }
             p = g_memdup(&d, sizeof(d));
             async_run_on_cpu(dst_cpu, tlb_flush_asid_async_1,
                              RUN_ON_CPU_HOST_PTR(p));
@@ -1225,15 +1630,16 @@ void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     tlb_flush_on_src(src_cpu, tlb_flush_asid_async_1, RUN_ON_CPU_HOST_PTR(p));
 }
 
-static bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
-                                      vaddr page, vaddr mask)
+static inline bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
+                                             vaddr page, vaddr mask)
 {
     page &= mask;
     mask &= TARGET_PAGE_MASK | TLB_INVALID_MASK;
 
-    return (page == (tlb_entry->addr_read & mask) ||
-            page == (tlb_addr_write(tlb_entry) & mask) ||
-            page == (tlb_entry->addr_code & mask));
+    /* All three tags have the same page bits or are all ones. A page
+     * is valid if any of the tags has its invalid bit clear. */
+    return page == ((tlb_entry->addr_read & tlb_addr_write(tlb_entry) &
+                     tlb_entry->addr_code) & mask);
 }
 
 static inline bool tlb_hit_page_anyprot(CPUTLBEntry *tlb_entry, vaddr page)
@@ -1374,9 +1780,9 @@ static bool tlb_live_growth_enabled(void)
 }
 
 /* Called with tlb_c.lock held */
-static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry,
-                                        vaddr page,
-                                        vaddr mask)
+static inline bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry,
+                                               vaddr page,
+                                               vaddr mask)
 {
     if (tlb_hit_page_mask_anyprot(tlb_entry, page, mask)) {
         memset(tlb_entry, -1, sizeof(*tlb_entry));
@@ -1390,33 +1796,59 @@ static inline bool tlb_flush_entry_locked(CPUTLBEntry *tlb_entry, vaddr page)
     return tlb_flush_entry_mask_locked(tlb_entry, page, -1);
 }
 
-/* Called with tlb_c.lock held */
-static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
-                                            vaddr page,
-                                            vaddr mask)
+/* Leave dormant shadow tag arrays cold on refills and victim swaps. */
+static inline void tlb_shadow_replace(CPUTLBDescFast *fast, uintptr_t old,
+                                      vaddr page)
 {
-    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+#ifdef SINAPIS_SHADOW_INLINE
+    if (unlikely(fast->shadow_lines)) {
+        sinapis_shadow_forget(fast, old);
+        sinapis_shadow_forget(fast, page);
+    }
+#endif
+}
+
+/* Occupancy counts direct slots only. Victims can outlive the last
+ * direct entry. All callers hold tlb_c.lock. */
+static inline void tlb_flush_vtlb_page_locked(CPUTLBDesc *d, vaddr page)
+{
     size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
 
-    assert_cpu_is_self(cpu);
     for (size_t k = 0; k < vlimit; k++) {
-        /* Occupancy counts direct slots only. */
-        tlb_flush_entry_mask_locked(&d->vtable[k], page, mask);
+        tlb_flush_entry_locked(&d->vtable[k], page);
     }
 }
 
-static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
-                                              vaddr page)
+/* The start is page aligned. The distance modulo the significant VA
+ * bits is the first matching page offset, including TBI aliases and
+ * wraparound. Reject invalid tags before stripping the low bits. */
+static inline void tlb_flush_vtlb_range_locked(CPUTLBDesc *d, vaddr addr,
+                                               vaddr len, vaddr mask)
 {
-    tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
+    size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
+
+    for (size_t k = 0; k < vlimit; k++) {
+        CPUTLBEntry *te = &d->vtable[k];
+        vaddr tag = te->addr_read & tlb_addr_write(te) & te->addr_code;
+
+        if (!(tag & TLB_INVALID_MASK) &&
+            (((tag & TARGET_PAGE_MASK) - addr) & mask) < len) {
+            memset(te, -1, sizeof(*te));
+        }
+    }
 }
 
 static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
 {
     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, midx);
 
-    sinapis_shadow_forget(cpu_tlb_fast(cpu, midx), page);
+    if (!QTAILQ_EMPTY(&cpu->watchpoints) ||
+        physmap_overlaps(fast, page, TARGET_PAGE_SIZE, UINTPTR_MAX)) {
+        physmap_invalidate(fast);
+    }
+    sinapis_shadow_forget(fast, page);
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
         tlb_debug("forcing full flush midx %d (%016"
@@ -1427,7 +1859,7 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
         if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
-        tlb_flush_vtlb_page_locked(cpu, midx, page);
+        tlb_flush_vtlb_page_locked(&cpu->neg.tlb.d[midx], page);
     }
 }
 
@@ -1449,10 +1881,7 @@ static void tlb_asid_flush_page_dormant_locked(CPUTLBAsidState *st, vaddr page)
         if (tlb_flush_entry_locked(&slot->table[idx], page)) {
             slot->desc.n_used_entries--;
         }
-        size_t vlimit = MIN(slot->desc.vindex, (size_t)CPU_VTLB_SIZE);
-        for (size_t k = 0; k < vlimit; k++) {
-            tlb_flush_entry_locked(&slot->desc.vtable[k], page);
-        }
+        tlb_flush_vtlb_page_locked(&slot->desc, page);
     }
 }
 
@@ -1491,8 +1920,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed page, which includes the previous.
      */
-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-    tb_jmp_cache_clear_page(cpu, addr);
+    tb_jmp_cache_clear_pages(cpu, addr - TARGET_PAGE_SIZE, 2);
 }
 
 /**
@@ -1620,6 +2048,10 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
     CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
     vaddr mask = MAKE_64BIT_MASK(0, bits);
 
+    if (physmap_overlaps(f, addr, len, mask)) {
+        physmap_invalidate(f);
+    }
+
     /*
      * If @bits is smaller than the tlb size, there may be multiple entries
      * within the TLB; otherwise all addresses that match under @mask hit
@@ -1668,6 +2100,13 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         return;
     }
 
+    tlb_flush_vtlb_range_locked(d, addr, len, mask);
+    /* Shadow invalidation below still needs the old direct tags. */
+#ifndef SINAPIS_SHADOW_INLINE
+    if (!d->n_used_entries) {
+        return;
+    }
+#endif
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
         vaddr page = addr + i;
         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
@@ -1677,7 +2116,6 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
-        tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
     }
 }
 
@@ -1687,21 +2125,42 @@ static bool tlb_range_hits_large_page(const CPUTLBDesc *desc,
     if (desc->large_page_addr == (vaddr)-1) {
         return false;
     }
-    if (bits < 64) {
+    if (bits >= 64) {
+        vaddr end = addr + len - 1;
+        if (end < addr) {
+            return true;
+        }
+        vaddr lp_start = desc->large_page_addr;
+        vaddr lp_end = desc->large_page_addr | ~desc->large_page_mask;
+        return addr <= lp_end && end >= lp_start;
+    }
+
+    /*
+     * When TBI is enabled (e.g. bits == 56 on iOS), compare strictly within
+     * the significant low @bits window rather than unconditionally invalidating
+     * every dormant bank that happens to contain a large page.
+     */
+    vaddr sig_mask = MAKE_64BIT_MASK(0, bits);
+    if (len == 0 || len > sig_mask) {
         return true;
     }
-    vaddr end = addr + len - 1;
-    if (end < addr) {
+    /* If the large page envelope spans bits above @bits, flush conservatively. */
+    if ((~desc->large_page_mask) & ~sig_mask) {
         return true;
     }
-    vaddr lp_start = desc->large_page_addr;
-    vaddr lp_end = desc->large_page_addr | ~desc->large_page_mask;
-    return addr <= lp_end && end >= lp_start;
+    vaddr m_start = addr & sig_mask;
+    vaddr m_end = m_start + len - 1;
+    if (m_end < m_start || m_end > sig_mask) {
+        return true;
+    }
+    vaddr lp_start = (desc->large_page_addr & desc->large_page_mask) & sig_mask;
+    vaddr lp_end = lp_start | (~desc->large_page_mask & sig_mask);
+    return m_start <= lp_end && m_end >= lp_start;
 }
 
 static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
                                                 vaddr addr, vaddr len,
-                                                unsigned bits)
+                                                unsigned bits, uint32_t asid)
 {
     vaddr mask = MAKE_64BIT_MASK(0, bits);
     vaddr npages = len >> TARGET_PAGE_BITS;
@@ -1715,6 +2174,9 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
         if (!slot->valid || !slot->dirty) {
             continue;
         }
+        if (asid != CPU_TLB_ASID_NONE && slot->asid != asid) {
+            continue;
+        }
         uintptr_t size_mask = slot->mask >> CPU_TLB_ENTRY_BITS;
         if (mask < slot->mask || npages > size_mask ||
             tlb_range_hits_large_page(&slot->desc, addr, len, bits)) {
@@ -1723,7 +2185,7 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
             qatomic_set(&st->invals, st->invals + 1);
             continue;
         }
-        size_t vlimit = MIN(slot->desc.vindex, (size_t)CPU_VTLB_SIZE);
+        tlb_flush_vtlb_range_locked(&slot->desc, addr, len, mask);
         for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
             vaddr page = addr + i;
             CPUTLBEntry *entry =
@@ -1731,17 +2193,97 @@ static void tlb_asid_flush_range_dormant_locked(CPUTLBAsidState *st,
             if (tlb_flush_entry_mask_locked(entry, page, mask)) {
                 slot->desc.n_used_entries--;
             }
-            for (size_t k = 0; k < vlimit; k++) {
-                tlb_flush_entry_mask_locked(&slot->desc.vtable[k], page, mask);
-            }
         }
     }
+}
+
+/*
+ * Fast-path remote invalidation for a pure banked-EL0 ASID-scoped flush when
+ * @dst is currently executing a different ASID. Because @dst cannot switch to
+ * @asid without acquiring dst->neg.tlb.c.lock, clearing any matching dormant
+ * slot and queueing a deferred jump-cache invalidation for @asid under the
+ * lock is strictly ordered and eliminates an expensive cross-vCPU STW IPI.
+ */
+static bool tlb_asid_try_remote_elide_asid(CPUState *dst,
+                                           MMUIdxMap asid_idxmap,
+                                           MMUIdxMap ng_idxmap,
+                                           uint32_t asid)
+{
+    CPUTLBAsidState *st = qatomic_load_acquire(&dst->tlb_asid);
+    if (!st || st->banked_idx < 0 || asid == CPU_TLB_ASID_NONE) {
+        return false;
+    }
+    MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+    if (asid_idxmap != banked_bit) {
+        return false;
+    }
+
+    qemu_spin_lock(&dst->neg.tlb.c.lock);
+    if ((qatomic_read(&dst->tlb_ng_dirty) & ng_idxmap) != 0 ||
+        st->active_asid == CPU_TLB_ASID_NONE ||
+        st->active_asid == asid) {
+        qemu_spin_unlock(&dst->neg.tlb.c.lock);
+        return false;
+    }
+    for (unsigned i = 0; i < st->nbanks; i++) {
+        CPUTLBAsidSlot *slot = &st->slots[i];
+        if (slot->valid && slot->asid == asid) {
+            slot->valid = false;
+            slot->asid = CPU_TLB_ASID_NONE;
+            qatomic_set(&st->invals, st->invals + 1);
+        }
+    }
+    tlb_asid_queue_jc_inval_locked(st, asid);
+    qatomic_set(&st->remote_elided, st->remote_elided + 1);
+    qemu_spin_unlock(&dst->neg.tlb.c.lock);
+    return true;
+}
+
+static bool tlb_asid_try_remote_elide_range(CPUState *dst,
+                                            const TLBFlushRangeData *d)
+{
+    CPUTLBAsidState *st = qatomic_load_acquire(&dst->tlb_asid);
+    if (!st || st->banked_idx < 0 || d->asid == CPU_TLB_ASID_NONE) {
+        return false;
+    }
+    MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+    if (d->idxmap != banked_bit) {
+        return false;
+    }
+
+    qemu_spin_lock(&dst->neg.tlb.c.lock);
+    if ((qatomic_read(&dst->tlb_ng_dirty) & d->ng_idxmap) != 0 ||
+        st->active_asid == CPU_TLB_ASID_NONE ||
+        st->active_asid == d->asid) {
+        qemu_spin_unlock(&dst->neg.tlb.c.lock);
+        return false;
+    }
+    tlb_asid_flush_range_dormant_locked(st, d->addr, d->len, d->bits, d->asid);
+    tlb_asid_queue_jc_inval_locked(st, d->asid);
+    qatomic_set(&st->remote_elided, st->remote_elided + 1);
+    qemu_spin_unlock(&dst->neg.tlb.c.lock);
+    return true;
+}
+
+static bool tlb_asid_try_remote_elide_asid_cb(CPUState *dst,
+                                              const TLBFlushRangeData *d)
+{
+    return tlb_asid_try_remote_elide_asid(dst, d->idxmap, d->ng_idxmap,
+                                          d->asid);
+}
+
+static bool tlb_asid_try_remote_elide_range_cb(CPUState *dst,
+                                               const TLBFlushRangeData *d)
+{
+    return tlb_asid_try_remote_elide_range(dst, d);
 }
 
 static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
     CPUTLBAsidState *st = cpu->tlb_asid;
+    MMUIdxMap live_idxmap = d.idxmap | (d.ng_idxmap & qatomic_read(&cpu->tlb_ng_dirty));
+    bool skip_active_jc = false;
 
     assert_cpu_is_self(cpu);
 
@@ -1749,14 +2291,31 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
               d.addr, d.bits, d.len, d.idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (MMUIdxMap work = d.idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+    if (st && st->banked_idx >= 0 &&
+        (d.idxmap & ((MMUIdxMap)1 << st->banked_idx))) {
+        MMUIdxMap banked_bit = (MMUIdxMap)1 << st->banked_idx;
+        if (d.asid != CPU_TLB_ASID_NONE &&
+            st->active_asid != CPU_TLB_ASID_NONE &&
+            st->active_asid != d.asid) {
+            live_idxmap &= ~banked_bit;
+            if (live_idxmap == 0) {
+                skip_active_jc = true;
+            }
+        }
+    }
+    for (MMUIdxMap work = live_idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
         tlb_flush_range_locked(cpu, ctz32(work), d.addr, d.len, d.bits);
     }
     if (st && st->banked_idx >= 0 &&
         (d.idxmap & ((MMUIdxMap)1 << st->banked_idx))) {
-        tlb_asid_flush_range_dormant_locked(st, d.addr, d.len, d.bits);
+        tlb_asid_flush_range_dormant_locked(st, d.addr, d.len, d.bits, d.asid);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    if (skip_active_jc) {
+        tcg_inval_jmp_cache_asid(cpu, d.asid);
+        return;
+    }
 
     /*
      * For more than a few pages it takes longer to clear each page's
@@ -1782,11 +2341,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed pages, which includes the previous.
      */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
-        tb_jmp_cache_clear_page(cpu, d.addr);
-        d.addr += TARGET_PAGE_SIZE;
-    }
+    tb_jmp_cache_clear_pages(cpu, d.addr - TARGET_PAGE_SIZE,
+                             d.len / TARGET_PAGE_SIZE + 1);
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
@@ -1823,7 +2379,9 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
+    d.ng_idxmap = 0;
     d.bits = bits;
+    d.asid = CPU_TLB_ASID_NONE;
 
     tlb_flush_range_by_mmuidx_async_0(cpu, d);
 }
@@ -1832,6 +2390,51 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, vaddr addr,
                                    MMUIdxMap idxmap, unsigned bits)
 {
     tlb_flush_range_by_mmuidx(cpu, addr, TARGET_PAGE_SIZE, idxmap, bits);
+}
+
+/* ARM VAE1 and RVAE1 include global translations at the specified
+ * VA. Only the lower TTBR0 range can elide global-only TTBR1 modes.
+ * Include upper VAs before deciding whether a remote callback is needed. */
+static inline MMUIdxMap tlb_asid_global_range(vaddr addr, vaddr len,
+                                              unsigned bits, MMUIdxMap modes)
+{
+    vaddr upper = UINT64_C(1) << 55;
+
+    return bits <= 55 || (addr & upper) || len > upper - (addr & (upper - 1))
+           ? modes : 0;
+}
+
+void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                    vaddr len, MMUIdxMap idxmap,
+                                    MMUIdxMap ng_idxmap,
+                                    unsigned bits, uint32_t asid)
+{
+    TLBFlushRangeData d;
+
+    assert_cpu_is_self(cpu);
+
+    if (bits < TARGET_PAGE_BITS) {
+        tlb_flush_by_mmuidx(cpu, idxmap | ng_idxmap);
+        return;
+    }
+
+    d.addr = addr & TARGET_PAGE_MASK;
+    d.len = len;
+    d.idxmap = idxmap | tlb_asid_global_range(addr, len, bits, ng_idxmap);
+    d.ng_idxmap = ng_idxmap;
+    d.bits = bits;
+    d.asid = asid;
+
+    tlb_flush_range_by_mmuidx_async_0(cpu, d);
+}
+
+void tlb_flush_page_bits_asid_by_mmuidx(CPUState *cpu, vaddr addr,
+                                        MMUIdxMap idxmap,
+                                        MMUIdxMap ng_idxmap, unsigned bits,
+                                        uint32_t asid)
+{
+    tlb_flush_range_asid_by_mmuidx(cpu, addr, TARGET_PAGE_SIZE, idxmap,
+                                   ng_idxmap, bits, asid);
 }
 
 void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
@@ -1861,7 +2464,9 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     d.addr = addr & TARGET_PAGE_MASK;
     d.len = len;
     d.idxmap = idxmap;
+    d.ng_idxmap = 0;
     d.bits = bits;
+    d.asid = CPU_TLB_ASID_NONE;
 
     if (tlb_flush_mode() == 2) {
         tlb_barrier_broadcast(src_cpu, tlb_flush_range_by_mmuidx_async_0, d);
@@ -1889,6 +2494,64 @@ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
 {
     tlb_flush_range_by_mmuidx_all_cpus_synced(src_cpu, addr, TARGET_PAGE_SIZE,
                                               idxmap, bits);
+}
+
+void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                    vaddr addr,
+                                                    vaddr len,
+                                                    MMUIdxMap idxmap,
+                                                    MMUIdxMap ng_idxmap,
+                                                    unsigned bits,
+                                                    uint32_t asid)
+{
+    TLBFlushRangeData d, *p;
+    CPUState *dst_cpu;
+
+    if (bits < TARGET_PAGE_BITS) {
+        tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, idxmap | ng_idxmap);
+        return;
+    }
+
+    d.addr = addr & TARGET_PAGE_MASK;
+    d.len = len;
+    d.idxmap = idxmap | tlb_asid_global_range(addr, len, bits, ng_idxmap);
+    d.ng_idxmap = ng_idxmap;
+    d.bits = bits;
+    d.asid = asid;
+
+    if (tlb_flush_mode() == 2) {
+        tlb_barrier_broadcast_filtered(src_cpu,
+                                       tlb_flush_range_by_mmuidx_async_0, d,
+                                       tlb_asid_try_remote_elide_range_cb);
+        return;
+    }
+
+    CPU_FOREACH(dst_cpu) {
+        if (dst_cpu != src_cpu) {
+            if (tlb_asid_try_remote_elide_range_cb(dst_cpu, &d)) {
+                continue;
+            }
+            p = g_memdup(&d, sizeof(d));
+            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+                             RUN_ON_CPU_HOST_PTR(p));
+        }
+    }
+
+    p = g_memdup(&d, sizeof(d));
+    tlb_flush_on_src(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+                     RUN_ON_CPU_HOST_PTR(p));
+}
+
+void tlb_flush_page_bits_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                        vaddr addr,
+                                                        MMUIdxMap idxmap,
+                                                        MMUIdxMap ng_idxmap,
+                                                        unsigned bits,
+                                                        uint32_t asid)
+{
+    tlb_flush_range_asid_by_mmuidx_all_cpus_synced(src_cpu, addr,
+                                                   TARGET_PAGE_SIZE, idxmap,
+                                                   ng_idxmap, bits, asid);
 }
 
 /* update the TLBs so that writes to code in the virtual page 'addr'
@@ -1956,7 +2619,7 @@ static void tlb_reset_dirty_range_locked(CPUTLBDescFast *fast,
         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
         if ((host - start) < length) {
 #ifdef SINAPIS_SHADOW_INLINE
-            if (fast) {
+            if (fast && qatomic_read(&fast->shadow_lines)) {
                 sinapis_shadow_reset_dirty_page(fast, addr & TARGET_PAGE_MASK);
             }
 #endif
@@ -2007,6 +2670,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
             tlb_reset_dirty_range_locked(fast, &desc->vfulltlb[i],
                                          &desc->vtable[i], start, length);
         }
+        physmap_reset_dirty(fast, start, length);
     }
     if (cpu->tlb_asid) {
         CPUTLBAsidState *st = cpu->tlb_asid;
@@ -2054,20 +2718,20 @@ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
    so that it is no longer dirty */
 static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 {
-    int mmu_idx;
-
     assert_cpu_is_self(cpu);
 
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
-    }
+    /* As in tlb_reset_dirty, a clean mode has no live tags. A victim
+     * may still match even when the direct table is empty. */
+    for (MMUIdxMap work = cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+        int mmu_idx = ctz32(work);
+        CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+        size_t vlimit = MIN(d->vindex, (size_t)CPU_VTLB_SIZE);
 
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        int k;
-        for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
+        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
+        for (size_t k = 0; k < vlimit; k++) {
+            tlb_set_dirty1_locked(&d->vtable[k], addr);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
@@ -2115,6 +2779,30 @@ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
     full->slow_flags[access_type] = flags;
 }
 
+/* One aligned page, already under RCU. Test the same three bits as
+ * cpu_physical_memory_is_clean without three range scans. Serialization
+ * with tlb_reset_dirty covers both this test and publication of the tag. */
+static inline bool tlb_page_is_clean(ram_addr_t addr)
+{
+    unsigned long page = addr >> TARGET_PAGE_BITS;
+    unsigned long block = page / DIRTY_MEMORY_BLOCK_SIZE;
+    unsigned long word = BIT_WORD(page % DIRTY_MEMORY_BLOCK_SIZE);
+    unsigned long dirty = BIT_MASK(page);
+
+    QEMU_BUILD_BUG_ON(DIRTY_MEMORY_NUM != 3);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 3
+#endif
+    for (unsigned i = 0; i < DIRTY_MEMORY_NUM; i++) {
+        DirtyMemoryBlocks *blocks = qatomic_rcu_read(&ram_list.dirty_memory[i]);
+
+        dirty &= qatomic_read(&blocks->blocks[block][word]);
+    }
+    return dirty == 0;
+}
+
 /*
  * Add a new TLB entry. At most one entry for a given virtual address
  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
@@ -2128,6 +2816,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 {
     CPUTLB *tlb = &cpu->neg.tlb;
     CPUTLBDesc *desc = &tlb->d[mmu_idx];
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+    CPUTLBRamCache *cache = fast->ram_cache;
+    TLBSection *slot;
     MemoryRegionSection *section;
     unsigned int index, read_flags, write_flags;
     uintptr_t addend;
@@ -2135,7 +2826,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     hwaddr iotlb, xlat, sz, paddr_page;
     vaddr addr_page;
     int asidx, wp_flags, prot;
-    bool is_ram, is_romd, check_growth = false;
+    bool is_ram, is_romd = false, check_growth = false;
 
     assert_cpu_is_self(cpu);
 
@@ -2150,67 +2841,69 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     prot = full->prot;
     asidx = cpu_asidx_from_attrs(cpu, full->attrs);
-    section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
-                                                &xlat, &sz, full->attrs, &prot);
-    assert(sz >= TARGET_PAGE_SIZE);
+    if (asidx != 0 || !cpu->as) {
+        cache = NULL;
+    }
+    slot = cache ? tlb_ram_lookup(cache, cpu, paddr_page) : NULL;
+    if (slot) {
+        hwaddr off = paddr_page - slot->pin.mrs.offset_within_address_space;
+
+        section = slot->section;
+        addend = (uintptr_t)slot->pin.ptr + off;
+        iotlb = slot->ram_base + off;
+        is_ram = true;
+    } else {
+        section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
+                                                    &xlat, &sz, full->attrs,
+                                                    &prot);
+        assert(sz >= TARGET_PAGE_SIZE);
+        is_ram = memory_region_is_ram(section->mr);
+        if (likely(is_ram)) {
+            addend = (uintptr_t)memory_region_get_ram_ptr(section->mr) + xlat;
+            iotlb = memory_region_get_ram_addr(section->mr) + xlat;
+            assert(!(iotlb & ~TARGET_PAGE_MASK));
+            if (cache) {
+                slot = tlb_ram_insert(cache, cpu->as, section, paddr_page,
+                                      xlat, addend, iotlb);
+            }
+        } else {
+            iotlb = xlat;
+            is_romd = memory_region_is_romd(section->mr);
+            addend = is_romd ?
+                     (uintptr_t)memory_region_get_ram_ptr(section->mr) + xlat : 0;
+        }
+    }
 
     tlb_debug("vaddr=%016" VADDR_PRIx " paddr=0x" HWADDR_FMT_plx
               " prot=%x idx=%d\n",
               addr, full->phys_addr, prot, mmu_idx);
 
-    read_flags = full->tlb_fill_flags;
+    bool global = full->tlb_fill_flags & TLB_FILL_TTBR1_GLOBAL;
+    read_flags = full->tlb_fill_flags & ~TLB_FILL_TTBR1_GLOBAL;
     if (full->lg_page_size < TARGET_PAGE_BITS) {
         /* Repeat the MMU check and TLB fill on every access.  */
         read_flags |= TLB_INVALID_MASK;
     }
 
-    is_ram = memory_region_is_ram(section->mr);
-    is_romd = memory_region_is_romd(section->mr);
-
-    if (is_ram || is_romd) {
-        /* RAM and ROMD both have associated host memory. */
-        addend = (uintptr_t)memory_region_get_ram_ptr(section->mr) + xlat;
-    } else {
-        /* I/O does not; force the host address to NULL. */
-        addend = 0;
-    }
-
     write_flags = read_flags;
-    if (is_ram) {
-        iotlb = memory_region_get_ram_addr(section->mr) + xlat;
-        assert(!(iotlb & ~TARGET_PAGE_MASK));
-        /*
-         * Computing is_clean is expensive; avoid all that unless
-         * the page is actually writable.
-         */
-        if (prot & PAGE_WRITE) {
-            if (section->readonly) {
-                write_flags |= TLB_DISCARD_WRITE;
-            } else if (cpu_physical_memory_is_clean(iotlb)) {
-                write_flags |= TLB_NOTDIRTY;
-            }
-        }
-    } else {
-        /* I/O or ROMD */
-        iotlb = xlat;
-        /*
-         * Writes to romd devices must go through MMIO to enable write.
-         * Reads to romd devices go through the ram_ptr found above,
-         * but of course reads to I/O must go through MMIO.
-         */
+    if (unlikely(!is_ram)) {
         write_flags |= TLB_MMIO;
         if (!is_romd) {
             read_flags = write_flags;
         }
+    } else if (section->readonly) {
+        write_flags |= TLB_DISCARD_WRITE;
     }
 
-    wp_flags = cpu_watchpoint_address_matches(cpu, addr_page,
-                                              TARGET_PAGE_SIZE);
+    wp_flags = 0;
+    if (unlikely(!QTAILQ_EMPTY(&cpu->watchpoints))) {
+        wp_flags = cpu_watchpoint_address_matches(cpu, addr_page,
+                                                  TARGET_PAGE_SIZE);
+    }
 
     index = tlb_index(cpu, mmu_idx, addr_page);
-    te = tlb_entry(cpu, mmu_idx, addr_page);
-    sinapis_shadow_forget(cpu_tlb_fast(cpu, mmu_idx), te->addr_read);
-    sinapis_shadow_forget(cpu_tlb_fast(cpu, mmu_idx), addr_page);
+    te = &fast->table[index];
+    tlb_shadow_replace(fast, te->addr_read, addr_page);
 
     /*
      * Hold the TLB lock for the rest of the function. We could acquire/release
@@ -2221,11 +2914,18 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
      */
     qemu_spin_lock(&tlb->c.lock);
 
+    if ((prot & PAGE_WRITE) && is_ram && !section->readonly &&
+        tlb_page_is_clean(iotlb)) {
+        write_flags |= TLB_NOTDIRTY;
+    }
+
     /* Note that the tlb is no longer clean.  */
-    tlb->c.dirty |= 1 << mmu_idx;
+    tlb->c.dirty |= (MMUIdxMap)1 << mmu_idx;
 
     /* Make sure there's no cached translation for the new page.  */
-    tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
+    if (desc->vindex) {
+        tlb_flush_vtlb_page_locked(desc, addr_page);
+    }
 
     /*
      * Only evict the old entry to the victim tlb if it's for a
@@ -2261,33 +2961,55 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
      * subtract here is that of the page base, and not the same as the
      * vaddr we add back in io_prepare()/get_page_addr_code().
      */
-    desc->fulltlb[index] = *full;
-    full = &desc->fulltlb[index];
-    full->xlat_offset = iotlb - addr_page;
-    full->section = section;
-    full->phys_addr = paddr_page;
+    CPUTLBEntryFull *dst = &desc->fulltlb[index];
+    *dst = (CPUTLBEntryFull) {
+        .xlat_offset = iotlb - addr_page,
+        .section = section,
+        .phys_addr = paddr_page,
+        .attrs = full->attrs,
+        .prot = full->prot,
+        .lg_page_size = full->lg_page_size,
+        .tlb_fill_flags = full->tlb_fill_flags & ~TLB_FILL_TTBR1_GLOBAL,
+        .extra = full->extra,
+    };
 
-    /* Now calculate the new entry */
     tn.addend = addend - addr_page;
 
-    tlb_set_compare(full, &tn, addr_page, read_flags,
-                    MMU_INST_FETCH, prot & PAGE_EXEC);
+    /* write_flags includes every read flag, even on ROMD. The initializer
+     * above has already cleared all three slow_flags. */
+    if (likely(!(write_flags | wp_flags | (prot & PAGE_WRITE_INV)))) {
+        tn.addr_read = prot & PAGE_READ ? addr_page : -1;
+        tn.addr_write = prot & PAGE_WRITE ? addr_page : -1;
+        tn.addr_code = prot & PAGE_EXEC ? addr_page : -1;
+    } else {
+        tlb_set_compare(dst, &tn, addr_page, read_flags,
+                        MMU_INST_FETCH, prot & PAGE_EXEC);
 
-    if (wp_flags & BP_MEM_READ) {
-        read_flags |= TLB_WATCHPOINT;
-    }
-    tlb_set_compare(full, &tn, addr_page, read_flags,
-                    MMU_DATA_LOAD, prot & PAGE_READ);
+        if (wp_flags & BP_MEM_READ) {
+            read_flags |= TLB_WATCHPOINT;
+        }
+        tlb_set_compare(dst, &tn, addr_page, read_flags,
+                        MMU_DATA_LOAD, prot & PAGE_READ);
 
-    if (prot & PAGE_WRITE_INV) {
-        write_flags |= TLB_INVALID_MASK;
+        if (prot & PAGE_WRITE_INV) {
+            write_flags |= TLB_INVALID_MASK;
+        }
+        if (wp_flags & BP_MEM_WRITE) {
+            write_flags |= TLB_WATCHPOINT;
+        }
+        tlb_set_compare(dst, &tn, addr_page, write_flags,
+                        MMU_DATA_STORE, prot & PAGE_WRITE);
     }
-    if (wp_flags & BP_MEM_WRITE) {
-        write_flags |= TLB_WATCHPOINT;
-    }
-    tlb_set_compare(full, &tn, addr_page, write_flags,
-                    MMU_DATA_STORE, prot & PAGE_WRITE);
 
+    if (global || fast->linear_seed || fast->linear.r_limit) {
+        bool eligible = global && fast->linear_enabled && slot &&
+                        section->mr == cache->main_ram &&
+                        QTAILQ_EMPTY(&cpu->watchpoints) &&
+                        !cpu->singlestep_enabled &&
+                        !(cpu->tcg_cflags & CF_NOIRQ);
+
+        physmap_record(fast, addr_page, &tn, eligible);
+    }
     copy_tlb_helper_locked(te, &tn);
     if (was_empty) {
         tlb_record_fill(desc, index);
@@ -2467,74 +3189,90 @@ static bool tlb_defer_promotion(CPUState *cpu, size_t mmu_idx, size_t index,
     return true;
 }
 
+/* Optimize the saturated ring without probing unused slots on a cold TLB. */
+static inline unsigned tlb_victim_index(CPUTLBDesc *d, MMUAccessType type,
+                                         vaddr page)
+{
+    if (d->vindex >= CPU_VTLB_SIZE) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 8
+#endif
+        for (unsigned i = 0; i < CPU_VTLB_SIZE; i++) {
+            if (tlb_read_idx(&d->vtable[i], type) == page) {
+                return i;
+            }
+        }
+    } else {
+        for (unsigned i = 0; i < d->vindex; i++) {
+            if (tlb_read_idx(&d->vtable[i], type) == page) {
+                return i;
+            }
+        }
+    }
+    return CPU_VTLB_SIZE;
+}
+
 /* Return the matching entry. Probes, split accesses and atomic helpers
  * require the translation to be promoted into the direct table. */
 static CPUTLBEntry *victim_tlb_lookup(CPUState *cpu, size_t mmu_idx, size_t index,
                                       MMUAccessType access_type, vaddr page,
                                       bool allow_reuse)
 {
-    size_t vidx, vlimit;
     CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+    unsigned vidx = tlb_victim_index(d, access_type, page);
 
     assert_cpu_is_self(cpu);
-    vlimit = d->vindex;
-    if (vlimit == 0) {
+    if (vidx == CPU_VTLB_SIZE) {
         return NULL;
     }
-    if (vlimit > CPU_VTLB_SIZE) {
-        vlimit = CPU_VTLB_SIZE;
-    }
-    for (vidx = 0; vidx < vlimit; ++vidx) {
-        CPUTLBEntry *vtlb = &d->vtable[vidx];
-        uint64_t cmp = tlb_read_idx(vtlb, access_type);
+    CPUTLBEntry *vtlb = &d->vtable[vidx];
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+    CPUTLBEntry tmptlb, *tlb = &fast->table[index];
+    bool split = false;
 
-        if (cmp == page) {
-            CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
-            CPUTLBEntry tmptlb, *tlb = &fast->table[index];
-            bool split = false;
-
-            /* Only this CPU moves entries. Remote dirty reset updates
-             * addr_write atomically in both tables. The bare tag above
-             * excludes MMIO, watchpoints, slow flags and NOTDIRTY. */
-            if (allow_reuse && TARGET_PAGE_BITS == 14 &&
-                tlb->addr_read != UINTPTR_MAX &&
-                !d->vfulltlb[vidx].slow_flags[access_type] &&
-                tlb_defer_promotion(cpu, mmu_idx, index, vidx, d->vindex)) {
-                if (!tlb_note_conflict(d, tlb, page, tlb_n_entries(fast))) {
-                    return vtlb;
-                }
-                /* The threshold hit must still schedule live growth. */
-                split = true;
-            }
-
-            qemu_spin_lock(&cpu->neg.tlb.c.lock);
-            sinapis_shadow_forget(fast, tlb->addr_read);
-            sinapis_shadow_forget(fast, page);
-            if (tlb_entry_is_empty(tlb)) {
-                tlb_record_fill(&cpu->neg.tlb.d[mmu_idx], index);
-                tlb_n_used_entries_inc(cpu, mmu_idx);
-            } else if (!split) {
-                split = tlb_note_conflict(d, tlb, page, tlb_n_entries(fast));
-            }
-            copy_tlb_helper_locked(&tmptlb, tlb);
-            copy_tlb_helper_locked(tlb, vtlb);
-            copy_tlb_helper_locked(vtlb, &tmptlb);
-
-            CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
-            CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
-            CPUTLBEntryFull tmpf;
-            tmpf = *f1; *f1 = *f2; *f2 = tmpf;
-            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
-            if (unlikely(split) && current_cpu == cpu &&
-                tlb_live_growth_enabled() &&
-                g_strcmp0(getenv("VPHONE_TLB_CONFLICT_GROW"), "0")) {
-                async_run_on_cpu(cpu, tlb_grow_conflicts,
-                                 RUN_ON_CPU_HOST_INT(mmu_idx));
-            }
-            return tlb;
+    /* Only this CPU moves entries. Remote dirty reset updates
+     * addr_write atomically in both tables. The bare tag above
+     * excludes MMIO, watchpoints, slow flags and NOTDIRTY. */
+    if (allow_reuse && TARGET_PAGE_BITS == 14 &&
+        tlb->addr_read != UINTPTR_MAX &&
+        !d->vfulltlb[vidx].slow_flags[access_type] &&
+        tlb_defer_promotion(cpu, mmu_idx, index, vidx, d->vindex)) {
+        if (!tlb_note_conflict(d, tlb, page, tlb_n_entries(fast))) {
+            return vtlb;
         }
+        /* The threshold hit must still schedule live growth. */
+        split = true;
     }
-    return NULL;
+
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    tlb_shadow_replace(fast, tlb->addr_read, page);
+    CPUTLBEntryFull *f1 = &d->fulltlb[index];
+    CPUTLBEntryFull *f2 = &d->vfulltlb[vidx];
+    if (tlb_entry_is_empty(tlb)) {
+        tlb_record_fill(&cpu->neg.tlb.d[mmu_idx], index);
+        tlb_n_used_entries_inc(cpu, mmu_idx);
+        *f1 = *f2;
+    } else {
+        if (!split) {
+            split = tlb_note_conflict(d, tlb, page, tlb_n_entries(fast));
+        }
+        CPUTLBEntryFull tmpf = *f1;
+        *f1 = *f2;
+        *f2 = tmpf;
+    }
+    tmptlb = *tlb;
+    *tlb = *vtlb;
+    *vtlb = tmptlb;
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+    if (unlikely(split) && current_cpu == cpu &&
+        tlb_live_growth_enabled() &&
+        g_strcmp0(getenv("VPHONE_TLB_CONFLICT_GROW"), "0")) {
+        async_run_on_cpu(cpu, tlb_grow_conflicts,
+                         RUN_ON_CPU_HOST_INT(mmu_idx));
+    }
+    return tlb;
 }
 
 static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
@@ -2572,16 +3310,28 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
                                  int fault_size, MMUAccessType access_type,
                                  int mmu_idx, bool nonfault,
                                  void **phost, CPUTLBEntryFull **pfull,
-                                 uintptr_t retaddr)
+                                 uintptr_t retaddr, bool need_full)
 {
+    /* Metadata consumers (notably PTW and instruction fetch) must still
+     * get the actual full entry. Flag-only callers need it on slow hits. */
+    if (!need_full && cpu_tlb_fast(cpu, mmu_idx)->linear.r_limit) {
+        void *ptr = physmap_host(cpu, mmu_idx, addr, access_type, fault_size);
+
+        if (ptr) {
+            *phost = ptr;
+            *pfull = NULL;
+            return 0;
+        }
+    }
+
     uintptr_t index = tlb_index(cpu, mmu_idx, addr);
-    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+    CPUTLBEntry *entry = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
     uint64_t tlb_addr = tlb_read_idx(entry, access_type);
     vaddr page_addr = addr & TARGET_PAGE_MASK;
     int flags = TLB_FLAGS_MASK & ~TLB_FORCE_SLOW;
     CPUTLBEntryFull *full;
 
-    if (!tlb_hit_page(tlb_addr, page_addr)) {
+    if (unlikely(!tlb_hit_page(tlb_addr, page_addr))) {
         if (!victim_tlb_hit(cpu, mmu_idx, index, access_type, page_addr)) {
             if (!tlb_fill_align(cpu, addr, access_type, mmu_idx,
                                 0, fault_size, nonfault, retaddr)) {
@@ -2593,7 +3343,7 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
 
             /* TLB resize via tlb_fill_align may have moved the entry.  */
             index = tlb_index(cpu, mmu_idx, addr);
-            entry = tlb_entry(cpu, mmu_idx, addr);
+            entry = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
 
             /*
              * With PAGE_WRITE_INV, we set TLB_INVALID_MASK immediately,
@@ -2607,7 +3357,9 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
     flags &= tlb_addr;
 
     *pfull = full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
-    flags |= full->slow_flags[access_type];
+    if (unlikely(tlb_addr & TLB_FORCE_SLOW)) {
+        flags |= full->slow_flags[access_type];
+    }
 
     /* Fold all "mmio-like" bits into TLB_MMIO.  This is not RAM.  */
     if (unlikely(flags & ~(TLB_WATCHPOINT | TLB_NOTDIRTY | TLB_CHECK_ALIGNED))) {
@@ -2626,7 +3378,8 @@ int probe_access_full(CPUArchState *env, vaddr addr, int size,
                       uintptr_t retaddr)
 {
     int flags = probe_access_internal(env_cpu(env), addr, size, access_type,
-                                      mmu_idx, nonfault, phost, pfull, retaddr);
+                                      mmu_idx, nonfault, phost, pfull,
+                                      retaddr, true);
 
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
@@ -2650,7 +3403,7 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
     pfull = pfull ? pfull : &discard_tlb;
 
     int flags = probe_access_internal(env_cpu(env), addr, size, access_type,
-                                      mmu_idx, true, phost, pfull, 0);
+                                      mmu_idx, true, phost, pfull, 0, true);
 
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
@@ -2672,7 +3425,8 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
     assert(-(addr | TARGET_PAGE_MASK) >= size);
 
     flags = probe_access_internal(env_cpu(env), addr, size, access_type,
-                                  mmu_idx, nonfault, phost, &full, retaddr);
+                                  mmu_idx, nonfault, phost, &full,
+                                  retaddr, false);
 
     /* Handle clean RAM pages. */
     if (unlikely(flags & TLB_NOTDIRTY)) {
@@ -2694,7 +3448,7 @@ void *probe_access(CPUArchState *env, vaddr addr, int size,
     assert(-(addr | TARGET_PAGE_MASK) >= size);
 
     flags = probe_access_internal(env_cpu(env), addr, size, access_type,
-                                  mmu_idx, false, &host, &full, retaddr);
+                                  mmu_idx, false, &host, &full, retaddr, false);
 
     /* Per the interface, size == 0 merely faults the access. */
     if (size == 0) {
@@ -2727,7 +3481,7 @@ void *tlb_vaddr_to_host(CPUArchState *env, vaddr addr,
     int flags;
 
     flags = probe_access_internal(env_cpu(env), addr, 0, access_type,
-                                  mmu_idx, true, &host, &full, 0);
+                                  mmu_idx, true, &host, &full, 0, false);
 
     /* No combination of flags are expected by the caller. */
     return flags ? NULL : host;
@@ -2751,7 +3505,7 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
 
     (void)probe_access_internal(env_cpu(env), addr, 1, MMU_INST_FETCH,
                                 cpu_mmu_index(env_cpu(env), true), false,
-                                hostp, &full, 0);
+                                hostp, &full, 0, true);
 
     p = *hostp;
     if (p == NULL) {
@@ -2785,7 +3539,7 @@ void vphone_tlb_fill_code(CPUState *cpu, vaddr addr)
         return;
     }
     (void)probe_access_internal(cpu, addr, 0, MMU_INST_FETCH, mmu_idx, true,
-                                &host, &full, 0);
+                                &host, &full, 0, true);
 }
 
 /* Load/store with atomicity primitives. */
@@ -2830,26 +3584,38 @@ typedef struct MMULookupLocals {
  * tlb_fill_align will longjmp out.  Return true if the softmmu tlb for
  * @mmu_idx may have resized.
  */
-static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
-                        int mmu_idx, MMUAccessType access_type, uintptr_t ra,
-                        bool first)
+static inline QEMU_ALWAYS_INLINE
+bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
+                 int mmu_idx, MMUAccessType access_type, uintptr_t ra,
+                 bool first)
 {
     vaddr addr = data->addr;
     uintptr_t index = tlb_index(cpu, mmu_idx, addr);
-    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+    CPUTLBEntry *entry = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
     uint64_t tlb_addr = tlb_read_idx(entry, access_type);
     bool maybe_resized = false;
     CPUTLBEntryFull *full;
     int flags;
 
     /* If the TLB entry is for a different page, reload and try again.  */
-    if (!tlb_hit(tlb_addr, addr)) {
+    if (unlikely(!tlb_hit(tlb_addr, addr))) {
         bool reuse = first && access_type != MMU_INST_FETCH &&
                      !(addr & (data->size - 1));
 #ifdef SINAPIS_SHADOW_PROBE
         /* Shadow fills require a direct entry for this VA. */
         reuse &= !sinapis_shadow.probes;
 #endif
+        if (reuse && cpu_tlb_fast(cpu, mmu_idx)->linear.r_limit &&
+            !(addr & ((1u << memop_alignment_bits(memop)) - 1))) {
+            void *ptr = physmap_host(cpu, mmu_idx, addr, access_type,
+                                     data->size);
+            if (ptr) {
+                data->full = NULL;
+                data->flags = 0;
+                data->haddr = ptr;
+                return false;
+            }
+        }
         CPUTLBEntry *hit = victim_tlb_lookup(cpu, mmu_idx, index, access_type,
                                              addr & TARGET_PAGE_MASK, reuse);
         if (!hit) {
@@ -2857,7 +3623,7 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
                            memop, data->size, false, ra);
             maybe_resized = true;
             index = tlb_index(cpu, mmu_idx, addr);
-            entry = tlb_entry(cpu, mmu_idx, addr);
+            entry = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
         } else if (hit != entry) {
             CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
             full = &d->vfulltlb[hit - d->vtable];
@@ -2871,8 +3637,15 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
 
     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
  check_flags:
+    /* Test the final tag, including the reload after a victim hit. */
+    if (likely(!(tlb_addr & TLB_FLAGS_MASK)) && !(memop & MO_AMASK)) {
+        flags = 0;
+        goto done;
+    }
     flags = tlb_addr & (TLB_FLAGS_MASK & ~TLB_FORCE_SLOW);
-    flags |= full->slow_flags[access_type];
+    if (unlikely(tlb_addr & TLB_FORCE_SLOW)) {
+        flags |= full->slow_flags[access_type];
+    }
 
     if (likely(!maybe_resized)) {
         /* Alignment has not been checked by tlb_fill_align. */
@@ -2893,6 +3666,7 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
         }
     }
 
+ done:
     data->full = full;
     data->flags = flags;
     /* Compute haddr speculatively; depending on flags it might be invalid. */
@@ -2979,7 +3753,7 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
 #ifdef SINAPIS_SHADOW_PROBE
         /* Keep the original flags. In particular, a first dirty or
          * code-protected write must not authorize the following stores. */
-        if (!flags && l->page[0].size <= 16 &&
+        if (unlikely(sinapis_shadow.probes) && !flags && l->page[0].size <= 16 &&
             (type == MMU_DATA_LOAD ||
              (type == MMU_DATA_STORE && sinapis_shadow.rw))) {
             sinapis_shadow_lookup(cpu, l, type);
@@ -3047,7 +3821,7 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
 
     /* Check TLB entry and enforce page permissions.  */
     tlb_addr = tlb_addr_write(tlbe);
-    if (!tlb_hit(tlb_addr, addr)) {
+    if (unlikely(!tlb_hit(tlb_addr, addr))) {
         if (!victim_tlb_hit(cpu, mmu_idx, index, MMU_DATA_STORE,
                             addr & TARGET_PAGE_MASK)) {
             tlb_fill_align(cpu, addr, MMU_DATA_STORE, mmu_idx,
@@ -3270,15 +4044,26 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
  * @ret_be: accumulated data
  *
  * Load @p->size bytes from @p->haddr, which is RAM.
- * The bytes to concatenated in big-endian order with @ret_be.
+ * Concatenate 1..7 bytes in big-endian order with @ret_be. Larger
+ * fragments are split by do_ld16_beN. Each byte is touched once.
  */
 static uint64_t do_ld_bytes_beN(MMULookupPageData *p, uint64_t ret_be)
 {
     uint8_t *haddr = p->haddr;
-    int i, size = p->size;
+    int size = p->size;
 
-    for (i = 0; i < size; i++) {
-        ret_be = (ret_be << 8) | haddr[i];
+    tcg_debug_assert(size > 0 && size < 8);
+    if (size & 4) {
+        /* ldl_be_p returns int. Keep the previous bytes intact. */
+        ret_be = (ret_be << 32) | (uint32_t)ldl_be_p(haddr);
+        haddr += 4;
+    }
+    if (size & 2) {
+        ret_be = (ret_be << 16) | lduw_be_p(haddr);
+        haddr += 2;
+    }
+    if (size & 1) {
+        ret_be = (ret_be << 8) | *haddr;
     }
     return ret_be;
 }
@@ -3571,7 +4356,7 @@ static uint8_t do_ld1_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
                           uintptr_t ra, MMUAccessType access_type)
 {
     MMULookupLocals l;
-    bool crosspage;
+    bool crosspage G_GNUC_UNUSED;
 
     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
@@ -3804,9 +4589,28 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
                            size - 8, mmu_idx, ra, mr, mr_offset + 8);
 }
 
-/*
- * Wrapper for the above.
- */
+/* Store the low 1..7 bytes without overlapping stores or touching the
+ * adjacent page. Paired and subaligned atomic pieces are handled separately. */
+static inline uint64_t do_st_bytes_leN(uint8_t *p, int size, uint64_t val)
+{
+    tcg_debug_assert(size > 0 && size < 8);
+    if (size & 4) {
+        stl_le_p(p, val);
+        val >>= 32;
+        p += 4;
+    }
+    if (size & 2) {
+        stw_le_p(p, val);
+        val >>= 16;
+        p += 2;
+    }
+    if (size & 1) {
+        *p = val;
+        val >>= 8;
+    }
+    return val;
+}
+
 static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
                           uint64_t val_le, int mmu_idx,
                           MemOp mop, uintptr_t ra)
@@ -3851,7 +4655,7 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
     case MO_ATOM_IFALIGN:
     case MO_ATOM_WITHIN16:
     case MO_ATOM_NONE:
-        return store_bytes_leN(p->haddr, p->size, val_le);
+        return do_st_bytes_leN(p->haddr, p->size, val_le);
 
     default:
         assert_not_reached();
@@ -3902,7 +4706,7 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
     case MO_ATOM_WITHIN16:
     case MO_ATOM_NONE:
         stq_le_p(p->haddr, int128_getlo(val_le));
-        return store_bytes_leN(p->haddr + 8, p->size - 8,
+        return do_st_bytes_leN(p->haddr + 8, p->size - 8,
                                int128_gethi(val_le));
 
     default:
@@ -3983,7 +4787,7 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
     MMULookupLocals l;
-    bool crosspage;
+    bool crosspage G_GNUC_UNUSED;
 
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
@@ -4028,7 +4832,7 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
         return;
     }
 
-    /* Swap to little endian for simplicity, then store by bytes. */
+    /* The page fragments consume the low bytes first. */
     if ((l.memop & MO_BSWAP) != MO_LE) {
         val = bswap32(val);
     }
@@ -4049,7 +4853,7 @@ static void do_st8_mmu(CPUState *cpu, vaddr addr, uint64_t val,
         return;
     }
 
-    /* Swap to little endian for simplicity, then store by bytes. */
+    /* The page fragments consume the low bytes first. */
     if ((l.memop & MO_BSWAP) != MO_LE) {
         val = bswap64(val);
     }

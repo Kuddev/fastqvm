@@ -722,16 +722,26 @@ static void nvme_req_clear(NvmeRequest *req)
     req->status = NVME_SUCCESS;
 }
 
-static inline void nvme_sg_init(NvmeCtrl *n, NvmeSg *sg, bool dma)
+/* max_segs must bound all subsequent additions, or be zero if unknown. */
+static inline void nvme_sg_init(NvmeCtrl *n, NvmeSg *sg, bool dma,
+                                unsigned int max_segs)
 {
-    if (dma) {
-        pci_dma_sglist_init(&sg->qsg, &n->parent_obj, 0);
-        sg->flags = NVME_SG_DMA;
-    } else {
-        qemu_iovec_init(&sg->iov, 0);
-    }
+    int hint = MIN(max_segs, IOV_MAX);
 
-    sg->flags |= NVME_SG_ALLOC;
+    if (dma) {
+        if (max_segs && max_segs <= ARRAY_SIZE(sg->inline_sg)) {
+            /* qemu_sglist_add() must never reallocate embedded storage. */
+            pci_dma_sglist_init(&sg->qsg, &n->parent_obj, 0);
+            sg->qsg.sg = sg->inline_sg;
+            sg->qsg.nalloc = ARRAY_SIZE(sg->inline_sg);
+        } else {
+            pci_dma_sglist_init(&sg->qsg, &n->parent_obj, hint);
+        }
+        sg->flags = NVME_SG_ALLOC | NVME_SG_DMA;
+    } else {
+        qemu_iovec_init(&sg->iov, hint);
+        sg->flags = NVME_SG_ALLOC;
+    }
 }
 
 static inline void nvme_sg_unmap(NvmeSg *sg)
@@ -741,12 +751,15 @@ static inline void nvme_sg_unmap(NvmeSg *sg)
     }
 
     if (sg->flags & NVME_SG_DMA) {
+        if (sg->qsg.sg == sg->inline_sg) {
+            sg->qsg.sg = NULL;
+        }
         qemu_sglist_destroy(&sg->qsg);
     } else {
         qemu_iovec_destroy(&sg->iov);
     }
 
-    memset(sg, 0x0, sizeof(*sg));
+    sg->flags = 0;
 }
 
 /*
@@ -896,15 +909,17 @@ static inline bool nvme_addr_is_dma(NvmeCtrl *n, hwaddr addr)
 static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
                              uint64_t prp2, uint32_t len)
 {
-    hwaddr trans_len = n->page_size - (prp1 % n->page_size);
-    trans_len = MIN(len, trans_len);
+    uint32_t mask = n->page_size - 1;
+    uint32_t offset = prp1 & mask;
+    hwaddr trans_len = MIN(len, n->page_size - offset);
+    uint32_t pages = ((uint64_t)offset + len + mask) >> n->page_bits;
     int num_prps = (len >> n->page_bits) + 1;
     uint16_t status;
     int ret;
 
     trace_pci_nvme_map_prp(trans_len, len, prp1, prp2, num_prps);
 
-    nvme_sg_init(n, sg, nvme_addr_is_dma(n, prp1));
+    nvme_sg_init(n, sg, nvme_addr_is_dma(n, prp1), pages);
 
     status = nvme_map_addr(n, sg, prp1, trans_len);
     if (status) {
@@ -914,9 +929,18 @@ static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
     len -= trans_len;
     if (len) {
         if (len > n->page_size) {
-            g_autofree uint64_t *prp_list = g_new(uint64_t, n->max_prp_ents);
+            QEMU_UNINITIALIZED uint64_t prp_list_stack[512];
+            g_autofree uint64_t *prp_list_heap = NULL;
+            uint64_t *prp_list;
             uint32_t nents, prp_trans;
             int i = 0;
+
+            if (likely(n->max_prp_ents <= ARRAY_SIZE(prp_list_stack))) {
+                prp_list = prp_list_stack;
+            } else {
+                prp_list_heap = g_new(uint64_t, n->max_prp_ents);
+                prp_list = prp_list_heap;
+            }
 
             /*
              * The first PRP list entry, pointed to by PRP2 may contain offset.
@@ -1080,7 +1104,8 @@ static uint16_t nvme_map_sgl(NvmeCtrl *n, NvmeSg *sg, NvmeSglDescriptor sgl,
 
     trace_pci_nvme_map_sgl(NVME_SGL_TYPE(sgl.type), len);
 
-    nvme_sg_init(n, sg, nvme_addr_is_dma(n, addr));
+    nvme_sg_init(n, sg, nvme_addr_is_dma(n, addr),
+                 NVME_SGL_TYPE(sgl.type) == NVME_SGL_DESCR_TYPE_DATA_BLOCK);
 
     /*
      * If the entire transfer can be described with a single data block it can
@@ -1233,13 +1258,49 @@ static uint16_t nvme_map_mptr(NvmeCtrl *n, NvmeSg *sg, size_t len,
         return status;
     }
 
-    nvme_sg_init(n, sg, nvme_addr_is_dma(n, mptr));
+    nvme_sg_init(n, sg, nvme_addr_is_dma(n, mptr), 1);
     status = nvme_map_addr(n, sg, mptr, len);
     if (status) {
         nvme_sg_unmap(sg);
     }
 
     return status;
+}
+
+/*
+ * Only collapse a fully validated PRP transfer in a single direct RAM range.
+ * Looking up the PCI address space section does not walk guest IOMMU tables.
+ */
+static void nvme_merge_prps(QEMUSGList *qsg)
+{
+    ScatterGatherEntry *sg = qsg->sg;
+    MemoryRegionSection section;
+    dma_addr_t next;
+
+    if (qsg->nsg < 4 || sg[0].base > UINT64_MAX - qsg->size) {
+        return;
+    }
+
+    next = sg[0].base + sg[0].len;
+    for (int i = 1; i < qsg->nsg; i++) {
+        if (sg[i].base != next) {
+            return;
+        }
+        next += sg[i].len;
+    }
+
+    section = memory_region_find(qsg->as->root, sg[0].base, qsg->size);
+    if (!section.mr) {
+        return;
+    }
+
+    if (int128_get64(section.size) == qsg->size &&
+        !section.readonly && memory_region_is_ram(section.mr) &&
+        memory_access_is_direct(section.mr, true, MEMTXATTRS_UNSPECIFIED)) {
+        sg[0].len = qsg->size;
+        qsg->nsg = 1;
+    }
+    memory_region_unref(section.mr);
 }
 
 static uint16_t nvme_map_data(NvmeCtrl *n, uint32_t nlb, NvmeRequest *req)
@@ -1262,14 +1323,19 @@ static uint16_t nvme_map_data(NvmeCtrl *n, uint32_t nlb, NvmeRequest *req)
             return status;
         }
 
-        nvme_sg_init(n, &req->sg, sg.flags & NVME_SG_DMA);
+        nvme_sg_init(n, &req->sg, sg.flags & NVME_SG_DMA, 0);
         nvme_sg_split(&sg, ns, &req->sg, NULL);
         nvme_sg_unmap(&sg);
 
         return NVME_SUCCESS;
     }
 
-    return nvme_map_dptr(n, &req->sg, len, &req->cmd);
+    status = nvme_map_dptr(n, &req->sg, len, &req->cmd);
+    if (!status && (req->sg.flags & NVME_SG_DMA) && !ns->lbaf.ms &&
+        NVME_CMD_FLAGS_PSDT(req->cmd.flags) == NVME_PSDT_PRP) {
+        nvme_merge_prps(&req->sg.qsg);
+    }
+    return status;
 }
 
 static uint16_t nvme_map_mdata(NvmeCtrl *n, uint32_t nlb, NvmeRequest *req)
@@ -1288,7 +1354,7 @@ static uint16_t nvme_map_mdata(NvmeCtrl *n, uint32_t nlb, NvmeRequest *req)
             return status;
         }
 
-        nvme_sg_init(n, &req->sg, sg.flags & NVME_SG_DMA);
+        nvme_sg_init(n, &req->sg, sg.flags & NVME_SG_DMA, 0);
         nvme_sg_split(&sg, ns, NULL, &req->sg);
         nvme_sg_unmap(&sg);
 

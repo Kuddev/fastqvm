@@ -690,13 +690,10 @@ default_value:
 static int peer_attach(VirtIONet *n, int index)
 {
     NetClientState *nc = qemu_get_subqueue(n->nic, index);
-    struct vhost_net *net;
 
     if (!nc->peer) {
         return 0;
     }
-
-    net = get_vhost_net(nc->peer);
 
     if (nc->peer->info->type != NET_CLIENT_DRIVER_TAP) {
         return 0;
@@ -712,13 +709,10 @@ static int peer_attach(VirtIONet *n, int index)
 static int peer_detach(VirtIONet *n, int index)
 {
     NetClientState *nc = qemu_get_subqueue(n->nic, index);
-    struct vhost_net *net;
 
     if (!nc->peer) {
         return 0;
     }
-
-    net = get_vhost_net(nc->peer);
 
     if (nc->peer->info->type !=  NET_CLIENT_DRIVER_TAP) {
         return 0;
@@ -1550,26 +1544,25 @@ static void virtio_net_handle_rx(VirtIODevice *vdev, VirtQueue *vq)
     qemu_flush_queued_packets(qemu_get_subqueue(n->nic, queue_index));
 }
 
-static bool virtio_net_can_receive(NetClientState *nc)
+static VirtIONetQueue *virtio_net_get_rx_queue(VirtIONet *n, NetClientState *nc)
 {
-    VirtIONet *n = qemu_get_nic_opaque(nc);
-    VirtIODevice *vdev = VIRTIO_DEVICE(n);
-    VirtIONetQueue *q = virtio_net_get_subqueue(nc);
+    VirtIODevice *vdev = &n->parent_obj;
+    VirtIONetQueue *q;
 
-    if (!vdev->vm_running) {
-        return false;
+    if (!vdev->vm_running || nc->queue_index >= n->curr_queue_pairs) {
+        return NULL;
     }
-
-    if (nc->queue_index >= n->curr_queue_pairs) {
-        return false;
-    }
-
+    q = &n->vqs[nc->queue_index];
     if (!virtio_queue_ready(q->rx_vq) ||
         !(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
-        return false;
+        return NULL;
     }
+    return q;
+}
 
-    return true;
+static bool virtio_net_can_receive(NetClientState *nc)
+{
+    return virtio_net_get_rx_queue(qemu_get_nic_opaque(nc), nc) != NULL;
 }
 
 static int virtio_net_has_buffers(VirtIONetQueue *q, int bufsize)
@@ -1829,7 +1822,7 @@ static ssize_t virtio_net_receive_rcu(NetClientState *nc, const uint8_t *buf,
 {
     VirtIONet *n = qemu_get_nic_opaque(nc);
     VirtIONetQueue *q;
-    VirtIODevice *vdev = VIRTIO_DEVICE(n);
+    VirtIODevice *vdev = &n->parent_obj;
     QEMU_UNINITIALIZED VirtQueueElement *elems[VIRTQUEUE_MAX_SIZE];
     QEMU_UNINITIALIZED size_t lens[VIRTQUEUE_MAX_SIZE];
     QEMU_UNINITIALIZED struct iovec mhdr_sg[VIRTQUEUE_MAX_SIZE];
@@ -1847,11 +1840,10 @@ static ssize_t virtio_net_receive_rcu(NetClientState *nc, const uint8_t *buf,
         }
     }
 
-    if (!virtio_net_can_receive(nc)) {
+    q = virtio_net_get_rx_queue(n, nc);
+    if (!q) {
         return -1;
     }
-
-    q = virtio_net_get_subqueue(nc);
 
     /* hdr_len refers to the header we supply to the guest */
     if (!virtio_net_has_buffers(q, size + n->guest_hdr_len - n->host_hdr_len)) {
@@ -1903,6 +1895,25 @@ static ssize_t virtio_net_receive_rcu(NetClientState *nc, const uint8_t *buf,
         sg = elem->in_sg;
         if (i == 0) {
             assert(offset == 0);
+            if (elem->in_num == 1 && !n->rss_data.populate_hash &&
+                size >= n->host_hdr_len && sg->iov_len >= n->guest_hdr_len &&
+                size - n->host_hdr_len <= sg->iov_len - n->guest_hdr_len) {
+                size_t payload = size - n->host_hdr_len;
+
+                receive_header(n, sg, 1, buf, size);
+                memcpy(sg->iov_base + n->guest_hdr_len,
+                       buf + n->host_hdr_len, payload);
+                if (n->mergeable_rx_bufs) {
+                    virtio_stw_p(vdev, sg->iov_base +
+                                 offsetof(typeof(extra_hdr), hdr.num_buffers),
+                                 1);
+                }
+                virtqueue_push(q->rx_vq, elem, n->guest_hdr_len + payload);
+                g_free(elem);
+                virtio_notify(vdev, q->rx_vq);
+                return size;
+            }
+
             if (n->mergeable_rx_bufs) {
                 mhdr_cnt = iov_copy(mhdr_sg, ARRAY_SIZE(mhdr_sg),
                                     sg, elem->in_num,
@@ -2656,7 +2667,10 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
     for (;;) {
         ssize_t ret;
         unsigned int out_num;
-        struct iovec sg[VIRTQUEUE_MAX_SIZE], sg2[VIRTQUEUE_MAX_SIZE + 1], *out_sg;
+        /* Only the entries filled below are passed to the backend. */
+        QEMU_UNINITIALIZED struct iovec sg[VIRTQUEUE_MAX_SIZE];
+        QEMU_UNINITIALIZED struct iovec sg2[VIRTQUEUE_MAX_SIZE + 1];
+        struct iovec *out_sg;
         struct virtio_net_hdr vhdr;
 
         elem = virtqueue_pop(q->tx_vq, sizeof(VirtQueueElement));
@@ -2694,7 +2708,16 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
          * that host is interested in.
          */
         assert(n->host_hdr_len <= n->guest_hdr_len);
-        if (n->host_hdr_len != n->guest_hdr_len) {
+        if (!n->host_hdr_len && out_num == 2 &&
+            out_sg[0].iov_len == n->guest_hdr_len && out_sg[1].iov_len) {
+            out_sg++;
+            out_num--;
+        } else if (!n->host_hdr_len && out_num == 1 &&
+                   out_sg[0].iov_len > n->guest_hdr_len) {
+            sg[0].iov_base = out_sg[0].iov_base + n->guest_hdr_len;
+            sg[0].iov_len = out_sg[0].iov_len - n->guest_hdr_len;
+            out_sg = sg;
+        } else if (n->host_hdr_len != n->guest_hdr_len) {
             if (iov_size(out_sg, out_num) < n->guest_hdr_len) {
                 virtio_error(vdev, "virtio-net header is invalid");
                 goto detach;

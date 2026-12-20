@@ -34,21 +34,32 @@
 
 static int choose_nonexcluded_tag(int tag, int offset, uint16_t exclude)
 {
-    if (exclude == 0xffff) {
+    uint16_t allowed;
+
+    if (likely(exclude == 0)) {
+        return (tag + offset) & 15;
+    }
+    if (unlikely(exclude == 0xffff)) {
         return 0;
     }
-    if (offset == 0) {
-        while (exclude & (1 << tag)) {
-            tag = (tag + 1) & 15;
-        }
-    } else {
-        do {
-            do {
-                tag = (tag + 1) & 15;
-            } while (exclude & (1 << tag));
-        } while (--offset > 0);
+
+    /* Offset zero includes the starting tag, positive offsets skip it. */
+    if (offset) {
+        tag++;
+        offset--;
     }
-    return tag;
+    allowed = ror16(~exclude, tag);
+    if (offset) {
+        int count = ctpop16(allowed);
+
+        if (offset >= count) {
+            offset %= count;
+        }
+        while (offset--) {
+            allowed &= allowed - 1;
+        }
+    }
+    return (tag + ctz32(allowed)) & 15;
 }
 
 uint8_t *allocation_tag_mem_probe(CPUARMState *env, int ptr_mmu_idx,
@@ -176,7 +187,7 @@ uint64_t HELPER(irg)(CPUARMState *env, uint64_t rn, uint64_t rm)
     int rrnd = extract32(env->cp15.gcr_el1, 16, 1);
     int start = extract32(env->cp15.rgsr_el1, 0, 4);
     int seed = extract32(env->cp15.rgsr_el1, 8, 16);
-    int offset, i, rtag;
+    int offset, rtag;
 
     /*
      * Our IMPDEF choice for GCR_EL1.RRND==1 is to continue to use the
@@ -204,14 +215,9 @@ uint64_t HELPER(irg)(CPUARMState *env, uint64_t rn, uint64_t rm)
         } while (seed == 0);
     }
 
-    /* RandomTag */
-    for (i = offset = 0; i < 4; ++i) {
-        /* NextRandomTagBit */
-        int top = (extract32(seed, 5, 1) ^ extract32(seed, 3, 1) ^
-                   extract32(seed, 2, 1) ^ extract32(seed, 0, 1));
-        seed = (top << 15) | (seed >> 1);
-        offset |= top << i;
-    }
+    /* The four feedback bits depend only on bits 0..8 of the old seed. */
+    offset = (seed ^ (seed >> 2) ^ (seed >> 3) ^ (seed >> 5)) & 15;
+    seed = (offset << 12) | (seed >> 4);
     rtag = choose_nonexcluded_tag(start, offset, exclude);
     env->cp15.rgsr_el1 = rtag | (seed << 8);
 
@@ -609,7 +615,7 @@ void mte_check_fail(CPUARMState *env, uint32_t desc,
 
 /**
  * checkN:
- * @tag: tag memory to test
+ * @mem: tag memory to test
  * @odd: true to begin testing at tags at odd nibble
  * @cmp: the tag to compare against
  * @count: number of tags to test
@@ -617,105 +623,83 @@ void mte_check_fail(CPUARMState *env, uint32_t desc,
  * Return the number of successful tests.
  * Thus a return value < @count indicates a failure.
  *
- * A note about sizes: count is expected to be small.
- *
- * The most common use will be LDP/STP of two integer registers,
- * which means 16 bytes of memory touching at most 2 tags, but
- * often the access is aligned and thus just 1 tag.
- *
- * Using AdvSIMD LD/ST (multiple), one can access 64 bytes of memory,
- * touching at most 5 tags.  SVE LDR/STR (vector) with the default
- * vector length is also 64 bytes; the maximum architectural length
- * is 256 bytes touching at most 9 tags.
- *
- * The loop below uses 7 logical operations and 1 memory operation
- * per tag pair.  An implementation that loads an aligned word and
- * uses masking to ignore adjacent tags requires 18 logical operations
- * and thus does not begin to pay off until 6 tags.
- * Which, according to the survey above, is unlikely to be common.
+ * Consume any leading half byte first.  Never load beyond the last
+ * requested tag byte, even when the next page is also tagged.
  */
-static int checkN(uint8_t *mem, int odd, int cmp, int count)
+static int checkN(const uint8_t *mem, int odd, int cmp, int count)
 {
-    int n = 0, diff;
-
-    /* Replicate the test tag and compare.  */
-    cmp *= 0x11;
-    diff = *mem++ ^ cmp;
+    int n = 0;
+    uint64_t pattern = cmp * UINT64_C(0x1111111111111111);
 
     if (odd) {
-        goto start_odd;
+        if ((*mem++ >> 4) != cmp) {
+            return 0;
+        }
+        n++;
     }
+    while (count - n >= 16) {
+        uint64_t diff = ldq_le_p(mem) ^ pattern;
 
-    while (1) {
-        /* Test even tag. */
-        if (unlikely((diff) & 0x0f)) {
-            break;
+        if (unlikely(diff)) {
+            return n + ctz64(diff) / 4;
         }
-        if (++n == count) {
-            break;
-        }
-
-    start_odd:
-        /* Test odd tag. */
-        if (unlikely((diff) & 0xf0)) {
-            break;
-        }
-        if (++n == count) {
-            break;
-        }
-
-        diff = *mem++ ^ cmp;
+        mem += 8;
+        n += 16;
     }
-    return n;
+    if (count - n >= 8) {
+        uint32_t diff = ldl_le_p(mem) ^ (uint32_t)pattern;
+
+        if (unlikely(diff)) {
+            return n + ctz32(diff) / 4;
+        }
+        mem += 4;
+        n += 8;
+    }
+    while (count - n >= 2) {
+        uint8_t diff = *mem++ ^ (uint8_t)pattern;
+
+        if (unlikely(diff)) {
+            return n + !(diff & 15);
+        }
+        n += 2;
+    }
+    return n + (n < count && (*mem & 15) == cmp);
 }
 
-/**
- * checkNrev:
- * @tag: tag memory to test
- * @odd: true to begin testing at tags at odd nibble
- * @cmp: the tag to compare against
- * @count: number of tags to test
- *
- * Return the number of successful tests.
- * Thus a return value < @count indicates a failure.
- *
- * This is like checkN, but it runs backwards, checking the
- * tags starting with @tag and then the tags preceding it.
- * This is needed by the backwards-memory-copying operations.
- */
-static int checkNrev(uint8_t *mem, int odd, int cmp, int count)
+/* Backwards MOPS starts at the last tag.  Count from the high nibble. */
+static int checkNrev(const uint8_t *mem, int odd, int cmp, int count)
 {
-    int n = 0, diff;
+    int n = 0;
+    uint64_t pattern = cmp * UINT64_C(0x1111111111111111);
 
-    /* Replicate the test tag and compare.  */
-    cmp *= 0x11;
-    diff = *mem-- ^ cmp;
-
-    if (!odd) {
-        goto start_even;
+    /* Keep mem one byte past the remaining complete pairs. */
+    if (odd) {
+        mem++;
+    } else {
+        if ((*mem & 15) != cmp) {
+            return 0;
+        }
+        n++;
     }
+    while (count - n >= 16) {
+        uint64_t diff;
 
-    while (1) {
-        /* Test odd tag. */
-        if (unlikely((diff) & 0xf0)) {
-            break;
+        mem -= 8;
+        diff = ldq_le_p(mem) ^ pattern;
+        if (unlikely(diff)) {
+            return n + clz64(diff) / 4;
         }
-        if (++n == count) {
-            break;
-        }
-
-    start_even:
-        /* Test even tag. */
-        if (unlikely((diff) & 0x0f)) {
-            break;
-        }
-        if (++n == count) {
-            break;
-        }
-
-        diff = *mem-- ^ cmp;
+        n += 16;
     }
-    return n;
+    while (count - n >= 2) {
+        uint8_t diff = *--mem ^ (uint8_t)pattern;
+
+        if (unlikely(diff)) {
+            return n + !(diff & 0xf0);
+        }
+        n += 2;
+    }
+    return n + (n < count && (mem[-1] >> 4) == cmp);
 }
 
 /**
@@ -726,66 +710,66 @@ static int checkNrev(uint8_t *mem, int odd, int cmp, int count)
  * @fault: return virtual address of the first check failure
  *
  * Internal routine for both mte_probe and mte_check.
- * Return zero on failure, filling in *fault.
- * Return negative on trivial success for tbi disabled.
- * Return positive on success with tbi enabled.
+ * Return true for an unchecked or successful access, otherwise fill in
+ * *fault with the first failing address and return false.
  */
-static int mte_probe_int(CPUARMState *env, uint32_t desc, uint64_t ptr,
-                         uintptr_t ra, uint64_t *fault)
+static bool mte_probe_int(CPUARMState *env, uint32_t desc, uint64_t ptr,
+                          uintptr_t ra, uint64_t *fault)
 {
     int mmu_idx, ptr_tag, bit55;
-    uint64_t ptr_last, prev_page, next_page;
-    uint64_t tag_first, tag_last;
-    uint32_t sizem1, tag_count, n, c;
+    uint64_t tag_first;
+    uint32_t sizem1, tag_count, n;
     uint8_t *mem1, *mem2;
     MMUAccessType type;
 
     bit55 = extract64(ptr, 55, 1);
-    *fault = ptr;
-
     /* If TBI is disabled, the access is unchecked, and ptr is not dirty. */
     if (unlikely(!tbi_check(desc, bit55))) {
-        return -1;
+        return true;
     }
 
     ptr_tag = allocation_tag_from_addr(ptr);
 
     if (tcma_check(desc, bit55, ptr_tag)) {
-        return 1;
+        return true;
     }
 
     mmu_idx = REG_FIELD_EX32(desc, MTEDESC, MIDX);
     type = REG_FIELD_EX32(desc, MTEDESC, WRITE) ? MMU_DATA_STORE : MMU_DATA_LOAD;
     sizem1 = REG_FIELD_EX32(desc, MTEDESC, SIZEM1);
 
-    /* Find the addr of the end of the access */
-    ptr_last = ptr + sizem1;
+    tag_count = ((ptr % TAG_GRANULE + sizem1) / TAG_GRANULE) + 1;
+    if (likely(tag_count == 1)) {
+        /* A single granule cannot straddle a page. */
+        mem1 = allocation_tag_mem(env, mmu_idx, ptr, type, sizem1 + 1,
+                                  MMU_DATA_LOAD, ra);
+        if (!mem1 || load_tag1(ptr, mem1) == ptr_tag) {
+            return true;
+        }
+        *fault = ptr;
+        return false;
+    }
 
-    /* Round the bounds to the tag granule, and compute the number of tags. */
     tag_first = QEMU_ALIGN_DOWN(ptr, TAG_GRANULE);
-    tag_last = QEMU_ALIGN_DOWN(ptr_last, TAG_GRANULE);
-    tag_count = ((tag_last - tag_first) / TAG_GRANULE) + 1;
-
-    /* Locate the page boundaries. */
-    prev_page = ptr & TARGET_PAGE_MASK;
-    next_page = prev_page + TARGET_PAGE_SIZE;
-
-    if (likely(tag_last - prev_page < TARGET_PAGE_SIZE)) {
+    if (likely(sizem1 < -(ptr | TARGET_PAGE_MASK))) {
         /* Memory access stays on one page. */
         mem1 = allocation_tag_mem(env, mmu_idx, ptr, type, sizem1 + 1,
                                   MMU_DATA_LOAD, ra);
         if (!mem1) {
-            return 1;
+            return true;
         }
         /* Perform all of the comparisons. */
         n = checkN(mem1, ptr & TAG_GRANULE, ptr_tag, tag_count);
     } else {
+        uint64_t next_page = (ptr & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+        uint32_t c = (next_page - tag_first) / TAG_GRANULE;
+
         /* Memory access crosses to next page. */
         mem1 = allocation_tag_mem(env, mmu_idx, ptr, type, next_page - ptr,
                                   MMU_DATA_LOAD, ra);
 
         mem2 = allocation_tag_mem(env, mmu_idx, next_page, type,
-                                  ptr_last - next_page + 1,
+                                  ptr + sizem1 - next_page + 1,
                                   MMU_DATA_LOAD, ra);
 
         /*
@@ -793,20 +777,20 @@ static int mte_probe_int(CPUARMState *env, uint32_t desc, uint64_t ptr,
          * Note the possible but unlikely case of the operation spanning
          * two pages that do not both have tagging enabled.
          */
-        n = c = (next_page - tag_first) / TAG_GRANULE;
+        n = c;
         if (mem1) {
             n = checkN(mem1, ptr & TAG_GRANULE, ptr_tag, c);
         }
         if (n == c) {
             if (!mem2) {
-                return 1;
+                return true;
             }
             n += checkN(mem2, 0, ptr_tag, tag_count - c);
         }
     }
 
     if (likely(n == tag_count)) {
-        return 1;
+        return true;
     }
 
     /*
@@ -814,21 +798,16 @@ static int mte_probe_int(CPUARMState *env, uint32_t desc, uint64_t ptr,
      * failure address is @ptr, the first byte accessed.  Otherwise the
      * failure address is the first byte of the nth granule.
      */
-    if (n > 0) {
-        *fault = tag_first + n * TAG_GRANULE;
-    }
-    return 0;
+    *fault = n ? tag_first + n * TAG_GRANULE : ptr;
+    return false;
 }
 
 uint64_t mte_check(CPUARMState *env, uint32_t desc, uint64_t ptr, uintptr_t ra)
 {
     uint64_t fault;
-    int ret = mte_probe_int(env, desc, ptr, ra, &fault);
 
-    if (unlikely(ret == 0)) {
+    if (unlikely(!mte_probe_int(env, desc, ptr, ra, &fault))) {
         mte_check_fail(env, desc, fault, ra);
-    } else if (ret < 0) {
-        return ptr;
     }
     return ptr;
 }
@@ -865,9 +844,8 @@ uint64_t HELPER(mte_check)(CPUARMState *env, uint32_t desc, uint64_t ptr)
 bool mte_probe(CPUARMState *env, uint32_t desc, uint64_t ptr)
 {
     uint64_t fault;
-    int ret = mte_probe_int(env, desc, ptr, 0, &fault);
 
-    return ret != 0;
+    return mte_probe_int(env, desc, ptr, 0, &fault);
 }
 
 /*
@@ -994,16 +972,6 @@ uint64_t mte_mops_probe(CPUARMState *env, uint64_t ptr, uint64_t size,
         return size;
     }
 
-    /*
-     * TODO: checkN() is not designed for checks of the size we expect
-     * for FEAT_MOPS operations, so we should implement this differently.
-     * Maybe we should do something like
-     *   if (region start and size are aligned nicely) {
-     *      do direct loads of 64 tag bits at a time;
-     *   } else {
-     *      call checkN()
-     *   }
-     */
     /* Round the bounds to the tag granule, and compute the number of tags. */
     ptr_tag = allocation_tag_from_addr(ptr);
     tag_first = QEMU_ALIGN_DOWN(ptr, TAG_GRANULE);
@@ -1052,16 +1020,6 @@ uint64_t mte_mops_probe_rev(CPUARMState *env, uint64_t ptr, uint64_t size,
         return size;
     }
 
-    /*
-     * TODO: checkNrev() is not designed for checks of the size we expect
-     * for FEAT_MOPS operations, so we should implement this differently.
-     * Maybe we should do something like
-     *   if (region start and size are aligned nicely) {
-     *      do direct loads of 64 tag bits at a time;
-     *   } else {
-     *      call checkN()
-     *   }
-     */
     /* Round the bounds to the tag granule, and compute the number of tags. */
     ptr_tag = allocation_tag_from_addr(ptr);
     tag_first = QEMU_ALIGN_DOWN(ptr - (size - 1), TAG_GRANULE);

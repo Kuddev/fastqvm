@@ -82,16 +82,24 @@ static void aio_bh_enqueue(QEMUBH *bh, unsigned new_flags)
     old_flags = qatomic_fetch_or(&bh->flags, BH_PENDING | new_flags);
 
     if (!(old_flags & BH_PENDING)) {
+        QEMUBH *head = qatomic_read(&QSLIST_FIRST(&ctx->bh_list));
+        QEMUBH *old_head;
+
         /*
-         * At this point the bottom half becomes visible to aio_bh_poll().
-         * This insertion thus synchronizes with QSLIST_MOVE_ATOMIC in
+         * The successful CAS publishes the bottom half to aio_bh_poll().
+         * Use the head returned by a failed CAS on retry. The successful
+         * insertion synchronizes with QSLIST_MOVE_ATOMIC in
          * aio_bh_poll(), ensuring that:
          * 1. any writes needed by the callback are visible from the callback
          *    after aio_bh_dequeue() returns bh.
          * 2. ctx is loaded before the callback has a chance to execute and bh
          *    could be freed.
          */
-        QSLIST_INSERT_HEAD_ATOMIC(&ctx->bh_list, bh, next);
+        do {
+            old_head = head;
+            QSLIST_NEXT(bh, next) = head;
+            head = qatomic_cmpxchg(&QSLIST_FIRST(&ctx->bh_list), old_head, bh);
+        } while (head != old_head);
     }
 
     aio_notify(ctx);
@@ -155,7 +163,7 @@ QEMUBH *aio_bh_new_full(AioContext *ctx, QEMUBHFunc *cb, void *opaque,
     return bh;
 }
 
-void aio_bh_call(QEMUBH *bh)
+static inline void aio_bh_invoke(QEMUBH *bh)
 {
     bool last_engaged_in_io = false;
 
@@ -176,6 +184,11 @@ void aio_bh_call(QEMUBH *bh)
     }
 }
 
+void aio_bh_call(QEMUBH *bh)
+{
+    aio_bh_invoke(bh);
+}
+
 /* Multiple occurrences of aio_bh_poll cannot be called concurrently. */
 int aio_bh_poll(AioContext *ctx)
 {
@@ -183,8 +196,12 @@ int aio_bh_poll(AioContext *ctx)
     BHListSlice *s;
     int ret = 0;
 
-    /* Synchronizes with QSLIST_INSERT_HEAD_ATOMIC in aio_bh_enqueue().  */
+    /* Synchronizes with the publishing CAS in aio_bh_enqueue(). */
     QSLIST_MOVE_ATOMIC(&slice.bh_list, &ctx->bh_list);
+    /* A nested poll must also drain any remaining parent slices. */
+    if (QSLIST_EMPTY(&slice.bh_list) && QSIMPLEQ_EMPTY(&ctx->bh_slice_list)) {
+        return 0;
+    }
 
     /*
      * GCC13 [-Werror=dangling-pointer=] complains that the local variable
@@ -216,7 +233,7 @@ int aio_bh_poll(AioContext *ctx)
             if (!(flags & BH_IDLE)) {
                 ret = 1;
             }
-            aio_bh_call(bh);
+            aio_bh_invoke(bh);
         }
         if (flags & (BH_DELETED | BH_ONESHOT)) {
             g_free(bh);
@@ -494,8 +511,7 @@ void aio_notify(AioContext *ctx)
      * Write e.g. ctx->bh_list before writing ctx->notified.  Pairs with
      * smp_mb() in aio_notify_accept().
      */
-    smp_wmb();
-    qatomic_set(&ctx->notified, true);
+    qatomic_store_release(&ctx->notified, true);
 
     /*
      * Write ctx->notified (and also ctx->bh_list) before reading ctx->notify_me.
@@ -514,7 +530,7 @@ void aio_notify_accept(AioContext *ctx)
     /*
      * Order reads of ctx->notified (in aio_context_notifier_poll()) and the
      * above clearing of ctx->notified before reads of e.g. bh->flags.  Pairs
-     * with smp_wmb() in aio_notify.
+     * with the release store in aio_notify().
      */
     smp_mb();
 }

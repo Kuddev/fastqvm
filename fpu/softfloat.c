@@ -1983,12 +1983,85 @@ static floatx80 floatx80_round_pack_canonical(FloatParts128 *p,
     return packFloatx80(p->sign, exp, frac);
 }
 
+#if defined(__aarch64__) && defined(__FLT16_MANT_DIG__)
+/* Base A64 has direct FCVT between half and double, without FP16 arithmetic. */
+typedef union {
+    float16 s;
+    _Float16 h;
+} union_float16;
+#endif
+
+/* Only signed zeros and finite normals may bypass canonicalization. */
+static inline bool f16_is_zon(float16 a)
+{
+    return likely(float16_is_normal(a)) || float16_is_zero(a);
+}
+
+static inline double hard_f16_to_double(float16 a)
+{
+#if defined(__aarch64__) && defined(__FLT16_MANT_DIG__)
+    union_float16 u = { .s = a };
+
+    return u.h;
+#else
+    uint32_t mag = float16_abs(a);
+    uint32_t sign = (a & 0x8000) << 6;  /* 11 exponent bits instead of 5 */
+    union_float64 u;
+
+    if (likely(mag != 0)) {
+        mag += (1023 - 15) << 10;
+    }
+    u.s = (uint64_t)(sign | mag) << 42;
+    return u.h;
+#endif
+}
+
+static inline float16 hard_f16_pack_normal(float64 a)
+{
+#if defined(__aarch64__) && defined(__FLT16_MANT_DIG__)
+    union_float64 u = { .s = a };
+    union_float16 v = { .h = u.h };
+
+    return v.s;
+#else
+    uint64_t mag = float64_abs(a);
+
+    /* Drop 42 bits, adding half an ulp minus one for even ties. */
+    mag += (UINT64_C(1) << 41) - 1 + ((mag >> 42) & 1);
+    return ((a >> 48) & 0x8000) | ((mag >> 42) - ((1023 - 15) << 10));
+#endif
+}
+
+/*
+ * can_use_fpu() guarantees nearest-even and sticky inexact. Test the
+ * binary64 magnitude against 2^-14 and the overflow midpoint (65520)
+ * so that neither tininess nor overflow handling can be needed.
+ * Nonzero results of these operations cannot underflow binary64.
+ */
+static inline bool hard_f16_pack(double r, float16 *out)
+{
+    const uint64_t min = UINT64_C(0x3f10000000000000);
+    const uint64_t limit = UINT64_C(0x40effe0000000000);
+    union_float64 u = { .h = r };
+    uint64_t mag = float64_abs(u.s);
+
+    if (likely(mag - min < limit - min)) {
+        *out = hard_f16_pack_normal(u.s);
+        return true;
+    }
+    if (mag == 0) {
+        *out = (u.s >> 48) & 0x8000;
+        return true;
+    }
+    return false;
+}
+
 /*
  * Addition and subtraction
  */
 
-static float16 QEMU_FLATTEN
-float16_addsub(float16 a, float16 b, float_status *status, bool subtract)
+static float16 QEMU_SOFTFLOAT_ATTR
+soft_f16_addsub(float16 a, float16 b, float_status *status, bool subtract)
 {
     FloatParts64 pa, pb, *pr;
 
@@ -1997,6 +2070,22 @@ float16_addsub(float16 a, float16 b, float_status *status, bool subtract)
     pr = parts_addsub(&pa, &pb, status, subtract);
 
     return float16_round_pack_canonical(pr, status);
+}
+
+static inline float16
+float16_addsub(float16 a, float16 b, float_status *status, bool subtract)
+{
+    if (likely(can_use_fpu(status) && f16_is_zon(a) && f16_is_zon(b))) {
+        /* Every finite half is a multiple of 2^-24 with magnitude < 2^16. */
+        double x = hard_f16_to_double(a);
+        double y = hard_f16_to_double(b);
+        float16 r;
+
+        if (hard_f16_pack(subtract ? x - y : x + y, &r)) {
+            return r;
+        }
+    }
+    return soft_f16_addsub(a, b, status, subtract);
 }
 
 float16 float16_add(float16 a, float16 b, float_status *status)
@@ -2222,7 +2311,8 @@ floatx80 floatx80_sub(floatx80 a, floatx80 b, float_status *status)
  * Multiplication
  */
 
-float16 QEMU_FLATTEN float16_mul(float16 a, float16 b, float_status *status)
+static float16 QEMU_SOFTFLOAT_ATTR
+soft_f16_mul(float16 a, float16 b, float_status *status)
 {
     FloatParts64 pa, pb, *pr;
 
@@ -2231,6 +2321,19 @@ float16 QEMU_FLATTEN float16_mul(float16 a, float16 b, float_status *status)
     pr = parts_mul(&pa, &pb, status);
 
     return float16_round_pack_canonical(pr, status);
+}
+
+float16 float16_mul(float16 a, float16 b, float_status *status)
+{
+    if (likely(can_use_fpu(status) && f16_is_zon(a) && f16_is_zon(b))) {
+        double p = hard_f16_to_double(a) * hard_f16_to_double(b);
+        float16 r;
+
+        if (hard_f16_pack(p, &r)) {
+            return r;
+        }
+    }
+    return soft_f16_mul(a, b, status);
 }
 
 static float32 QEMU_SOFTFLOAT_ATTR
@@ -2356,6 +2459,29 @@ float16_muladd_scalbn(float16 a, float16 b, float16 c,
 float16 float16_muladd(float16 a, float16 b, float16 c,
                        int flags, float_status *status)
 {
+    if (likely(can_use_fpu(status) && f16_is_zon(a) &&
+               f16_is_zon(b) && f16_is_zon(c))) {
+        double x = hard_f16_to_double(a);
+        double y = hard_f16_to_double(b);
+        double z = hard_f16_to_double(c);
+        float16 r;
+
+        if (flags & float_muladd_negate_product) {
+            x = -x;
+        }
+        if (flags & float_muladd_negate_c) {
+            z = -z;
+        }
+        /*
+         * The product is exact (22 bits). Below 32 the sum is exact on
+         * the 2^-48 grid. Up to 65520 it is exact on the 2^-37 grid if
+         * |product| >= 2^-16. Otherwise, for |sum| >= 32, the product
+         * cannot move z anywhere near a half-precision midpoint.
+         */
+        if (hard_f16_pack(x * y + z, &r)) {
+            return flags & float_muladd_negate_result ? float16_chs(r) : r;
+        }
+    }
     return float16_muladd_scalbn(a, b, c, 0, flags, status);
 }
 
@@ -2593,7 +2719,8 @@ float128 QEMU_FLATTEN float128_muladd(float128 a, float128 b, float128 c,
  * Division
  */
 
-float16 float16_div(float16 a, float16 b, float_status *status)
+static float16 QEMU_SOFTFLOAT_ATTR
+soft_f16_div(float16 a, float16 b, float_status *status)
 {
     FloatParts64 pa, pb, *pr;
 
@@ -2602,6 +2729,20 @@ float16 float16_div(float16 a, float16 b, float_status *status)
     pr = parts_div(&pa, &pb, status);
 
     return float16_round_pack_canonical(pr, status);
+}
+
+float16 float16_div(float16 a, float16 b, float_status *status)
+{
+    if (likely(can_use_fpu(status) && f16_is_zon(a) && float16_is_normal(b))) {
+        /* The normalized quotient has denominator at most 2047. */
+        double q = hard_f16_to_double(a) / hard_f16_to_double(b);
+        float16 r;
+
+        if (hard_f16_pack(q, &r)) {
+            return r;
+        }
+    }
+    return soft_f16_div(a, b, status);
 }
 
 static float32 QEMU_SOFTFLOAT_ATTR
@@ -2977,7 +3118,8 @@ bfloat16 float8_e5m2_to_bfloat16(float8_e5m2 a, float_status *s)
     return bfloat16_round_pack_canonical(&p, s);
 }
 
-float32 float16_to_float32(float16 a, bool ieee, float_status *s)
+static float32 QEMU_SOFTFLOAT_ATTR
+soft_float16_to_float32(float16 a, bool ieee, float_status *s)
 {
     const FloatFmt *fmt16 = ieee ? &float16_params : &float16_params_ahp;
     FloatParts64 p;
@@ -2985,6 +3127,24 @@ float32 float16_to_float32(float16 a, bool ieee, float_status *s)
     float16a_unpack_canonical(&p, a, s, fmt16);
     parts_float_to_float(&p, s);
     return float32_round_pack_canonical(&p, s);
+}
+
+float32 float16_to_float32(float16 a, bool ieee, float_status *s)
+{
+    uint32_t mag = float16_abs(a);
+    uint32_t sign = (uint32_t)(a & 0x8000) << 16;
+
+    /* Exponents 1..30 and signed zero are identical in both formats. */
+    if (likely(mag - 0x0400u < 0x7800u)) {
+        return sign | ((mag + ((127 - 15) << 10)) << 13);
+    }
+    if (mag == 0) {
+        return sign;
+    }
+    if (ieee && mag == float16_infinity) {
+        return sign | float32_infinity;
+    }
+    return soft_float16_to_float32(a, ieee, s);
 }
 
 float64 float16_to_float64(float16 a, bool ieee, float_status *s)
@@ -3015,7 +3175,8 @@ float8_e5m2 float32_to_float8_e5m2(float32 a, bool saturate, float_status *s)
     return float8_e5m2_round_pack_canonical(&p, s, saturate);
 }
 
-float16 float32_to_float16(float32 a, bool ieee, float_status *s)
+static float16 QEMU_SOFTFLOAT_ATTR
+soft_float32_to_float16(float32 a, bool ieee, float_status *s)
 {
     FloatParts64 p;
     const FloatFmt *fmt;
@@ -3029,6 +3190,19 @@ float16 float32_to_float16(float32 a, bool ieee, float_status *s)
         fmt = &float16_params_ahp;
     }
     return float16a_round_pack_canonical(&p, s, fmt);
+}
+
+float16 float32_to_float16(float32 a, bool ieee, float_status *s)
+{
+    uint32_t mag = float32_abs(a);
+
+    /* [2^-14, 65520) rounds to a finite normal even with FTZ enabled. */
+    if (likely(ieee && can_use_fpu(s) &&
+               mag - 0x38800000u < 0x477ff000u - 0x38800000u)) {
+        mag += 0xfff + ((mag >> 13) & 1);
+        return ((a >> 16) & 0x8000) | ((mag >> 13) - ((127 - 15) << 10));
+    }
+    return soft_float32_to_float16(a, ieee, s);
 }
 
 static float64 QEMU_SOFTFLOAT_ATTR
@@ -4862,13 +5036,28 @@ floatx80 floatx80_scalbn(floatx80 a, int n, float_status *status)
  * Square Root
  */
 
-float16 QEMU_FLATTEN float16_sqrt(float16 a, float_status *status)
+static float16 QEMU_SOFTFLOAT_ATTR
+soft_f16_sqrt(float16 a, float_status *status)
 {
     FloatParts64 p;
 
     float16_unpack_canonical(&p, a, status);
     parts_sqrt(&p, status, &float16_params);
     return float16_round_pack_canonical(&p, status);
+}
+
+float16 float16_sqrt(float16 a, float_status *status)
+{
+    if (likely(can_use_fpu(status) && a - 0x0400u < 0x7800u)) {
+        /* Positive normal halves have normal roots in [2^-7, 256). */
+        union_float64 r = { .h = sqrt(hard_f16_to_double(a)) };
+
+        return hard_f16_pack_normal(r.s);
+    }
+    if (float16_is_zero(a)) {
+        return a;
+    }
+    return soft_f16_sqrt(a, status);
 }
 
 static float32 QEMU_SOFTFLOAT_ATTR

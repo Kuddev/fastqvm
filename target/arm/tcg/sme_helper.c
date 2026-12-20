@@ -28,6 +28,29 @@
 #include "vec_internal.h"
 #include "sve_ldst_internal.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !HOST_BIG_ENDIAN
+#include <arm_neon.h>
+#if defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL)
+#include <sys/auxv.h>
+#endif
+#define SME_NEON
+
+static bool sme_dotprod;
+static bool sme_native_fp;
+
+static void __attribute__((constructor)) sme_init_accel(void)
+{
+    const char *native = getenv("VPHONE_NATIVE_FP");
+    const char *fast = getenv("VPHONE_FAST_F32");
+
+    sme_native_fp = !(native && *native == '0') && !(fast && *fast == '0');
+#if defined(__ARM_FEATURE_DOTPROD)
+    sme_dotprod = true;
+#elif defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL) && defined(HWCAP_ASIMDDP)
+    sme_dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#endif
+}
+#endif
 
 static bool vectors_overlap(ARMVectorReg *x, unsigned nx,
                             ARMVectorReg *y, unsigned ny)
@@ -58,9 +81,12 @@ void helper_sme_zero(CPUARMState *env, uint32_t imm, uint32_t svl)
      * Recall that ZAnH.D[m] is spread across ZA[n+8*m],
      * so each row is discontiguous within ZA[].
      */
-    for (i = 0; i < svl; i++) {
-        if (imm & (1 << (i % 8))) {
-            memset(&env->za_state.za[i], 0, svl);
+    for (i = 0; i < svl; i += 8) {
+        unsigned rows = imm & 0xff;
+
+        while (rows) {
+            memset(&env->za_state.za[i + ctz32(rows)], 0, svl);
+            rows &= rows - 1;
         }
     }
 }
@@ -99,27 +125,57 @@ void helper_sme_zero(CPUARMState *env, uint32_t imm, uint32_t svl)
 
 
 /*
- * Move Zreg vector to ZArray column.
+ * One MOVA transfers one column.  For a full 128-bit segment the trip
+ * count is constant, so the host can pack/unpack the strided elements
+ * without tests between lanes.  A partial segment touches set bits only.
  */
-#define DO_MOVA_C(NAME, TYPE, H)                                        \
-void HELPER(NAME)(void *za, void *vn, void *vg, uint32_t desc)          \
-{                                                                       \
-    int i, oprsz = simd_oprsz(desc);                                    \
-    for (i = 0; i < oprsz; ) {                                          \
-        uint16_t pg = *(uint16_t *)(vg + H1_2(i >> 3));                 \
-        do {                                                            \
-            if (pg & 1) {                                               \
-                *(TYPE *)(za + tile_vslice_offset(i)) = *(TYPE *)(vn + H(i)); \
-            }                                                           \
-            i += sizeof(TYPE);                                          \
-            pg >>= sizeof(TYPE);                                        \
-        } while (i & 15);                                               \
-    }                                                                   \
+#define DO_MOVA_C(S, TYPE, H, MASK)                                         \
+static inline void mova_##S(void *za, void *z, uint16_t *pg,                \
+                            uint32_t desc, bool to_vec)                     \
+{                                                                           \
+    int size = simd_oprsz(desc);                                            \
+    for (int i = 0; i < size; i += 16) {                                   \
+        unsigned p = pg[H2(i / 16)] & MASK;                                 \
+        if (p == MASK) {                                                    \
+            _Pragma("GCC unroll 16")                                        \
+            for (int j = 0; j < 16; j += sizeof(TYPE)) {                   \
+                TYPE *a = za + tile_vslice_offset(i + j);                   \
+                TYPE *v = z + H(i + j);                                     \
+                if (to_vec) {                                               \
+                    *v = *a;                                                \
+                } else {                                                    \
+                    *a = *v;                                                \
+                }                                                           \
+            }                                                               \
+        } else {                                                            \
+            while (p) {                                                     \
+                int off = i + ctz32(p);                                     \
+                TYPE *a = za + tile_vslice_offset(off);                     \
+                TYPE *v = z + H(off);                                       \
+                if (to_vec) {                                               \
+                    *v = *a;                                                \
+                } else {                                                    \
+                    *a = *v;                                                \
+                }                                                           \
+                p &= p - 1;                                                 \
+            }                                                               \
+        }                                                                   \
+    }                                                                       \
+}                                                                           \
+void HELPER(sme_mova_cz_##S)(void *za, void *vn, void *vg, uint32_t desc)   \
+{                                                                           \
+    mova_##S(za, vn, vg, desc, false);                                      \
+}                                                                           \
+void HELPER(sme_mova_zc_##S)(void *vd, void *za, void *vg, uint32_t desc)   \
+{                                                                           \
+    mova_##S(za, vd, vg, desc, true);                                       \
 }
 
-DO_MOVA_C(sme_mova_cz_b, uint8_t, H1)
-DO_MOVA_C(sme_mova_cz_h, uint16_t, H1_2)
-DO_MOVA_C(sme_mova_cz_s, uint32_t, H1_4)
+DO_MOVA_C(b, uint8_t, H1, 0xffff)
+DO_MOVA_C(h, uint16_t, H1_2, 0x5555)
+DO_MOVA_C(s, uint32_t, H1_4, 0x1111)
+
+#undef DO_MOVA_C
 
 void HELPER(sme_mova_cz_d)(void *za, void *vn, void *vg, uint32_t desc)
 {
@@ -153,31 +209,6 @@ void HELPER(sme_mova_cz_q)(void *za, void *vn, void *vg, uint32_t desc)
     }
 }
 
-#undef DO_MOVA_C
-
-/*
- * Move ZArray column to Zreg vector.
- */
-#define DO_MOVA_Z(NAME, TYPE, H)                                        \
-void HELPER(NAME)(void *vd, void *za, void *vg, uint32_t desc)          \
-{                                                                       \
-    int i, oprsz = simd_oprsz(desc);                                    \
-    for (i = 0; i < oprsz; ) {                                          \
-        uint16_t pg = *(uint16_t *)(vg + H1_2(i >> 3));                 \
-        do {                                                            \
-            if (pg & 1) {                                               \
-                *(TYPE *)(vd + H(i)) = *(TYPE *)(za + tile_vslice_offset(i)); \
-            }                                                           \
-            i += sizeof(TYPE);                                          \
-            pg >>= sizeof(TYPE);                                        \
-        } while (i & 15);                                               \
-    }                                                                   \
-}
-
-DO_MOVA_Z(sme_mova_zc_b, uint8_t, H1)
-DO_MOVA_Z(sme_mova_zc_h, uint16_t, H1_2)
-DO_MOVA_Z(sme_mova_zc_s, uint32_t, H1_4)
-
 void HELPER(sme_mova_zc_d)(void *vd, void *za, void *vg, uint32_t desc)
 {
     int i, oprsz = simd_oprsz(desc) / 8;
@@ -209,8 +240,6 @@ void HELPER(sme_mova_zc_q)(void *vd, void *za, void *vg, uint32_t desc)
         }
     }
 }
-
-#undef DO_MOVA_Z
 
 void HELPER(sme2_mova_zc_b)(void *vdst, void *vsrc, uint32_t desc)
 {
@@ -881,127 +910,238 @@ DO_ST(q, _le, MO_128)
 
 #undef DO_ST
 
-void HELPER(sme_addha_s)(void *vzda, void *vzn, void *vpn,
-                         void *vpm, uint32_t desc)
+/*
+ * Each predicate word covers 64 bytes in guest order. Ignore unused bits
+ * in the last word and select only the first bit of each element.
+ */
+static inline uint64_t sme_pred_mask(int size, unsigned mask)
 {
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 4;
-    uint64_t *pn = vpn, *pm = vpm;
-    uint32_t *zda = vzda, *zn = vzn;
-
-    for (row = 0; row < oprsz; ) {
-        uint64_t pa = pn[row >> 4];
-        do {
-            if (pa & 1) {
-                for (col = 0; col < oprsz; ) {
-                    uint64_t pb = pm[col >> 4];
-                    do {
-                        if (pb & 1) {
-                            zda[tile_vslice_index(row) + H4(col)] += zn[H4(col)];
-                        }
-                        pb >>= 4;
-                    } while (++col & 15);
-                }
-            }
-            pa >>= 4;
-        } while (++row & 15);
-    }
+    return (mask * UINT64_C(0x0001000100010001)) >> (64 - MIN(size, 64));
 }
 
-void HELPER(sme_addha_d)(void *vzda, void *vzn, void *vpn,
-                         void *vpm, uint32_t desc)
-{
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 8;
-    uint8_t *pn = vpn, *pm = vpm;
-    uint64_t *zda = vzda, *zn = vzn;
+#define DO_ADDA(S, TYPE, H, MASK)                                           \
+static inline void do_adda_##S(void *vza, void *vzn, uint64_t *pn,          \
+                               uint64_t *pm, uint32_t desc, bool vert)      \
+{                                                                           \
+    typedef TYPE Vec __attribute__((vector_size(16)));                      \
+    int size = simd_oprsz(desc);                                            \
+    for (int j = 0; j < size; j += 64) {                                    \
+        uint64_t mask = sme_pred_mask(size - j, MASK);                      \
+        uint64_t cols = pm[j / 64] & mask;                                  \
+        int len = MIN(size - j, 64);                                        \
+        if (!cols) {                                                        \
+            continue;                                                       \
+        }                                                                   \
+        for (int i = 0; i < size; i += 64) {                                \
+            uint64_t rows = pn[i / 64] & sme_pred_mask(size - i, MASK);     \
+            while (rows) {                                                  \
+                int row = i + ctz64(rows);                                  \
+                void *a = vza + tile_vslice_offset(row) + j;                \
+                TYPE n = *(TYPE *)(vzn + H(row));                           \
+                if (cols == mask) {                                         \
+                    for (int k = 0; k < len; k += 16) {                     \
+                        Vec *dst = a + k;                                   \
+                        Vec *src = vzn + j + k;                             \
+                        if (vert) {                                         \
+                            *dst += n;                                      \
+                        } else {                                            \
+                            *dst += *src;                                   \
+                        }                                                   \
+                    }                                                       \
+                } else {                                                    \
+                    for (uint64_t c = cols; c; c &= c - 1) {                \
+                        int k = H(ctz64(c));                                \
+                        TYPE *src = vzn + j + k;                            \
+                        *(TYPE *)(a + k) += vert ? n : *src;                \
+                    }                                                       \
+                }                                                           \
+                rows &= rows - 1;                                           \
+            }                                                               \
+        }                                                                   \
+    }                                                                       \
+}                                                                           \
+void HELPER(sme_addha_##S)(void *za, void *zn, void *pn, void *pm,          \
+                           uint32_t desc)                                   \
+{                                                                           \
+    do_adda_##S(za, zn, pn, pm, desc, false);                               \
+}                                                                           \
+void HELPER(sme_addva_##S)(void *za, void *zn, void *pn, void *pm,          \
+                           uint32_t desc)                                   \
+{                                                                           \
+    do_adda_##S(za, zn, pn, pm, desc, true);                                \
+}
 
-    for (row = 0; row < oprsz; ++row) {
-        if (pn[H1(row)] & 1) {
-            for (col = 0; col < oprsz; ++col) {
-                if (pm[H1(col)] & 1) {
-                    zda[tile_vslice_index(row) + col] += zn[col];
-                }
-            }
+DO_ADDA(s, uint32_t, H1_4, 0x1111)
+DO_ADDA(d, uint64_t, H1_8, 0x0101)
+
+#undef DO_ADDA
+
+static inline bool sme_full_columns(const uint64_t *pm, int size, unsigned mask)
+{
+    for (int i = 0; i < size; i += 64) {
+        uint64_t bits = sme_pred_mask(size - i, mask);
+
+        if ((pm[i / 64] & bits) != bits) {
+            return false;
         }
     }
+    return true;
 }
 
-void HELPER(sme_addva_s)(void *vzda, void *vzn, void *vpn,
-                         void *vpm, uint32_t desc)
+/* Reuse the column list across rows. Offsets fit in a byte up to SVL 2048. */
+static inline int sme_columns(uint8_t *cols, const uint64_t *pm,
+                              int size, unsigned mask)
 {
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 4;
-    uint64_t *pn = vpn, *pm = vpm;
-    uint32_t *zda = vzda, *zn = vzn;
+    int n = 0, i;
 
-    for (row = 0; row < oprsz; ) {
-        uint64_t pa = pn[row >> 4];
-        do {
-            if (pa & 1) {
-                uint32_t zn_row = zn[H4(row)];
-                for (col = 0; col < oprsz; ) {
-                    uint64_t pb = pm[col >> 4];
-                    do {
-                        if (pb & 1) {
-                            zda[tile_vslice_index(row) + H4(col)] += zn_row;
-                        }
-                        pb >>= 4;
-                    } while (++col & 15);
-                }
-            }
-            pa >>= 4;
-        } while (++row & 15);
+    if (sme_full_columns(pm, size, mask)) {
+        return -1;
     }
-}
+    for (i = 0; i < size; i += 64) {
+        uint64_t p = pm[i / 64] & sme_pred_mask(size - i, mask);
 
-void HELPER(sme_addva_d)(void *vzda, void *vzn, void *vpn,
-                         void *vpm, uint32_t desc)
-{
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 8;
-    uint8_t *pn = vpn, *pm = vpm;
-    uint64_t *zda = vzda, *zn = vzn;
-
-    for (row = 0; row < oprsz; ++row) {
-        if (pn[H1(row)] & 1) {
-            uint64_t zn_row = zn[row];
-            for (col = 0; col < oprsz; ++col) {
-                if (pm[H1(col)] & 1) {
-                    zda[tile_vslice_index(row) + col] += zn_row;
-                }
-            }
+        while (p) {
+            cols[n++] = i + ctz64(p);
+            p &= p - 1;
         }
     }
+    return n;
 }
 
-static void do_fmopa_h(void *vza, void *vzn, void *vzm, uint16_t *pn,
-                       uint16_t *pm, float_status *fpst, uint32_t desc,
-                       uint16_t negx, int negf)
+static inline bool sme_fma_ok(const float_status *s)
 {
-    intptr_t row, col, oprsz = simd_maxsz(desc);
+#if defined(SME_NEON) && !defined(__FAST_MATH__)
+    uint64_t fpcr;
 
-    for (row = 0; row < oprsz; ) {
-        uint16_t pa = pn[H2(row >> 4)];
-        do {
-            if (pa & 1) {
-                void *vza_row = vza + tile_vslice_offset(row);
-                uint16_t n = *(uint32_t *)(vzn + H1_2(row)) ^ negx;
-
-                for (col = 0; col < oprsz; ) {
-                    uint16_t pb = pm[H2(col >> 4)];
-                    do {
-                        if (pb & 1) {
-                            uint16_t *a = vza_row + H1_2(col);
-                            uint16_t *m = vzm + H1_2(col);
-                            *a = float16_muladd(n, *m, *a, negf, fpst);
-                        }
-                        col += 2;
-                        pb >>= 2;
-                    } while (col & 15);
-                }
-            }
-            row += 2;
-            pa >>= 2;
-        } while (row & 15);
+    if (!sme_native_fp || softfloat_hardfloat_disabled ||
+        !(s->float_exception_flags & float_flag_inexact) ||
+        s->float_rounding_mode != float_round_nearest_even) {
+        return false;
     }
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr) :: "memory");
+    return fpcr == 0;
+#else
+    return false;
+#endif
 }
+
+#ifdef SME_NEON
+/*
+ * Admit zero and magnitudes in [2^-32, 2^32) or [2^-256, 2^256).
+ * Even after cancellation a non-zero fused result is a multiple of
+ * 2^-110 (binary32) or 2^-616 (binary64).  Overflow and underflow are
+ * impossible, and the only possible flag, inexact, is already sticky.
+ */
+static inline uint32x4_t sme_f32_ok(uint32x4_t x)
+{
+    uint32x4_t mag = vbicq_u32(x, vdupq_n_u32(1u << 31));
+
+    return vorrq_u32(vceqzq_u32(mag),
+                     vcltq_u32(vsubq_u32(mag, vdupq_n_u32(95u << 23)),
+                               vdupq_n_u32(64u << 23)));
+}
+
+static inline uint64x2_t sme_f64_ok(uint64x2_t x)
+{
+    uint64x2_t mag = vbicq_u64(x, vdupq_n_u64(1ull << 63));
+
+    return vorrq_u64(vceqzq_u64(mag),
+                     vcltq_u64(vsubq_u64(mag, vdupq_n_u64(767ull << 52)),
+                               vdupq_n_u64(512ull << 52)));
+}
+#endif
+
+/* Stop before the first unsafe group in this block of columns. */
+static inline int sme_fma_row(void *a, const void *m, uint64_t n, int negf,
+                              int size, int esize)
+{
+    int i = 0;
+
+#ifdef SME_NEON
+    if (negf) {
+        n ^= 1ull << (8 * esize - 1);
+    }
+    if (esize == 4) {
+        uint32x4_t x = vdupq_n_u32(n);
+        uint32x4_t ok = sme_f32_ok(x);
+
+        for (; i < size; i += 16) {
+            uint32x4_t y = vld1q_u32(m + i), z = vld1q_u32(a + i);
+            uint32x4_t valid = vandq_u32(sme_f32_ok(y), sme_f32_ok(z));
+
+            if (!vminvq_u32(vandq_u32(valid, ok))) {
+                break;
+            }
+            vst1q_f32(a + i, vfmaq_f32((float32x4_t)z, (float32x4_t)x,
+                                       (float32x4_t)y));
+        }
+    } else {
+        uint64x2_t x = vdupq_n_u64(n);
+        uint64x2_t ok = sme_f64_ok(x);
+
+        for (; i < size; i += 16) {
+            uint64x2_t y = vld1q_u64(m + i), z = vld1q_u64(a + i);
+            uint64x2_t valid = vandq_u64(sme_f64_ok(y), sme_f64_ok(z));
+
+            if (!vminvq_u32(vreinterpretq_u32_u64(vandq_u64(valid, ok)))) {
+                break;
+            }
+            vst1q_f64(a + i, vfmaq_f64((float64x2_t)z, (float64x2_t)x,
+                                       (float64x2_t)y));
+        }
+    }
+#endif
+    return i / esize;
+}
+
+/*
+ * Use the same SoftFloat operation and operand order for every active
+ * element.  In particular, FPCR.AH changes how FMOPS negates the product.
+ */
+#define DO_FMOPA(NAME, TYPE, H, MASK, MULADD, SIZE, FAST)                   \
+static void NAME(void *vza, void *vzn, void *vzm, uint64_t *pn,             \
+                 uint64_t *pm, float_status *fpst, uint32_t desc,           \
+                 TYPE negx, int negf)                                       \
+{                                                                           \
+    int size = SIZE(desc);                                                  \
+    const TYPE *zm = vzm;                                                   \
+    bool full = sme_full_columns(pm, size, MASK);                           \
+    bool fast = full && FAST && sme_fma_ok(fpst);                           \
+    for (int i = 0; i < size; i += 64) {                                    \
+        uint64_t rows = pn[i / 64] & sme_pred_mask(size - i, MASK);         \
+        while (rows) {                                                      \
+            int row = i + ctz64(rows);                                      \
+            TYPE *a = vza + tile_vslice_offset(row);                        \
+            TYPE n = *(TYPE *)(vzn + H(row)) ^ negx;                        \
+            if (full) {                                                     \
+                int j = fast ? sme_fma_row(a, zm, n, negf, size,            \
+                                           sizeof(TYPE)) : 0;               \
+                for (; j < size / sizeof(TYPE); ++j) {                      \
+                    int c = H(j * sizeof(TYPE)) / sizeof(TYPE);             \
+                    a[c] = MULADD(n, zm[c], a[c], negf, fpst);              \
+                }                                                           \
+            } else {                                                        \
+                for (int j = 0; j < size; j += 64) {                        \
+                    uint64_t mask = sme_pred_mask(size - j, MASK);          \
+                    uint64_t cols = pm[j / 64] & mask;                      \
+                    while (cols) {                                          \
+                        int c = H(j + ctz64(cols)) / sizeof(TYPE);          \
+                        a[c] = MULADD(n, zm[c], a[c], negf, fpst);          \
+                        cols &= cols - 1;                                   \
+                    }                                                       \
+                }                                                           \
+            }                                                               \
+            rows &= rows - 1;                                               \
+        }                                                                   \
+    }                                                                       \
+}
+
+DO_FMOPA(do_fmopa_h, uint16_t, H1_2, 0x5555, float16_muladd, simd_maxsz, false)
+DO_FMOPA(do_bfmopa, uint16_t, H1_2, 0x5555, bfloat16_muladd, simd_maxsz, false)
+DO_FMOPA(do_fmopa_s, uint32_t, H1_4, 0x1111, float32_muladd, simd_maxsz, true)
+DO_FMOPA(do_fmopa_d, uint64_t, H1_8, 0x0101, float64_muladd, simd_oprsz, true)
+
+#undef DO_FMOPA
 
 void HELPER(sme_fmopa_h)(void *vza, void *vzn, void *vzm, void *vpn,
                          void *vpm, float_status *fpst, uint32_t desc)
@@ -1020,38 +1160,6 @@ void HELPER(sme_ah_fmops_h)(void *vza, void *vzn, void *vzm, void *vpn,
 {
     do_fmopa_h(vza, vzn, vzm, vpn, vpm, fpst, desc, 0,
                float_muladd_negate_product);
-}
-
-static void do_fmopa_s(void *vza, void *vzn, void *vzm, uint16_t *pn,
-                       uint16_t *pm, float_status *fpst, uint32_t desc,
-                       uint32_t negx, int negf)
-{
-    intptr_t row, col, oprsz = simd_maxsz(desc);
-
-    for (row = 0; row < oprsz; ) {
-        uint16_t pa = pn[H2(row >> 4)];
-        do {
-            if (pa & 1) {
-                void *vza_row = vza + tile_vslice_offset(row);
-                uint32_t n = *(uint32_t *)(vzn + H1_4(row)) ^ negx;
-
-                for (col = 0; col < oprsz; ) {
-                    uint16_t pb = pm[H2(col >> 4)];
-                    do {
-                        if (pb & 1) {
-                            uint32_t *a = vza_row + H1_4(col);
-                            uint32_t *m = vzm + H1_4(col);
-                            *a = float32_muladd(n, *m, *a, negf, fpst);
-                        }
-                        col += 4;
-                        pb >>= 4;
-                    } while (col & 15);
-                }
-            }
-            row += 4;
-            pa >>= 4;
-        } while (row & 15);
-    }
 }
 
 void HELPER(sme_fmopa_s)(void *vza, void *vzn, void *vzm, void *vpn,
@@ -1073,27 +1181,6 @@ void HELPER(sme_ah_fmops_s)(void *vza, void *vzn, void *vzm, void *vpn,
                float_muladd_negate_product);
 }
 
-static void do_fmopa_d(uint64_t *za, uint64_t *zn, uint64_t *zm, uint8_t *pn,
-                       uint8_t *pm, float_status *fpst, uint32_t desc,
-                       uint64_t negx, int negf)
-{
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 8;
-
-    for (row = 0; row < oprsz; ++row) {
-        if (pn[H1(row)] & 1) {
-            uint64_t *za_row = &za[tile_vslice_index(row)];
-            uint64_t n = zn[row] ^ negx;
-
-            for (col = 0; col < oprsz; ++col) {
-                if (pm[H1(col)] & 1) {
-                    uint64_t *a = &za_row[col];
-                    *a = float64_muladd(n, zm[col], *a, negf, fpst);
-                }
-            }
-        }
-    }
-}
-
 void HELPER(sme_fmopa_d)(void *vza, void *vzn, void *vzm, void *vpn,
                          void *vpm, float_status *fpst, uint32_t desc)
 {
@@ -1111,38 +1198,6 @@ void HELPER(sme_ah_fmops_d)(void *vza, void *vzn, void *vzm, void *vpn,
 {
     do_fmopa_d(vza, vzn, vzm, vpn, vpm, fpst, desc, 0,
                float_muladd_negate_product);
-}
-
-static void do_bfmopa(void *vza, void *vzn, void *vzm, uint16_t *pn,
-                      uint16_t *pm, float_status *fpst, uint32_t desc,
-                      uint16_t negx, int negf)
-{
-    intptr_t row, col, oprsz = simd_maxsz(desc);
-
-    for (row = 0; row < oprsz; ) {
-        uint16_t pa = pn[H2(row >> 4)];
-        do {
-            if (pa & 1) {
-                void *vza_row = vza + tile_vslice_offset(row);
-                uint16_t n = *(uint32_t *)(vzn + H1_2(row)) ^ negx;
-
-                for (col = 0; col < oprsz; ) {
-                    uint16_t pb = pm[H2(col >> 4)];
-                    do {
-                        if (pb & 1) {
-                            uint16_t *a = vza_row + H1_2(col);
-                            uint16_t *m = vzm + H1_2(col);
-                            *a = bfloat16_muladd(n, *m, *a, negf, fpst);
-                        }
-                        col += 2;
-                        pb >>= 2;
-                    } while (col & 15);
-                }
-            }
-            row += 2;
-            pa >>= 2;
-        } while (row & 15);
-    }
 }
 
 void HELPER(sme_bfmopa)(void *vza, void *vzn, void *vzm, void *vpn,
@@ -1266,66 +1321,93 @@ static float32 f16_dotadd(float32 sum, uint32_t e1, uint32_t e2,
     return float32_add(sum, t32, s_std);
 }
 
-static void do_fmopa_w_h(void *vza, void *vzn, void *vzm, uint16_t *pn,
-                         uint16_t *pm, CPUARMState *env, uint32_t desc,
-                         uint32_t negx, bool ah_neg)
+/*
+ * A widening FP dot product is active if the predicates intersect in
+ * either half.  Zero the two inputs independently: the other half can
+ * still contribute a NaN, an exception, or the sign of a zero.
+ */
+static inline QEMU_ALWAYS_INLINE
+void do_fmopa_pair(void *vza, uint32_t *zn, uint32_t *zm, uint8_t *pn,
+                   uint8_t *pm, CPUARMState *env, uint32_t desc,
+                   uint32_t negx, bool ah_neg, bool bf)
 {
-    intptr_t row, col, oprsz = simd_maxsz(desc);
-    float_status fpst_odd = env->vfp.fp_status[FPST_ZA];
+    struct {
+        uint32_t m;
+        uint8_t col, bits;
+    } cols[sizeof(ARMVectorReg) / 4] QEMU_UNINITIALIZED;
+    int count = simd_maxsz(desc) / 4, nc = 0;
+    float_status std, odd;
+    bool ebf = false;
 
-    set_float_rounding_mode(float_round_to_odd, &fpst_odd);
+    for (int i = 0; i < count; ++i) {
+        int bits = (pm[H1(i / 2)] >> (4 * (i & 1))) & 5;
 
-    for (row = 0; row < oprsz; ) {
-        uint16_t prow = pn[H2(row >> 4)];
-        do {
-            void *vza_row = vza + tile_vslice_offset(row);
-            uint32_t n = *(uint32_t *)(vzn + H1_4(row));
+        if (bits) {
+            cols[nc].m = f16mop_adj_pair(zm[H4(i)], bits, 0);
+            cols[nc].col = H4(i);
+            cols[nc++].bits = bits;
+        }
+    }
+    if (!nc) {
+        return;
+    }
+    if (bf) {
+        ebf = is_ebf(env, &std, &odd);
+    } else {
+        odd = env->vfp.fp_status[FPST_ZA];
+        set_float_rounding_mode(float_round_to_odd, &odd);
+    }
+    for (int row = 0; row < count; ++row) {
+        int bits = (pn[H1(row / 2)] >> (4 * (row & 1))) & 5;
+        uint32_t *a = vza + tile_vslice_offset(4 * row);
+        uint32_t n;
 
-            if (ah_neg) {
-                n = f16mop_ah_neg_adj_pair(n, prow);
+        if (!bits) {
+            continue;
+        }
+        n = zn[H4(row)];
+        if (ah_neg) {
+            n = bf ? bf16mop_ah_neg_adj_pair(n, bits)
+                   : f16mop_ah_neg_adj_pair(n, bits);
+        } else {
+            n = f16mop_adj_pair(n, bits, negx);
+        }
+        for (int j = 0; j < nc; ++j) {
+            uint32_t *d = &a[cols[j].col];
+            uint32_t m = cols[j].m;
+
+            if (!(bits & cols[j].bits)) {
+                continue;
+            }
+            if (!bf) {
+                *d = f16_dotadd(*d, n, m, &env->vfp.fp_status[FPST_ZA_F16],
+                                &env->vfp.fp_status[FPST_ZA], &odd);
+            } else if (ebf) {
+                *d = bfdotadd_ebf(*d, n, m, &std, &odd);
             } else {
-                n = f16mop_adj_pair(n, prow, negx);
+                *d = bfdotadd(*d, n, m, &std);
             }
-
-            for (col = 0; col < oprsz; ) {
-                uint16_t pcol = pm[H2(col >> 4)];
-                do {
-                    if (prow & pcol & 0b0101) {
-                        uint32_t *a = vza_row + H1_4(col);
-                        uint32_t m = *(uint32_t *)(vzm + H1_4(col));
-
-                        m = f16mop_adj_pair(m, pcol, 0);
-                        *a = f16_dotadd(*a, n, m,
-                                        &env->vfp.fp_status[FPST_ZA_F16],
-                                        &env->vfp.fp_status[FPST_ZA],
-                                        &fpst_odd);
-                    }
-                    col += 4;
-                    pcol >>= 4;
-                } while (col & 15);
-            }
-            row += 4;
-            prow >>= 4;
-        } while (row & 15);
+        }
     }
 }
 
 void HELPER(sme_fmopa_w_h)(void *vza, void *vzn, void *vzm, void *vpn,
                            void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_fmopa_w_h(vza, vzn, vzm, vpn, vpm, env, desc, 0, false);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc, 0, false, false);
 }
 
 void HELPER(sme_fmops_w_h)(void *vza, void *vzn, void *vzm, void *vpn,
                            void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_fmopa_w_h(vza, vzn, vzm, vpn, vpm, env, desc, 0x80008000u, false);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc,
+                  0x80008000u, false, false);
 }
 
 void HELPER(sme_ah_fmops_w_h)(void *vza, void *vzn, void *vzm, void *vpn,
                               void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_fmopa_w_h(vza, vzn, vzm, vpn, vpm, env, desc, 0, true);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc, 0, true, false);
 }
 
 void HELPER(sme2_fdot_h)(void *vd, void *vn, void *vm, void *va,
@@ -1402,221 +1484,268 @@ void HELPER(sme2_fvdot_idx_h)(void *vd, void *vn, void *vm, void *va,
     }
 }
 
-static void do_bfmopa_w(void *vza, void *vzn, void *vzm,
-                        uint16_t *pn, uint16_t *pm, CPUARMState *env,
-                        uint32_t desc, uint32_t negx, bool ah_neg)
-{
-    intptr_t row, col, oprsz = simd_maxsz(desc);
-    float_status fpst, fpst_odd;
-
-    if (is_ebf(env, &fpst, &fpst_odd)) {
-        for (row = 0; row < oprsz; ) {
-            uint16_t prow = pn[H2(row >> 4)];
-            do {
-                void *vza_row = vza + tile_vslice_offset(row);
-                uint32_t n = *(uint32_t *)(vzn + H1_4(row));
-
-                if (ah_neg) {
-                    n = bf16mop_ah_neg_adj_pair(n, prow);
-                } else {
-                    n = f16mop_adj_pair(n, prow, negx);
-                }
-
-                for (col = 0; col < oprsz; ) {
-                    uint16_t pcol = pm[H2(col >> 4)];
-                    do {
-                        if (prow & pcol & 0b0101) {
-                            uint32_t *a = vza_row + H1_4(col);
-                            uint32_t m = *(uint32_t *)(vzm + H1_4(col));
-
-                            m = f16mop_adj_pair(m, pcol, 0);
-                            *a = bfdotadd_ebf(*a, n, m, &fpst, &fpst_odd);
-                        }
-                        col += 4;
-                        pcol >>= 4;
-                    } while (col & 15);
-                }
-                row += 4;
-                prow >>= 4;
-            } while (row & 15);
-        }
-    } else {
-        for (row = 0; row < oprsz; ) {
-            uint16_t prow = pn[H2(row >> 4)];
-            do {
-                void *vza_row = vza + tile_vslice_offset(row);
-                uint32_t n = *(uint32_t *)(vzn + H1_4(row));
-
-                if (ah_neg) {
-                    n = bf16mop_ah_neg_adj_pair(n, prow);
-                } else {
-                    n = f16mop_adj_pair(n, prow, negx);
-                }
-
-                for (col = 0; col < oprsz; ) {
-                    uint16_t pcol = pm[H2(col >> 4)];
-                    do {
-                        if (prow & pcol & 0b0101) {
-                            uint32_t *a = vza_row + H1_4(col);
-                            uint32_t m = *(uint32_t *)(vzm + H1_4(col));
-
-                            m = f16mop_adj_pair(m, pcol, 0);
-                            *a = bfdotadd(*a, n, m, &fpst);
-                        }
-                        col += 4;
-                        pcol >>= 4;
-                    } while (col & 15);
-                }
-                row += 4;
-                prow >>= 4;
-            } while (row & 15);
-        }
-    }
-}
-
 void HELPER(sme_bfmopa_w)(void *vza, void *vzn, void *vzm, void *vpn,
                           void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_bfmopa_w(vza, vzn, vzm, vpn, vpm, env, desc, 0, false);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc, 0, false, true);
 }
 
 void HELPER(sme_bfmops_w)(void *vza, void *vzn, void *vzm, void *vpn,
                           void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_bfmopa_w(vza, vzn, vzm, vpn, vpm, env, desc, 0x80008000u, false);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc, 0x80008000u, false, true);
 }
 
 void HELPER(sme_ah_bfmops_w)(void *vza, void *vzn, void *vzm, void *vpn,
                              void *vpm, CPUARMState *env, uint32_t desc)
 {
-    do_bfmopa_w(vza, vzn, vzm, vpn, vpm, env, desc, 0, true);
+    do_fmopa_pair(vza, vzn, vzm, vpn, vpm, env, desc, 0, true, true);
 }
 
-typedef uint32_t IMOPFn32(uint32_t, uint32_t, uint32_t, uint8_t, bool);
-static inline void do_imopa_s(uint32_t *za, uint32_t *zn, uint32_t *zm,
-                              uint8_t *pn, uint8_t *pm,
-                              uint32_t desc, IMOPFn32 *fn)
+#ifdef SME_NEON
+/* N and M have already been zeroed in inactive lanes. */
+static void __attribute__((target("+dotprod")))
+sme_dot_row(uint32_t *a, uint32_t n, const uint32_t *m, int count,
+            bool ns, bool ms, bool neg)
 {
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 4;
+    uint8x16_t bias = vdupq_n_u8(0x80);
+    uint8x16_t x = vreinterpretq_u8_u32(vdupq_n_u32(n));
+
+    /*
+     * For mixed signedness, convert N to the signedness of M by flipping
+     * its sign bits.  Subtract the dot product of the resulting bias
+     * (+128 for unsigned, -128 for signed) with M.
+     */
+    if (ns != ms) {
+        x = veorq_u8(x, bias);
+    }
+    for (int i = 0; i < count; i += 4) {
+        uint8x16_t y = vreinterpretq_u8_u32(vld1q_u32(m + i));
+        uint32x4_t acc = vld1q_u32(a + i);
+        uint32x4_t sum = neg ? vdupq_n_u32(0) : acc;
+
+        if (ms) {
+            sum = (uint32x4_t)vdotq_s32((int32x4_t)sum, (int8x16_t)x,
+                                        (int8x16_t)y);
+            if (!ns) {
+                int32x4_t adj = vdotq_s32(vdupq_n_s32(0), (int8x16_t)bias,
+                                          (int8x16_t)y);
+                sum = vsubq_u32(sum, (uint32x4_t)adj);
+            }
+        } else {
+            sum = vdotq_u32(sum, x, y);
+            if (ns) {
+                uint32x4_t adj = vdotq_u32(vdupq_n_u32(0), bias, y);
+                sum = vsubq_u32(sum, adj);
+            }
+        }
+        vst1q_u32(a + i, neg ? vsubq_u32(acc, sum) : sum);
+    }
+}
+#endif
+
+/*
+ * Integer dot products distribute over the two independent predicates:
+ * inactive factors become zero before multiplication.  Mask M once for
+ * all rows. Use a compact list of active columns for 32-bit results.
+ */
+static inline uint32_t imop_mask_s(const uint8_t *pg, int i, bool half)
+{
+    uint8_t bits = (pg[H1(i / 2)] >> ((i & 1) * 4)) & 15;
+
+    return half ? expand_pred_h(bits) : expand_pred_b(bits);
+}
+
+typedef uint32_t IMOPFn32(uint32_t, uint32_t);
+static inline QEMU_ALWAYS_INLINE
+void do_imopa_s(uint32_t *za, uint32_t *zn, uint32_t *zm, uint8_t *pn,
+                uint8_t *pm, uint32_t desc, IMOPFn32 *dot,
+                bool half, bool ns, bool ms)
+{
+    uint32_t m[sizeof(ARMVectorReg) / 4] QEMU_UNINITIALIZED;
+    uint8_t cols[sizeof(ARMVectorReg) / 4] QEMU_UNINITIALIZED;
+    int count = simd_oprsz(desc) / 4, nc = 0;
     bool neg = simd_data(desc);
 
-    for (row = 0; row < oprsz; ++row) {
-        uint8_t pa = (pn[H1(row >> 1)] >> ((row & 1) * 4)) & 0xf;
-        uint32_t *za_row = &za[tile_vslice_index(row)];
-        uint32_t n = zn[H4(row)];
+    for (int i = 0; i < count; ++i) {
+        uint32_t mask = imop_mask_s(pm, i, half);
 
-        for (col = 0; col < oprsz; ++col) {
-            uint8_t pb = pm[H1(col >> 1)] >> ((col & 1) * 4);
-            uint32_t *a = &za_row[H4(col)];
+        if (mask) {
+            cols[nc] = H4(i);
+            m[nc++] = zm[H4(i)] & mask;
+        }
+    }
+    if (!nc) {
+        return;
+    }
+    for (int row = 0; row < count; ++row) {
+        uint32_t n = zn[H4(row)] & imop_mask_s(pn, row, half);
+        uint32_t *a = za + tile_vslice_index(row);
 
-            *a = fn(n, zm[H4(col)], *a, pa & pb, neg);
+        if (!n) {
+            continue;
+        }
+#ifdef SME_NEON
+        if (!half && sme_dotprod && nc == count) {
+            sme_dot_row(a, n, m, count, ns, ms, neg);
+            continue;
+        }
+#endif
+        for (int i = 0; i < nc; ++i) {
+            uint32_t sum = dot(n, m[i]);
+            int col = cols[i];
+
+            a[col] = neg ? a[col] - sum : a[col] + sum;
         }
     }
 }
 
-typedef uint64_t IMOPFn64(uint64_t, uint64_t, uint64_t, uint8_t, bool);
-static inline void do_imopa_d(uint64_t *za, uint64_t *zn, uint64_t *zm,
-                              uint8_t *pn, uint8_t *pm,
-                              uint32_t desc, IMOPFn64 *fn)
+/*
+ * Each halfword product fits in 32 bits. Only the unsigned x unsigned
+ * case needs an unsigned widening reduction.
+ */
+static inline uint64_t sme_dot_d(uint64_t n, uint64_t m, bool ns, bool ms)
 {
-    intptr_t row, col, oprsz = simd_oprsz(desc) / 8;
+#ifdef SME_NEON
+    uint16x4_t x = vreinterpret_u16_u64(vcreate_u64(n));
+    uint16x4_t y = vreinterpret_u16_u64(vcreate_u64(m));
+    int32x4_t nx, my;
+
+    if (!ns && !ms) {
+        return vaddlvq_u32(vmull_u16(x, y));
+    }
+    nx = ns ? vmovl_s16((int16x4_t)x) : (int32x4_t)vmovl_u16(x);
+    my = ms ? vmovl_s16((int16x4_t)y) : (int32x4_t)vmovl_u16(y);
+    return vaddlvq_s32(vmulq_s32(nx, my));
+#else
+    uint64_t sum = 0;
+
+#pragma GCC unroll 4
+    for (int i = 0; i < 64; i += 16) {
+        int64_t x = ns ? (int16_t)(n >> i) : (uint16_t)(n >> i);
+        int64_t y = ms ? (int16_t)(m >> i) : (uint16_t)(m >> i);
+
+        sum += x * y;
+    }
+    return sum;
+#endif
+}
+
+static inline QEMU_ALWAYS_INLINE
+void do_imopa_d(uint64_t *za, uint64_t *zn, uint64_t *zm, uint8_t *pn,
+                uint8_t *pm, uint32_t desc, bool ns, bool ms)
+{
+    uint64_t m[sizeof(ARMVectorReg) / 8] QEMU_UNINITIALIZED;
+    int count = simd_oprsz(desc) / 8;
     bool neg = simd_data(desc);
 
-    for (row = 0; row < oprsz; ++row) {
-        uint8_t pa = pn[H1(row)];
-        uint64_t *za_row = &za[tile_vslice_index(row)];
-        uint64_t n = zn[row];
+    for (int i = 0; i < count; ++i) {
+        m[i] = zm[i] & expand_pred_h(pm[H1(i)]);
+    }
+    for (int row = 0; row < count; ++row) {
+        uint64_t n = zn[row] & expand_pred_h(pn[H1(row)]);
+        uint64_t *a = za + tile_vslice_index(row);
 
-        for (col = 0; col < oprsz; ++col) {
-            uint8_t pb = pm[H1(col)];
-            uint64_t *a = &za_row[col];
+        if (!n) {
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            uint64_t sum = sme_dot_d(n, m[i], ns, ms);
 
-            *a = fn(n, zm[col], *a, pa & pb, neg);
+            a[i] = neg ? a[i] - sum : a[i] + sum;
         }
     }
 }
 
-#define DEF_IMOP_8x4_32(NAME, NTYPE, MTYPE) \
-static uint32_t NAME(uint32_t n, uint32_t m, uint32_t a, uint8_t p, bool neg) \
+#define DEF_IMOP_32(P, NAME, NTYPE, MTYPE)                                 \
+static uint32_t NAME##_s(uint32_t n, uint32_t m)                            \
 {                                                                           \
     uint32_t sum = 0;                                                       \
-    /* Apply P to N as a mask, making the inactive elements 0. */           \
-    n &= expand_pred_b(p);                                                  \
-    sum += (NTYPE)(n >> 0) * (MTYPE)(m >> 0);                               \
-    sum += (NTYPE)(n >> 8) * (MTYPE)(m >> 8);                               \
-    sum += (NTYPE)(n >> 16) * (MTYPE)(m >> 16);                             \
-    sum += (NTYPE)(n >> 24) * (MTYPE)(m >> 24);                             \
-    return neg ? a - sum : a + sum;                                         \
-}
-
-#define DEF_IMOP_16x4_64(NAME, NTYPE, MTYPE) \
-static uint64_t NAME(uint64_t n, uint64_t m, uint64_t a, uint8_t p, bool neg) \
+    sum += (uint32_t)(NTYPE)n * (MTYPE)m;                                   \
+    sum += (uint32_t)(NTYPE)(n >> 16) * (MTYPE)(m >> 16);                   \
+    if (sizeof(NTYPE) == 1) {                                               \
+        sum += (NTYPE)(n >> 8) * (MTYPE)(m >> 8);                           \
+        sum += (NTYPE)(n >> 24) * (MTYPE)(m >> 24);                         \
+    }                                                                       \
+    return sum;                                                             \
+}                                                                           \
+void HELPER(P##_##NAME##_s)(void *za, void *zn, void *zm, void *pn,         \
+                            void *pm, uint32_t desc)                        \
 {                                                                           \
-    uint64_t sum = 0;                                                       \
-    /* Apply P to N as a mask, making the inactive elements 0. */           \
-    n &= expand_pred_h(p);                                                  \
-    sum += (int64_t)(NTYPE)(n >> 0) * (MTYPE)(m >> 0);                      \
-    sum += (int64_t)(NTYPE)(n >> 16) * (MTYPE)(m >> 16);                    \
-    sum += (int64_t)(NTYPE)(n >> 32) * (MTYPE)(m >> 32);                    \
-    sum += (int64_t)(NTYPE)(n >> 48) * (MTYPE)(m >> 48);                    \
-    return neg ? a - sum : a + sum;                                         \
+    do_imopa_s(za, zn, zm, pn, pm, desc, NAME##_s, sizeof(NTYPE) == 2,     \
+               (NTYPE)-1 < 0, (MTYPE)-1 < 0);                              \
 }
 
-DEF_IMOP_8x4_32(smopa_s, int8_t, int8_t)
-DEF_IMOP_8x4_32(umopa_s, uint8_t, uint8_t)
-DEF_IMOP_8x4_32(sumopa_s, int8_t, uint8_t)
-DEF_IMOP_8x4_32(usmopa_s, uint8_t, int8_t)
+#define DEF_IMOP_64(NAME, NS, MS)                                           \
+void HELPER(sme_##NAME##_d)(void *za, void *zn, void *zm, void *pn,         \
+                             void *pm, uint32_t desc)                       \
+{                                                                           \
+    do_imopa_d(za, zn, zm, pn, pm, desc, NS, MS);                           \
+}
 
-DEF_IMOP_16x4_64(smopa_d, int16_t, int16_t)
-DEF_IMOP_16x4_64(umopa_d, uint16_t, uint16_t)
-DEF_IMOP_16x4_64(sumopa_d, int16_t, uint16_t)
-DEF_IMOP_16x4_64(usmopa_d, uint16_t, int16_t)
+DEF_IMOP_32(sme, smopa, int8_t, int8_t)
+DEF_IMOP_32(sme, umopa, uint8_t, uint8_t)
+DEF_IMOP_32(sme, sumopa, int8_t, uint8_t)
+DEF_IMOP_32(sme, usmopa, uint8_t, int8_t)
+DEF_IMOP_32(sme2, smopa2, int16_t, int16_t)
+DEF_IMOP_32(sme2, umopa2, uint16_t, uint16_t)
 
-#define DEF_IMOPH(P, NAME, S) \
-    void HELPER(P##_##NAME##_##S)(void *vza, void *vzn, void *vzm,          \
-                                  void *vpn, void *vpm, uint32_t desc)      \
-    { do_imopa_##S(vza, vzn, vzm, vpn, vpm, desc, NAME##_##S); }
+DEF_IMOP_64(smopa, true, true)
+DEF_IMOP_64(umopa, false, false)
+DEF_IMOP_64(sumopa, true, false)
+DEF_IMOP_64(usmopa, false, true)
 
-DEF_IMOPH(sme, smopa, s)
-DEF_IMOPH(sme, umopa, s)
-DEF_IMOPH(sme, sumopa, s)
-DEF_IMOPH(sme, usmopa, s)
+#undef DEF_IMOP_32
+#undef DEF_IMOP_64
 
-DEF_IMOPH(sme, smopa, d)
-DEF_IMOPH(sme, umopa, d)
-DEF_IMOPH(sme, sumopa, d)
-DEF_IMOPH(sme, usmopa, d)
-
-static uint32_t bmopa_s(uint32_t n, uint32_t m, uint32_t a, uint8_t p, bool neg)
+void HELPER(sme2_bmopa_s)(void *vza, void *vzn, void *vzm, void *vpn,
+                          void *vpm, uint32_t desc)
 {
-    uint32_t sum = ctpop32(~(n ^ m));
-    if (neg) {
-        sum = -sum;
+    uint8_t cols[sizeof(ARMVectorReg) / 4] QEMU_UNINITIALIZED;
+    int size = simd_oprsz(desc);
+    int nc = sme_columns(cols, vpm, size, 0x1111);
+    bool neg = simd_data(desc);
+    uint32_t *zn = vzn, *zm = vzm;
+    uint64_t *pn = vpn;
+
+    if (!nc) {
+        return;
     }
-    if (!(p & 1)) {
-        sum = 0;
+    for (int i = 0; i < size; i += 64) {
+        uint64_t p = pn[i / 64] & sme_pred_mask(size - i, 0x1111);
+
+        while (p) {
+            int row = i + ctz64(p);
+            uint32_t *a = vza + tile_vslice_offset(row);
+            uint32_t n = ~zn[H4(row / 4)];
+
+#ifdef SME_NEON
+            if (nc < 0) {
+                uint8x16_t x = vreinterpretq_u8_u32(vdupq_n_u32(n));
+
+                for (int j = 0; j < size / 4; j += 4) {
+                    uint8x16_t y = vreinterpretq_u8_u32(vld1q_u32(zm + j));
+                    uint8x16_t b = vcntq_u8(veorq_u8(x, y));
+                    uint32x4_t sum = vpaddlq_u16(vpaddlq_u8(b));
+                    uint32x4_t acc = vld1q_u32(a + j);
+
+                    vst1q_u32(a + j, neg ? vsubq_u32(acc, sum)
+                                         : vaddq_u32(acc, sum));
+                }
+                p &= p - 1;
+                continue;
+            }
+#endif
+            for (int j = 0; j < (nc < 0 ? size / 4 : nc); j++) {
+                int c = nc < 0 ? j : H4(cols[j] / 4);
+                uint32_t sum = ctpop32(n ^ zm[c]);
+
+                a[c] = neg ? a[c] - sum : a[c] + sum;
+            }
+            p &= p - 1;
+        }
     }
-    return a + sum;
 }
-
-DEF_IMOPH(sme2, bmopa, s)
-
-#define DEF_IMOP_16x2_32(NAME, NTYPE, MTYPE) \
-static uint32_t NAME(uint32_t n, uint32_t m, uint32_t a, uint8_t p, bool neg) \
-{                                                                           \
-    uint32_t sum = 0;                                                       \
-    /* Apply P to N as a mask, making the inactive elements 0. */           \
-    n &= expand_pred_h(p);                                                  \
-    sum += (NTYPE)(n >> 0) * (MTYPE)(m >> 0);                               \
-    sum += (NTYPE)(n >> 16) * (MTYPE)(m >> 16);                             \
-    return neg ? a - sum : a + sum;                                         \
-}
-
-DEF_IMOP_16x2_32(smopa2_s, int16_t, int16_t)
-DEF_IMOP_16x2_32(umopa2_s, uint16_t, uint16_t)
-
-DEF_IMOPH(sme2, smopa2, s)
-DEF_IMOPH(sme2, umopa2, s)
 
 #define DO_VDOT_IDX(NAME, TYPED, TYPEN, TYPEM, HD, HN) \
 void HELPER(NAME)(void *vd, void *vn, void *vm, uint32_t desc)            \

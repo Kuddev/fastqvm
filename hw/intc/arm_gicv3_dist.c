@@ -734,6 +734,19 @@ static bool gicd_writel(GICv3State *s, hwaddr offset,
         oldval = *gic_bmp_ptr32(s->edge_trigger, (irq & ~0x1f));
         value = (oldval & ~mask) | (value & mask);
         *gic_bmp_ptr32(s->edge_trigger, irq & ~0x1f) = value;
+        /*
+         * ICFGR writes don't drive interrupt lines. If an asserted input
+         * changes trigger mode, recheck its target at the next HPPI rescan.
+         */
+        mask = (oldval ^ value) & *gic_bmp_ptr32(s->level, irq);
+        while (mask) {
+            int id = (irq & ~31) + ctz32(mask);
+
+            mask &= mask - 1;
+            if (id < s->num_irq && s->gicd_irouter_target[id]) {
+                s->gicd_irouter_target[id]->seenbetter = true;
+            }
+        }
         return true;
     }
     case GICD_IGRPMODR ... GICD_IGRPMODR + 0xff:

@@ -141,8 +141,14 @@ typedef struct CoWaitRecord {
 
 static void coroutine_fn push_waiter(CoMutex *mutex, CoWaitRecord *w)
 {
-    w->co = qemu_coroutine_self();
-    QSLIST_INSERT_HEAD_ATOMIC(&mutex->from_push, w, next);
+    CoWaitRecord *head;
+
+    /* The initial load also races with other producers and move_waiters(). */
+    do {
+        head = qatomic_read(&QSLIST_FIRST(&mutex->from_push));
+        QSLIST_NEXT(w, next) = head;
+    } while (qatomic_cmpxchg(&QSLIST_FIRST(&mutex->from_push),
+                             head, w) != head);
 }
 
 static void move_waiters(CoMutex *mutex)
@@ -173,7 +179,12 @@ static CoWaitRecord *pop_waiter(CoMutex *mutex)
 
 static bool has_waiters(CoMutex *mutex)
 {
-    return QSLIST_EMPTY(&mutex->to_pop) || QSLIST_EMPTY(&mutex->from_push);
+    /*
+     * A handoff starts only after pop_waiter() found both queues empty.
+     * Until someone claims it, new waiters can only be in from_push.
+     * After that, only the winner may access to_pop.
+     */
+    return qatomic_read(&QSLIST_FIRST(&mutex->from_push)) != NULL;
 }
 
 void qemu_co_mutex_init(CoMutex *mutex)
@@ -187,15 +198,14 @@ static void coroutine_fn qemu_co_mutex_wake(CoMutex *mutex, Coroutine *co)
      * qemu_coroutine_enter().
      */
     smp_read_barrier_depends();
-    mutex->ctx = co->ctx;
+    qatomic_set(&mutex->ctx, co->ctx);
     aio_co_wake(co);
 }
 
-static void coroutine_fn qemu_co_mutex_lock_slowpath(AioContext *ctx,
-                                                     CoMutex *mutex)
+static __attribute__((noinline)) void coroutine_fn
+qemu_co_mutex_lock_slowpath(AioContext *ctx, CoMutex *mutex, Coroutine *self)
 {
-    Coroutine *self = qemu_coroutine_self();
-    CoWaitRecord w;
+    CoWaitRecord w = { .co = self };
     unsigned old_handoff;
 
     trace_qemu_co_mutex_lock_entry(mutex, self);
@@ -222,7 +232,7 @@ static void coroutine_fn qemu_co_mutex_lock_slowpath(AioContext *ctx,
         if (co == self) {
             /* We got the lock ourselves!  */
             assert(to_wake == &w);
-            mutex->ctx = ctx;
+            qatomic_set(&mutex->ctx, ctx);
             return;
         }
 
@@ -249,7 +259,7 @@ void coroutine_fn qemu_co_mutex_lock(CoMutex *mutex)
     i = 0;
 retry_fast_path:
     waiters = qatomic_cmpxchg(&mutex->locked, 0, 1);
-    if (waiters != 0) {
+    if (unlikely(waiters != 0)) {
         while (waiters == 1 && ++i < 1000) {
             if (qatomic_read(&mutex->ctx) == ctx) {
                 break;
@@ -262,12 +272,12 @@ retry_fast_path:
         waiters = qatomic_fetch_inc(&mutex->locked);
     }
 
-    if (waiters == 0) {
+    if (likely(waiters == 0)) {
         /* Uncontended.  */
         trace_qemu_co_mutex_lock_uncontended(mutex, self);
-        mutex->ctx = ctx;
+        qatomic_set(&mutex->ctx, ctx);
     } else {
-        qemu_co_mutex_lock_slowpath(ctx, mutex);
+        qemu_co_mutex_lock_slowpath(ctx, mutex, self);
     }
     mutex->holder = self;
     self->locks_held++;
@@ -279,14 +289,14 @@ void coroutine_fn qemu_co_mutex_unlock(CoMutex *mutex)
 
     trace_qemu_co_mutex_unlock_entry(mutex, self);
 
-    assert(mutex->locked);
+    assert(qatomic_read(&mutex->locked));
     assert(mutex->holder == self);
-    assert(qemu_in_coroutine());
+    assert(self->caller);
 
-    mutex->ctx = NULL;
+    qatomic_set(&mutex->ctx, NULL);
     mutex->holder = NULL;
     self->locks_held--;
-    if (qatomic_fetch_dec(&mutex->locked) == 1) {
+    if (likely(qatomic_fetch_dec(&mutex->locked) == 1)) {
         /* No waiting qemu_co_mutex_lock().  Pfew, that was easy!  */
         return;
     }
@@ -391,10 +401,10 @@ void coroutine_fn qemu_co_rwlock_rdlock(CoRwlock *lock)
         QSIMPLEQ_INSERT_TAIL(&lock->tickets, &my_ticket, next);
         qemu_co_mutex_unlock(&lock->mutex);
         qemu_coroutine_yield();
-        assert(lock->owners >= 1);
 
         /* Possibly wake another reader, which will wake the next in line.  */
         qemu_co_mutex_lock(&lock->mutex);
+        assert(lock->owners >= 1);
         qemu_co_rwlock_maybe_wake_one(lock);
     }
 
@@ -405,7 +415,7 @@ void coroutine_fn qemu_co_rwlock_unlock(CoRwlock *lock)
 {
     Coroutine *self = qemu_coroutine_self();
 
-    assert(qemu_in_coroutine());
+    assert(self->caller);
     self->locks_held--;
 
     qemu_co_mutex_lock(&lock->mutex);

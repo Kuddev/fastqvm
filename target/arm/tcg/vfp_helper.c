@@ -293,11 +293,40 @@ VFP_BINOP(add)
 VFP_BINOP(sub)
 VFP_BINOP(mul)
 VFP_BINOP(div)
-VFP_BINOP(min)
-VFP_BINOP(max)
-VFP_BINOP(minnum)
-VFP_BINOP(maxnum)
 #undef VFP_BINOP
+
+/*
+ * For negative values complement the magnitude but retain the sign bit.
+ * Signed integer order then puts -0 immediately below +0, as required for
+ * both min/max and minnum/maxnum. Let softfloat handle NaNs and flushing.
+ */
+#define VFP_MINMAX(NAME, P, TYPE, SIZE, OP)                             \
+TYPE VFP_HELPER(NAME, P)(TYPE x, TYPE y, float_status *fpst)            \
+{                                                                       \
+    float##SIZE a = x, b = y;                                           \
+                                                                        \
+    if (likely((float##SIZE##_is_normal(a) || float##SIZE##_is_zero(a)) && \
+               (float##SIZE##_is_normal(b) || float##SIZE##_is_zero(b)))) { \
+        int##SIZE##_t ax = a, bx = b;                                   \
+                                                                        \
+        ax ^= ax < 0 ? INT##SIZE##_MAX : 0;                             \
+        bx ^= bx < 0 ? INT##SIZE##_MAX : 0;                             \
+        return ax OP bx ? a : b;                                        \
+    }                                                                   \
+    return float##SIZE##_##NAME(a, b, fpst);                            \
+}
+
+#define VFP_MINMAX_ALL(NAME, OP)             \
+    VFP_MINMAX(NAME, h, dh_ctype_f16, 16, OP) \
+    VFP_MINMAX(NAME, s, float32, 32, OP)      \
+    VFP_MINMAX(NAME, d, float64, 64, OP)
+
+VFP_MINMAX_ALL(min, <)
+VFP_MINMAX_ALL(max, >)
+VFP_MINMAX_ALL(minnum, <)
+VFP_MINMAX_ALL(maxnum, >)
+#undef VFP_MINMAX_ALL
+#undef VFP_MINMAX
 
 dh_ctype_f16 VFP_HELPER(sqrt, h)(dh_ctype_f16 a, float_status *fpst)
 {
@@ -387,14 +416,78 @@ FLOAT_CONVS(ui, d, float64, 64, u)
 #undef CONV_FTOI
 #undef FLOAT_CONVS
 
+/*
+ * Drop 1..54 low bits, rounding the magnitude once. The callers exclude
+ * overflow, underflow and non-Arm rounding modes before updating flags.
+ */
+static inline uint64_t vfp_round_shift(uint64_t value, int shift, bool neg,
+                                       FloatRoundMode mode, bool exact,
+                                       float_status *s)
+{
+    uint64_t unit = 1ULL << shift;
+    uint64_t rem = value & (unit - 1);
+    uint64_t result = value >> shift;
+
+    if (rem == 0) {
+        return result;
+    }
+    if (exact) {
+        float_raise(float_flag_inexact, s);
+    }
+    if (likely(mode == float_round_nearest_even)) {
+        return result + (rem + (result & 1) > unit / 2);
+    }
+    switch (mode) {
+    case float_round_ties_away:
+        return result + (rem >= unit / 2);
+    case float_round_up:
+        return result + !neg;
+    case float_round_down:
+        return result + neg;
+    case float_round_to_zero:
+        return result;
+    default:
+        assert_not_reached();
+    }
+}
+
 /* floating point conversion */
 float64 VFP_HELPER(fcvtd, s)(float32 x, float_status *status)
 {
     return float32_to_float64(x, status);
 }
 
+/*
+ * Keep the result normal even if rounding carries into the next binade.
+ * The discarded bits are all in the fraction. The bias change is even,
+ * so it cannot change the parity used to break ties.
+ */
+static inline bool vfp_narrow_double(float64 x, int size, int frac, int bias,
+                                     float_status *s, uint32_t *result)
+{
+    unsigned exp = extract64(x, 52, 11);
+    unsigned delta = 1023 - bias;
+    FloatRoundMode mode = get_float_rounding_mode(s);
+
+    if (unlikely(exp <= delta || exp >= delta + 2 * bias ||
+                 mode > float_round_ties_away)) {
+        return false;
+    }
+    bool neg = float64_is_neg(x);
+    uint64_t mag = float64_abs(x) - ((uint64_t)delta << 52);
+
+    *result = ((uint32_t)neg << (size - 1)) |
+              vfp_round_shift(mag, 52 - frac, neg, mode, true, s);
+    return true;
+}
+
 float32 VFP_HELPER(fcvts, d)(float64 x, float_status *status)
 {
+    uint32_t result;
+
+    if (vfp_narrow_double(x, 32, 23, 127, status, &result)) {
+        return result;
+    }
     return float64_to_float32(x, status);
 }
 
@@ -410,6 +503,74 @@ uint32_t HELPER(bfcvt_pair)(uint64_t pair, float_status *status)
     return deposit32(lo, 16, 16, hi);
 }
 
+/* The source format and destination width are constants at each call. */
+static inline bool vfp_to_fixed(uint64_t x, int size, int width, bool is_signed,
+                                unsigned scale, FloatRoundMode mode,
+                                float_status *s, uint64_t *result)
+{
+    int frac = size == 64 ? 52 : size == 32 ? 23 : 10;
+    int bias = size == 64 ? 1023 : size == 32 ? 127 : 15;
+    bool neg = x >> (size - 1);
+    uint64_t sig = (1ULL << frac) | (x & ((1ULL << frac) - 1));
+    int exp = (int)extract64(x, frac, size - frac - 1) - bias;
+
+    /*
+     * Reserve one bit for rounding up. Leave saturation and negative
+     * unsigned conversions to softfloat, including its invalid_cvti flag.
+     * No exception may be raised before the last possible fallback.
+     */
+    if (unlikely(scale > 64 || mode > float_round_ties_away ||
+                 (neg && !is_signed) ||
+                 exp + (int)scale >= width - is_signed - 1)) {
+        return false;
+    }
+    exp += (int)scale;
+    if (exp < frac) {
+        sig = vfp_round_shift(sig, frac - MAX(exp, -2), neg, mode, true, s);
+    } else {
+        sig <<= exp - frac;
+    }
+    *result = neg ? -sig : sig;
+    return true;
+}
+
+static inline bool vfp_from_fixed(uint64_t x, int size, bool is_signed,
+                                  unsigned scale, float_status *s,
+                                  uint64_t *result)
+{
+    int frac = size == 64 ? 52 : size == 32 ? 23 : 10;
+    int bias = size == 64 ? 1023 : size == 32 ? 127 : 15;
+
+    if (x == 0) {
+        *result = 0;
+        return true;
+    }
+
+    bool neg = is_signed && (int64_t)x < 0;
+    uint64_t mag = neg ? -x : x;
+    FloatRoundMode mode = get_float_rounding_mode(s);
+    int leading = clz64(mag);
+    int top = 63 - leading;
+
+    /* Leave room for a carry into the exponent after rounding. */
+    if (unlikely(scale > 64 || mode > float_round_ties_away ||
+                 (size == 16 && (top - (int)scale < -14 ||
+                                 top - (int)scale >= 15)))) {
+        return false;
+    }
+
+    /* Align the leading one so that the rounding position is constant. */
+    uint64_t sig = vfp_round_shift(mag << leading, 63 - frac, neg,
+                                   mode, true, s);
+    uint64_t sign = is_signed ? (x & (1ULL << 63)) >> (64 - size) : 0;
+
+    /* The leading one in sig contributes one unit to the exponent. */
+    uint64_t exp = top + (bias - 1) - scale;
+
+    *result = sign | ((exp << frac) + sig);
+    return true;
+}
+
 /*
  * VFP3 fixed point conversion. The AArch32 versions of fix-to-float
  * must always round-to-nearest; the AArch64 ones honour the FPSCR
@@ -420,7 +581,16 @@ uint32_t HELPER(bfcvt_pair)(uint64_t pair, float_status *status)
 #define VFP_CONV_FIX_FLOAT(name, p, fsz, ftype, isz, itype)            \
 ftype HELPER(vfp_##name##to##p)(uint##isz##_t  x, uint32_t shift,      \
                                 float_status *fpst)                    \
-{ return itype##_to_##float##fsz##_scalbn(x, -shift, fpst); }
+{                                                                      \
+    uint64_t result;                                                   \
+                                                                       \
+    if (sizeof(itype##_t) == 8 &&                                      \
+        vfp_from_fixed(x, fsz, TYPE_SIGNED(itype##_t), shift, fpst,    \
+                       &result)) {                                     \
+        return result;                                                 \
+    }                                                                  \
+    return itype##_to_##float##fsz##_scalbn(x, -shift, fpst);          \
+}
 
 #define VFP_CONV_FIX_FLOAT_ROUND(name, p, fsz, ftype, isz, itype)      \
     ftype HELPER(vfp_##name##to##p##_round_to_nearest)(uint##isz##_t  x, \
@@ -439,6 +609,13 @@ ftype HELPER(vfp_##name##to##p)(uint##isz##_t  x, uint32_t shift,      \
 uint##isz##_t HELPER(vfp_to##name##p##suff)(ftype x, uint32_t shift,      \
                                             float_status *fpst)           \
 {                                                                         \
+    uint64_t result;                                                      \
+                                                                          \
+    if (sizeof(itype##_t) >= 4 && float##fsz##_is_normal(x) &&             \
+        vfp_to_fixed((float##fsz)x, fsz, TYPE_WIDTH(itype##_t),            \
+                     TYPE_SIGNED(itype##_t), shift, ROUND, fpst, &result)) { \
+        return result;                                                    \
+    }                                                                     \
     if (unlikely(float##fsz##_is_any_nan(x))) {                           \
         float_raise(float_flag_invalid, fpst);                            \
         return 0;                                                         \
@@ -528,6 +705,13 @@ uint32_t HELPER(vfp_fcvt_f32_to_f16)(float32 a, float_status *fpst,
 float64 HELPER(vfp_fcvt_f16_to_f64)(uint32_t a, float_status *fpst,
                                     uint32_t ahp_mode)
 {
+    /* IEEE and AHP agree for exponents 1..30. Widening is exact. */
+    if (likely(float16_is_normal(a))) {
+        uint64_t mag = float16_abs(a) + ((1023 - 15) << 10);
+
+        return ((uint64_t)float16_is_neg(a) << 63) | (mag << 42);
+    }
+
     /* Squash FZ16 to 0 for the duration of conversion.  In this case,
      * it would affect flushing input denormals.
      */
@@ -541,6 +725,12 @@ float64 HELPER(vfp_fcvt_f16_to_f64)(uint32_t a, float_status *fpst,
 uint32_t HELPER(vfp_fcvt_f64_to_f16)(float64 a, float_status *fpst,
                                      uint32_t ahp_mode)
 {
+    uint32_t result;
+
+    if (vfp_narrow_double(a, 16, 10, 15, fpst, &result)) {
+        return result;
+    }
+
     /* Squash FZ16 to 0 for the duration of conversion.  In this case,
      * it would affect flushing output denormals.
      */
@@ -574,7 +764,7 @@ uint32_t HELPER(vfp_fcvt_f64_to_f16)(float64 a, float_status *fpst,
  * result range 256 .. 511 for a number from 1.0 to 511/256.
  */
 
-static int recip_estimate(int input)
+static int compute_recip_estimate(int input)
 {
     int a, b, r;
     assert(256 <= input && input < 512);
@@ -591,7 +781,7 @@ static int recip_estimate(int input)
  * input range 2048 .. 4095 for a number from 0.5 <= x < 1.0.
  * result range 4096 .. 8191 for a number from 1.0 to 2.0
  */
-static int recip_estimate_incprec(int input)
+static int compute_recip_estimate_incprec(int input)
 {
     int a, b, r;
     assert(2048 <= input && input < 4096);
@@ -613,7 +803,48 @@ static int recip_estimate_incprec(int input)
 }
 
 /*
- * Common wrapper to call recip_estimate
+ * Both estimate instructions use a small, fixed set of significands.
+ * Populate the tables before vCPUs start. Keep the implicit bit for the
+ * integer instructions, which return the full 9-bit estimate.
+ */
+static uint16_t recip_table[256];
+static uint16_t recip_table_incprec[2048];
+static uint16_t rsqrt_table[384];
+static uint16_t rsqrt_table_incprec[3072];
+
+static void init_rsqrt_table(uint16_t *table, unsigned first,
+                             unsigned b, uint64_t limit)
+{
+    /*
+     * RecipSqrtEstimate searches for the first b with a*(b+1)^2 >= limit.
+     * Walking the inputs backwards makes a nonincreasing, so the previous
+     * b is a lower bound for the next search. The 12-bit variant uses
+     * the same integer test with a different scale.
+     */
+    for (unsigned i = 4 * first - 1; i >= first; i--) {
+        unsigned a = i < 2 * first ? 2 * i + 1 : 2 * (i | 1);
+
+        while ((uint64_t)a * (b + 1) * (b + 1) < limit) {
+            b++;
+        }
+        table[i - first] = (b + 1) / 2;
+    }
+}
+
+static void __attribute__((constructor)) init_estimate_tables(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(recip_table); i++) {
+        recip_table[i] = compute_recip_estimate(256 + i);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(recip_table_incprec); i++) {
+        recip_table_incprec[i] = compute_recip_estimate_incprec(2048 + i);
+    }
+    init_rsqrt_table(rsqrt_table, 128, 512, 1ULL << 28);
+    init_rsqrt_table(rsqrt_table_incprec, 1024, 8192, 1ULL << 39);
+}
+
+/*
+ * Compute the reciprocal estimate from the normalized significand.
  *
  * The parameters are exponent and 64 bit fraction (without implicit
  * bit) where the binary point is nominally at bit 52. Returns a
@@ -621,10 +852,10 @@ static int recip_estimate_incprec(int input)
  * callee.
  */
 
-static uint64_t call_recip_estimate(int *exp, int exp_off, uint64_t frac,
-                                    bool increasedprecision)
+static inline QEMU_ALWAYS_INLINE uint64_t
+call_recip_estimate(int *exp, int exp_off, uint64_t frac, bool increasedprecision)
 {
-    uint32_t scaled, estimate;
+    uint32_t estimate;
     uint64_t result_frac;
     int result_exp;
 
@@ -639,13 +870,9 @@ static uint64_t call_recip_estimate(int *exp, int exp_off, uint64_t frac,
     }
 
     if (increasedprecision) {
-        /* scaled = UInt('1':fraction<51:41>) */
-        scaled = deposit32(1 << 11, 0, 11, extract64(frac, 41, 11));
-        estimate = recip_estimate_incprec(scaled);
+        estimate = recip_table_incprec[extract64(frac, 41, 11)];
     } else {
-        /* scaled = UInt('1':fraction<51:44>) */
-        scaled = deposit32(1 << 8, 0, 8, extract64(frac, 44, 8));
-        estimate = recip_estimate(scaled);
+        estimate = recip_table[extract64(frac, 44, 8)];
     }
 
     result_exp = exp_off - *exp;
@@ -684,7 +911,8 @@ static bool round_to_inf(float_status *fpst, bool sign_bit)
 
 uint32_t HELPER(recpe_f16)(uint32_t input, float_status *fpst)
 {
-    float16 f16 = float16_squash_input_denormal(input, fpst);
+    float16 f16 = unlikely(float16_is_zero_or_denormal(input))
+                  ? float16_squash_input_denormal(input, fpst) : input;
     uint32_t f16_val = float16_val(f16);
     uint32_t f16_sign = float16_is_neg(f16);
     int f16_exp = extract32(f16_val, 10, 5);
@@ -735,9 +963,11 @@ uint32_t HELPER(recpe_f16)(uint32_t input, float_status *fpst)
  * FEAT_RPRES means the f32 FRECPE has an "increased precision" variant
  * which is used when FPCR.AH == 1.
  */
-static float32 do_recpe_f32(float32 input, float_status *fpst, bool rpres)
+static inline QEMU_ALWAYS_INLINE float32
+do_recpe_f32(float32 input, float_status *fpst, bool rpres)
 {
-    float32 f32 = float32_squash_input_denormal(input, fpst);
+    float32 f32 = unlikely(float32_is_zero_or_denormal(input))
+                  ? float32_squash_input_denormal(input, fpst) : input;
     uint32_t f32_val = float32_val(f32);
     bool f32_sign = float32_is_neg(f32);
     int f32_exp = extract32(f32_val, 23, 8);
@@ -796,7 +1026,8 @@ float32 HELPER(recpe_rpres_f32)(float32 input, float_status *fpst)
 
 float64 HELPER(recpe_f64)(float64 input, float_status *fpst)
 {
-    float64 f64 = float64_squash_input_denormal(input, fpst);
+    float64 f64 = unlikely(float64_is_zero_or_denormal(input))
+                  ? float64_squash_input_denormal(input, fpst) : input;
     uint64_t f64_val = float64_val(f64);
     bool f64_sign = float64_is_neg(f64);
     int f64_exp = extract64(f64_val, 52, 11);
@@ -842,71 +1073,18 @@ float64 HELPER(recpe_f64)(float64 input, float_status *fpst)
     return make_float64(f64_val);
 }
 
-/* The algorithm that must be used to calculate the estimate
- * is specified by the ARM ARM.
- */
-
-static int do_recip_sqrt_estimate(int a)
-{
-    int b, estimate;
-
-    assert(128 <= a && a < 512);
-    if (a < 256) {
-        a = a * 2 + 1;
-    } else {
-        a = (a >> 1) << 1;
-        a = (a + 1) * 2;
-    }
-    b = 512;
-    while (a * (b + 1) * (b + 1) < (1 << 28)) {
-        b += 1;
-    }
-    estimate = (b + 1) / 2;
-    assert(256 <= estimate && estimate < 512);
-
-    return estimate;
-}
-
-static int do_recip_sqrt_estimate_incprec(int a)
-{
-    /*
-     * The Arm ARM describes the 12-bit precision version of RecipSqrtEstimate
-     * in terms of an infinite-precision floating point calculation of a
-     * square root. We implement this using the same kind of pure integer
-     * algorithm as the 8-bit mantissa, to get the same bit-for-bit result.
-     */
-    int64_t b, estimate;
-
-    assert(1024 <= a && a < 4096);
-    if (a < 2048) {
-        a = a * 2 + 1;
-    } else {
-        a = (a >> 1) << 1;
-        a = (a + 1) * 2;
-    }
-    b = 8192;
-    while (a * (b + 1) * (b + 1) < (1ULL << 39)) {
-        b += 1;
-    }
-    estimate = (b + 1) / 2;
-
-    assert(4096 <= estimate && estimate < 8192);
-
-    return estimate;
-}
-
-static uint64_t recip_sqrt_estimate(int *exp , int exp_off, uint64_t frac,
-                                    bool increasedprecision)
+static inline QEMU_ALWAYS_INLINE uint64_t
+recip_sqrt_estimate(int *exp, int exp_off, uint64_t frac, bool increasedprecision)
 {
     int estimate;
     uint32_t scaled;
 
     if (*exp == 0) {
-        while (extract64(frac, 51, 1) == 0) {
-            frac = frac << 1;
-            *exp -= 1;
-        }
-        frac = extract64(frac, 0, 51) << 1;
+        /* Zero was handled by the caller. Shift the leading one to bit 52. */
+        int shift = clz64(frac) - 11;
+
+        frac <<= shift;
+        *exp = 1 - shift;
     }
 
     if (increasedprecision) {
@@ -917,7 +1095,7 @@ static uint64_t recip_sqrt_estimate(int *exp , int exp_off, uint64_t frac,
             /* scaled = UInt('1':fraction<51:41>) */
             scaled = deposit32(1 << 11, 0, 11, extract64(frac, 41, 11));
         }
-        estimate = do_recip_sqrt_estimate_incprec(scaled);
+        estimate = rsqrt_table_incprec[scaled - 1024];
     } else {
         if (*exp & 1) {
             /* scaled = UInt('01':fraction<51:45>) */
@@ -926,7 +1104,7 @@ static uint64_t recip_sqrt_estimate(int *exp , int exp_off, uint64_t frac,
             /* scaled = UInt('1':fraction<51:44>) */
             scaled = deposit32(1 << 8, 0, 8, extract64(frac, 44, 8));
         }
-        estimate = do_recip_sqrt_estimate(scaled);
+        estimate = rsqrt_table[scaled - 128];
     }
 
     *exp = (exp_off - *exp) / 2;
@@ -939,7 +1117,8 @@ static uint64_t recip_sqrt_estimate(int *exp , int exp_off, uint64_t frac,
 
 uint32_t HELPER(rsqrte_f16)(uint32_t input, float_status *s)
 {
-    float16 f16 = float16_squash_input_denormal(input, s);
+    float16 f16 = unlikely(float16_is_zero_or_denormal(input))
+                  ? float16_squash_input_denormal(input, s) : input;
     uint16_t val = float16_val(f16);
     bool f16_sign = float16_is_neg(f16);
     int f16_exp = extract32(val, 10, 5);
@@ -986,9 +1165,11 @@ uint32_t HELPER(rsqrte_f16)(uint32_t input, float_status *s)
  * FEAT_RPRES means the f32 FRSQRTE has an "increased precision" variant
  * which is used when FPCR.AH == 1.
  */
-static float32 do_rsqrte_f32(float32 input, float_status *s, bool rpres)
+static inline QEMU_ALWAYS_INLINE float32
+do_rsqrte_f32(float32 input, float_status *s, bool rpres)
 {
-    float32 f32 = float32_squash_input_denormal(input, s);
+    float32 f32 = unlikely(float32_is_zero_or_denormal(input))
+                  ? float32_squash_input_denormal(input, s) : input;
     uint32_t val = float32_val(f32);
     uint32_t f32_sign = float32_is_neg(f32);
     int f32_exp = extract32(val, 23, 8);
@@ -1051,7 +1232,8 @@ float32 HELPER(rsqrte_rpres_f32)(float32 input, float_status *s)
 
 float64 HELPER(rsqrte_f64)(float64 input, float_status *s)
 {
-    float64 f64 = float64_squash_input_denormal(input, s);
+    float64 f64 = unlikely(float64_is_zero_or_denormal(input))
+                  ? float64_squash_input_denormal(input, s) : input;
     uint64_t val = float64_val(f64);
     bool f64_sign = float64_is_neg(f64);
     int f64_exp = extract64(val, 52, 11);
@@ -1097,7 +1279,7 @@ uint32_t HELPER(recpe_u32)(uint32_t a)
     }
 
     input = extract32(a, 23, 9);
-    estimate = recip_estimate(input);
+    estimate = recip_table[input - 256];
 
     return deposit32(0, (32 - 9), 9, estimate);
 }
@@ -1110,7 +1292,7 @@ uint32_t HELPER(rsqrte_u32)(uint32_t a)
         return 0xffffffff;
     }
 
-    estimate = do_recip_sqrt_estimate(extract32(a, 23, 9));
+    estimate = rsqrt_table[extract32(a, 23, 9) - 128];
 
     return deposit32(0, 23, 9, estimate);
 }
@@ -1135,68 +1317,59 @@ float64 VFP_HELPER(muladd, d)(float64 a, float64 b, float64 c,
 }
 
 /* ARMv8 round to integral */
-dh_ctype_f16 HELPER(rinth_exact)(dh_ctype_f16 x, float_status *fp_status)
+static inline uint64_t vfp_round_normal(uint64_t x, int size, int frac,
+                                        int bias, bool exact, float_status *s)
 {
-    return float16_round_to_int(x, fp_status);
-}
+    uint64_t sign = x & (1ULL << (size - 1));
+    uint64_t mag = x ^ sign;
+    int exp = (int)(mag >> frac) - bias;
+    FloatRoundMode mode = get_float_rounding_mode(s);
 
-float32 HELPER(rints_exact)(float32 x, float_status *fp_status)
-{
-    return float32_round_to_int(x, fp_status);
-}
+    if (exp >= frac) {
+        return x;
+    }
+    if (exp < 0) {
+        /* Values below 1/2 all round like a value in [1/4, 1/2). */
+        uint64_t sig = (1ULL << frac) | (mag & ((1ULL << frac) - 1));
+        int shift = frac - MAX(exp, -2);
+        bool one = vfp_round_shift(sig, shift, sign, mode, exact, s);
 
-float64 HELPER(rintd_exact)(float64 x, float_status *fp_status)
-{
-    return float64_round_to_int(x, fp_status);
-}
-
-dh_ctype_f16 HELPER(rinth)(dh_ctype_f16 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float16 ret;
-
-    ret = float16_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
+        return sign | (one ? (uint64_t)bias << frac : 0);
     }
 
-    return ret;
+    /*
+     * At exponent zero the low bit of the odd bias stands for the
+     * implicit one. A carry can propagate directly into the exponent.
+     */
+    int shift = frac - exp;
+
+    return sign | (vfp_round_shift(mag, shift, sign, mode, exact, s) << shift);
 }
 
-float32 HELPER(rints)(float32 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float32 ret;
-
-    ret = float32_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
+#define VFP_RINT(NAME, TYPE, SIZE, FRAC, BIAS, EXACT)                   \
+TYPE HELPER(NAME)(TYPE x, float_status *s)                              \
+{                                                                       \
+    if (likely(float##SIZE##_is_normal(x) &&                            \
+               get_float_rounding_mode(s) <= float_round_ties_away)) {  \
+        return vfp_round_normal((float##SIZE)x, SIZE, FRAC, BIAS,       \
+                                EXACT, s);                              \
+    }                                                                   \
+    int old = get_float_exception_flags(s);                             \
+    TYPE r = float##SIZE##_round_to_int(x, s);                          \
+                                                                        \
+    if (!EXACT && !(old & float_flag_inexact)) {                        \
+        s->float_exception_flags &= ~float_flag_inexact;                \
+    }                                                                   \
+    return r;                                                           \
 }
 
-float64 HELPER(rintd)(float64 x, float_status *fp_status)
-{
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float64 ret;
-
-    ret = float64_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
-}
+VFP_RINT(rinth_exact, dh_ctype_f16, 16, 10, 15, true)
+VFP_RINT(rints_exact, float32, 32, 23, 127, true)
+VFP_RINT(rintd_exact, float64, 64, 52, 1023, true)
+VFP_RINT(rinth, dh_ctype_f16, 16, 10, 15, false)
+VFP_RINT(rints, float32, 32, 23, 127, false)
+VFP_RINT(rintd, float64, 64, 52, 1023, false)
+#undef VFP_RINT
 
 /* Convert ARM rounding mode to softfloat */
 const FloatRoundMode arm_rmode_to_sf_map[] = {

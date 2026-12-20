@@ -484,8 +484,24 @@ static bool do_mov_z(DisasContext *s, int rd, int rn)
 {
     if (sve_access_check(s)) {
         unsigned vsz = vec_full_reg_size(s);
-        tcg_gen_gvec_mov(MO_8, vec_full_reg_offset(s, rd),
-                         vec_full_reg_offset(s, rn), vsz, vsz);
+        unsigned d = vec_full_reg_offset(s, rd);
+        unsigned n = vec_full_reg_offset(s, rn);
+
+        /* Reuse a single vector temporary for the entire copy. */
+        if (rd != rn && vsz <= 64 &&
+            tcg_op_supported(INDEX_op_ld_vec, TCG_TYPE_V128, 0)) {
+            bool wide = !(vsz % 32) &&
+                        tcg_op_supported(INDEX_op_ld_vec, TCG_TYPE_V256, 0);
+            TCGType type = wide ? TCG_TYPE_V256 : TCG_TYPE_V128;
+            TCGv_vec t = tcg_temp_new_vec(type);
+
+            for (unsigned i = 0; i < vsz; i += wide ? 32 : 16) {
+                tcg_gen_ld_vec(t, tcg_env, n + i);
+                tcg_gen_st_vec(t, tcg_env, d + i);
+            }
+        } else {
+            tcg_gen_gvec_mov(MO_8, d, n, vsz, vsz);
+        }
     }
     return true;
 }
@@ -530,13 +546,37 @@ static void do_pred_flags(TCGv_i32 t)
     tcg_gen_movi_i32(cpu_VF, 0);
 }
 
-/* Subroutines computing the ARM PredTest psuedofunction.  */
-static void do_predtest1(TCGv_i64 d, TCGv_i64 g)
+/* Subroutines computing the ARM PredTest pseudofunction. */
+static void do_predtest1(DisasContext *s, TCGv_i64 d, TCGv_i64 g)
 {
-    TCGv_i32 t = tcg_temp_new_i32();
+    TCGv_i64 t = tcg_temp_new_i64();
 
-    gen_helper_sve_predtest1(t, d, g);
-    do_pred_flags(t);
+    if (d == g) {
+        tcg_gen_negsetcond_i64(TCG_COND_NE, t, g, tcg_constant_i64(0));
+        tcg_gen_extrl_i64_i32(cpu_NF, t);
+        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
+        tcg_gen_addi_i32(cpu_CF, cpu_NF, 1);
+    } else {
+        TCGv_i64 active = tcg_temp_new_i64();
+
+        tcg_gen_and_i64(active, d, g);
+        tcg_gen_neg_i64(t, g);
+        /* -G isolates the first set bit when intersected with G. */
+        tcg_gen_negsetcond_i64(TCG_COND_TSTNE, t, active, t);
+        tcg_gen_extrl_i64_i32(cpu_NF, t);
+        if (pred_full_reg_size(s) <= 4) {
+            tcg_gen_extrl_i64_i32(cpu_ZF, active);
+        } else {
+            tcg_gen_setcondi_i64(TCG_COND_NE, t, active, 0);
+            tcg_gen_extrl_i64_i32(cpu_ZF, t);
+        }
+        /* A subset of G contains its top bit iff it exceeds G / 2.
+         * This also gives C = 1 for an empty governing predicate. */
+        tcg_gen_shri_i64(t, g, 1);
+        tcg_gen_setcond_i64(TCG_COND_LEU, t, active, t);
+        tcg_gen_extrl_i64_i32(cpu_CF, t);
+    }
+    tcg_gen_movi_i32(cpu_VF, 0);
 }
 
 static void do_predtest(DisasContext *s, int dofs, int gofs, int words)
@@ -721,6 +761,9 @@ static bool do_sel_z(DisasContext *s, int rd, int rn, int rm, int pg, int esz)
         gen_helper_sve_sel_zpzz_b, gen_helper_sve_sel_zpzz_h,
         gen_helper_sve_sel_zpzz_s, gen_helper_sve_sel_zpzz_d
     };
+    if (rn == rm) {
+        return do_mov_z(s, rd, rn);
+    }
     return gen_gvec_ool_zzzp(s, fns[esz], rd, rn, rm, pg, 0);
 }
 
@@ -1329,7 +1372,7 @@ static bool do_pppp_flags(DisasContext *s, arg_rprr_s *a,
         gvec_op->fni8(pd, pn, pm, pg);
         tcg_gen_st_i64(pd, tcg_env, dofs);
 
-        do_predtest1(pd, pg);
+        do_predtest1(s, pd, pg);
     } else {
         /* The operation and flags generation is large.  The computation
          * of the flags depends on the original contents of the guarding
@@ -1595,11 +1638,14 @@ static bool trans_PTEST(DisasContext *s, arg_PTEST *a)
 
         if (words == 1) {
             TCGv_i64 pn = tcg_temp_new_i64();
-            TCGv_i64 pg = tcg_temp_new_i64();
+            TCGv_i64 pg = pn;
 
             tcg_gen_ld_i64(pn, tcg_env, nofs);
-            tcg_gen_ld_i64(pg, tcg_env, gofs);
-            do_predtest1(pn, pg);
+            if (nofs != gofs) {
+                pg = tcg_temp_new_i64();
+                tcg_gen_ld_i64(pg, tcg_env, gofs);
+            }
+            do_predtest1(s, pn, pg);
         } else {
             do_predtest(s, nofs, gofs, words);
         }
@@ -1676,10 +1722,8 @@ static bool do_predset(DisasContext *s, int esz, int rd, int pat, bool setflag)
         }
     }
 
-    t = tcg_temp_new_i64();
     if (fullsz <= 64) {
-        tcg_gen_movi_i64(t, lastword);
-        tcg_gen_st_i64(t, tcg_env, ofs);
+        tcg_gen_st_i64(tcg_constant_i64(lastword), tcg_env, ofs);
         goto done;
     }
 
@@ -1696,6 +1740,7 @@ static bool do_predset(DisasContext *s, int esz, int rd, int pat, bool setflag)
     setsz /= 8;
     fullsz /= 8;
 
+    t = tcg_temp_new_i64();
     tcg_gen_movi_i64(t, word);
     for (i = 0; i < QEMU_ALIGN_DOWN(setsz, 8); i += 8) {
         tcg_gen_st_i64(t, tcg_env, ofs + i);
@@ -2190,6 +2235,24 @@ static bool do_EXT(DisasContext *s, int rd, int rn, int rm, int imm)
     unsigned n = vec_full_reg_offset(s, rn);
     unsigned m = vec_full_reg_offset(s, rm);
 
+    if (n_ofs == 0) {
+        tcg_gen_gvec_mov(0, d, n, vsz, vsz);
+        return true;
+    }
+    if (n_ofs == 8 && vsz <= 32) {
+        /* Save the wrapped lane before an in-place shift of either input. */
+        TCGv_i64 wrap = tcg_temp_new_i64();
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        tcg_gen_ld_i64(wrap, tcg_env, m);
+        for (unsigned i = 0; i < n_siz; i += 8) {
+            tcg_gen_ld_i64(t, tcg_env, n + i + 8);
+            tcg_gen_st_i64(t, tcg_env, d + i);
+        }
+        tcg_gen_st_i64(wrap, tcg_env, d + n_siz);
+        return true;
+    }
+
     /* Use host vector move insns if we have appropriate sizes
      * and no unfortunate overlap.
      */
@@ -2198,9 +2261,7 @@ static bool do_EXT(DisasContext *s, int rd, int rn, int rm, int imm)
         && n_siz == size_for_gvec(n_siz)
         && (d != n || n_siz <= n_ofs)) {
         tcg_gen_gvec_mov(0, d, n + n_ofs, n_siz, n_siz);
-        if (n_ofs != 0) {
-            tcg_gen_gvec_mov(0, d + n_siz, m, n_ofs, n_ofs);
-        }
+        tcg_gen_gvec_mov(0, d + n_siz, m, n_ofs, n_ofs);
     } else {
         tcg_gen_gvec_3_ool(d, n, m, vsz, vsz, n_ofs, gen_helper_sve_ext);
     }
@@ -2665,10 +2726,36 @@ static gen_helper_gvec_3 * const trn_fns[4] = {
     gen_helper_sve_trn_s, gen_helper_sve_trn_d,
 };
 
-TRANS_FEAT(TRN1_z, aa64_sve, gen_gvec_ool_arg_zzz,
-           trn_fns[a->esz], a, 0)
-TRANS_FEAT(TRN2_z, aa64_sve, gen_gvec_ool_arg_zzz,
-           trn_fns[a->esz], a, 1 << a->esz)
+static bool do_trn_z(DisasContext *s, arg_rrr_esz *a, bool odd)
+{
+    unsigned vsz = vec_full_reg_size(s);
+
+    if (a->esz == MO_64 && vsz <= 32 &&
+        (a->rn == a->rm || a->rd == (odd ? a->rm : a->rn))) {
+        if (sve_access_check(s)) {
+            unsigned d = vec_full_reg_offset(s, a->rd);
+            unsigned n = vec_full_reg_offset(s, a->rn);
+            unsigned m = vec_full_reg_offset(s, a->rm);
+
+            for (unsigned i = 0; i < vsz; i += 16) {
+                if (n == m) {
+                    tcg_gen_gvec_dup_mem(MO_64, d + i, n + i + odd * 8, 16, 16);
+                } else {
+                    /* One lane of every pair is already in place. */
+                    TCGv_i64 t = tcg_temp_new_i64();
+
+                    tcg_gen_ld_i64(t, tcg_env, i + (odd ? n + 8 : m));
+                    tcg_gen_st_i64(t, tcg_env, i + (odd ? d : d + 8));
+                }
+            }
+        }
+        return true;
+    }
+    return gen_gvec_ool_arg_zzz(s, trn_fns[a->esz], a, odd << a->esz);
+}
+
+TRANS_FEAT(TRN1_z, aa64_sve, do_trn_z, a, false)
+TRANS_FEAT(TRN2_z, aa64_sve, do_trn_z, a, true)
 
 TRANS_FEAT_NONSTREAMING(TRN1_q, aa64_sve_f64mm, do_interleave_q,
                         gen_helper_sve2_trn_q, a, 0)
@@ -3417,17 +3504,17 @@ static bool do_WHILE(DisasContext *s, arg_while *a,
         return true;
     }
 
-    op0 = read_cpu_reg(s, a->rn, 1);
-    op1 = read_cpu_reg(s, a->rm, 1);
-
-    if (!a->sf) {
-        if (a->u) {
-            tcg_gen_ext32u_i64(op0, op0);
-            tcg_gen_ext32u_i64(op1, op1);
-        } else {
-            tcg_gen_ext32s_i64(op0, op0);
-            tcg_gen_ext32s_i64(op1, op1);
-        }
+    if (a->sf) {
+        op0 = cpu_reg(s, a->rn);
+        op1 = cpu_reg(s, a->rm);
+    } else if (a->u) {
+        op0 = read_cpu_reg(s, a->rn, false);
+        op1 = read_cpu_reg(s, a->rm, false);
+    } else {
+        op0 = tcg_temp_new_i64();
+        op1 = tcg_temp_new_i64();
+        tcg_gen_ext32s_i64(op0, cpu_reg(s, a->rn));
+        tcg_gen_ext32s_i64(op1, cpu_reg(s, a->rm));
     }
 
     /* For the helper, compress the different conditions into a computation
@@ -3481,9 +3568,32 @@ static bool do_WHILE(DisasContext *s, arg_while *a,
     tcg_gen_movi_i64(t1, 0);
     tcg_gen_movcond_i64(cond, t0, op0, op1, t0, t1);
 
-    /* Since we're bounded, pass as a 32-bit type.  */
+    /* The bounded count fits in 32 bits. */
     t2 = tcg_temp_new_i32();
     tcg_gen_extrl_i64_i32(t2, t0);
+
+    if (lt && scale == 0 && vsz <= 64) {
+        /* N follows the first active bit, C is clear for a full vector. */
+        tcg_gen_neg_i32(cpu_NF, t2);
+        tcg_gen_mov_i32(cpu_ZF, t2);
+        tcg_gen_setcondi_i32(TCG_COND_LTU, cpu_CF, t2, vsz >> a->esz);
+        tcg_gen_movi_i32(cpu_VF, 0);
+
+        tcg_gen_shli_i64(t0, t0, a->esz);
+        if (vsz == 64) {
+            /* Use C as the seed. For a full word, (0 << 0) - 1
+             * gives all ones without an out-of-range shift. */
+            tcg_gen_andi_i64(t0, t0, 63);
+            tcg_gen_extu_i32_i64(t1, cpu_CF);
+            tcg_gen_shl_i64(t1, t1, t0);
+        } else {
+            tcg_gen_shl_i64(t1, tcg_constant_i64(1), t0);
+        }
+        tcg_gen_subi_i64(t1, t1, 1);
+        tcg_gen_andi_i64(t1, t1, pred_esz_masks[a->esz]);
+        tcg_gen_st_i64(t1, tcg_env, pred_full_reg_offset(s, a->rd));
+        return true;
+    }
 
     desc = REG_FIELD_DP32(desc, PREDDESC, OPRSZ, vsz / 8);
     desc = REG_FIELD_DP32(desc, PREDDESC, ESZ, a->esz);

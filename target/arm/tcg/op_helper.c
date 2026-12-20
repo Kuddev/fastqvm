@@ -372,7 +372,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
 {
     CPUState *cs = env_cpu(env);
     uint32_t excp;
-    int target_el = check_wfx_trap(env, false, &excp);
+    int target_el;
 
     if (cpu_has_work(cs)) {
         /* Don't bother to go into our "low power state" if
@@ -381,6 +381,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
         return;
     }
 
+    target_el = check_wfx_trap(env, false, &excp);
     if (target_el) {
         if (env->aarch64) {
             env->pc -= insn_len;
@@ -402,7 +403,7 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
     ARMCPU *cpu = env_archcpu(env);
     CPUState *cs = env_cpu(env);
     uint32_t excp;
-    int target_el = check_wfx_trap(env, false, &excp);
+    int target_el;
     /* The WFIT should time out when CNTVCT_EL0 >= the specified value. */
     uint64_t cntval = gt_get_countervalue(env);
     /*
@@ -423,6 +424,7 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
         return;
     }
 
+    target_el = check_wfx_trap(env, false, &excp);
     if (target_el) {
         env->pc -= 4;
         raise_exception(env, excp, syn_wfx(1, 0xe, 0, false), target_el);
@@ -507,8 +509,6 @@ uint32_t HELPER(cpsr_read)(CPUARMState *env)
 void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
 {
     cpsr_write(env, val, mask, CPSRWriteByInstr);
-    /* TODO: Not all cpsr bits are relevant to hflags.  */
-    arm_rebuild_hflags(env);
 }
 
 /* Write the CPSR for a 32-bit exception return */
@@ -529,7 +529,6 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
      * state. Do the masking now.
      */
     env->regs[15] &= (env->thumb ? ~1 : ~3);
-    arm_rebuild_hflags(env);
 
     bql_lock();
     arm_call_el_change_hook(env_archcpu(env));

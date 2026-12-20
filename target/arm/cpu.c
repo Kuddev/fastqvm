@@ -247,6 +247,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
+#ifdef ARM_PTW_FAST
+    if (cpu->ptw_cache) {
+        arm_ptw_drop_ram(cpu->ptw_cache);
+        cpu->ptw_cache->va_param_valid = 0;
+    }
+#endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     for (ARMCPRegTable_it(it, cpu->cp_regs); !ARMCPRegTable_end_p(it); ARMCPRegTable_next(it)) {
@@ -1421,6 +1427,12 @@ static void arm_cpu_finalizefn(Object *obj)
     ARMCPU *cpu = ARM_CPU(obj);
     ARMELChangeHook *hook, *next;
 
+#ifdef ARM_PTW_FAST
+    if (cpu->ptw_cache) {
+        arm_ptw_drop_ram(cpu->ptw_cache);
+        g_free(cpu->ptw_cache);
+    }
+#endif
     ARMCPRegTable_clear(cpu->cp_regs);
 
     QLIST_FOREACH_SAFE(hook, &cpu->pre_el_change_hooks, node, next) {
@@ -1991,6 +2003,16 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     if (tcg_enabled() && cpu_isar_feature(aa64_rme, cpu)) {
         arm_register_el_change_hook(cpu, &gt_rme_post_el_change, 0);
     }
+
+#ifdef ARM_PTW_FAST
+    if (tcg_enabled() && !arm_feature(env, ARM_FEATURE_M)) {
+        const char *fast = getenv("FASTQVM_PTW_FAST");
+
+        if (!fast || strcmp(fast, "0") != 0) {
+            cpu->ptw_cache = g_new0(ARMPTWCache, 1);
+        }
+    }
+#endif
 
     register_cp_regs_for_features(cpu);
     arm_cpu_register_gdb_regs_for_features(cpu);

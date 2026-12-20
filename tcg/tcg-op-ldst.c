@@ -42,38 +42,27 @@ static void check_max_alignment(unsigned a_bits)
     tcg_debug_assert(a_bits + 5 <= TARGET_PAGE_BITS);
 }
 
-static MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
+static inline MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
 {
-    unsigned a_bits = memop_alignment_bits(op);
+    unsigned size = op & MO_SIZE;
+    unsigned reg_size = is64 ? MO_64 : MO_32;
 
-    check_max_alignment(a_bits);
-
-    /* Prefer MO_ALIGN+MO_XX over MO_ALIGN_XX+MO_XX */
-    if (a_bits == (op & MO_SIZE)) {
-        op = (op & ~MO_AMASK) | MO_ALIGN;
-    }
-
-    switch (op & MO_SIZE) {
-    case MO_8:
-        op &= ~MO_BSWAP;
-        break;
-    case MO_16:
-        break;
-    case MO_32:
-        if (!is64) {
-            op &= ~MO_SIGN;
-        }
-        break;
-    case MO_64:
-        if (is64) {
-            op &= ~MO_SIGN;
-            break;
-        }
-        /* fall through */
-    default:
+    check_max_alignment(memop_alignment_bits(op));
+    if (unlikely(size > reg_size)) {
         assert_not_reached();
     }
-    if (st) {
+
+    /*
+     * Explicit alignment encodes log2(bytes), just like MO_SIZE.
+     * MO_ALIGN is already canonical.  For bytes MO_UNALN also matches.
+     */
+    if ((op & MO_AMASK) == (size << MO_ASHIFT)) {
+        op = (op & ~MO_AMASK) | MO_ALIGN;
+    }
+    if (size == MO_8) {
+        op &= ~MO_BSWAP;
+    }
+    if (st || size == reg_size) {
         op &= ~MO_SIGN;
     }
 

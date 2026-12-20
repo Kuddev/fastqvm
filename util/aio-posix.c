@@ -594,7 +594,9 @@ static bool try_poll_mode(AioContext *ctx, AioHandlerList *ready_list,
     AioHandler *node;
     int64_t max_ns;
 
-    if (QLIST_EMPTY_RCU(&ctx->poll_aio_handlers)) {
+    /* A zero timeout caps every handler's polling budget at zero. */
+    if (!*timeout || !ctx->poll_max_ns ||
+        QLIST_EMPTY_RCU(&ctx->poll_aio_handlers)) {
         return false;
     }
 
@@ -738,8 +740,8 @@ bool aio_poll(AioContext *ctx, bool blocking)
 
     aio_notify_accept(ctx);
 
-    /* Calculate blocked time for adaptive polling */
-    if (ctx->poll_max_ns) {
+    /* Only ready handlers can use the sample to adjust their poll time. */
+    if (ctx->poll_max_ns && !QLIST_EMPTY(&ready_list)) {
         block_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
     }
 

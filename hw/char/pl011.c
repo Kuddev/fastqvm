@@ -137,7 +137,9 @@ static void pl011_update(PL011State *s)
     flags = s->int_level & s->int_enabled;
     trace_pl011_irq_state(flags != 0);
     for (i = 0; i < ARRAY_SIZE(s->irq); i++) {
-        qemu_set_irq(s->irq[i], (flags & irqmask[i]) != 0);
+        if (qemu_irq_is_connected(s->irq[i])) {
+            qemu_set_irq(s->irq[i], (flags & irqmask[i]) != 0);
+        }
     }
 }
 
@@ -275,15 +277,18 @@ static uint64_t pl011_read(void *opaque, hwaddr offset,
     PL011State *s = (PL011State *)opaque;
     uint64_t r;
 
+    if (likely((offset >> 2) == 6)) { /* UARTFR */
+        r = s->flags;
+        trace_pl011_read(offset, r, pl011_regname(0x18));
+        return r;
+    }
+
     switch (offset >> 2) {
     case 0: /* UARTDR */
         r = pl011_read_rxdata(s);
         break;
     case 1: /* UARTRSR */
         r = s->rsr;
-        break;
-    case 6: /* UARTFR */
-        r = s->flags;
         break;
     case 8: /* UARTILPR */
         r = s->ilpr;
@@ -414,15 +419,16 @@ static void pl011_write(void *opaque, hwaddr offset,
                         uint64_t value, unsigned size)
 {
     PL011State *s = (PL011State *)opaque;
-    unsigned char ch;
+
+    if (likely((offset >> 2) == 0)) { /* UARTDR */
+        trace_pl011_write(offset, value, pl011_regname(0));
+        pl011_write_txdata(s, value);
+        return;
+    }
 
     trace_pl011_write(offset, value, pl011_regname(offset));
 
     switch (offset >> 2) {
-    case 0: /* UARTDR */
-        ch = value;
-        pl011_write_txdata(s, ch);
-        break;
     case 1: /* UARTRSR/UARTECR */
         s->rsr = 0;
         break;

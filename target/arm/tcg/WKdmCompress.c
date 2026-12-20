@@ -1,290 +1,254 @@
 #include "WKdm_internal.h"
 
-/*
- * WK_pack_2bits()
- * Pack some multiple of four words holding two-bit tags (in the low
- * two bits of each byte) into an integral number of words, i.e.,
- * one fourth as many.
- * NOTE: Pad the input out with zeroes to a multiple of four words!
- */
-static WK_word *WK_pack_2bits(WK_word *source_buf, WK_word *source_end,
-                              WK_word *dest_buf)
+#ifdef WK_SSE2
+/* Merge pairs of lanes from two vectors into one, preserving byte order. */
+static inline __m128i wk_merge(__m128i a, __m128i b, int shift)
 {
-    register WK_word *src_next = source_buf;
-    WK_word *dest_next = dest_buf;
+    __m128 x = _mm_castsi128_ps(a);
+    __m128 y = _mm_castsi128_ps(b);
+    __m128i even = _mm_castps_si128(_mm_shuffle_ps(x, y, 0x88));
+    __m128i odd = _mm_castps_si128(_mm_shuffle_ps(x, y, 0xdd));
 
-    while (src_next < source_end) {
-        register WK_word temp = src_next[0];
-        temp |= (src_next[1] << 2);
-        temp |= (src_next[2] << 4);
-        temp |= (src_next[3] << 6);
+    return _mm_or_si128(even, _mm_slli_epi32(odd, shift));
+}
+#endif
 
-        dest_next[0] = temp;
-        dest_next++;
-        src_next += 4;
+/* All supported page sizes have a multiple of 64 tags. */
+static void WK_pack_2bits(const uint32_t *src, WK_word *dst, unsigned words)
+{
+    for (unsigned i = 0; i < words; i += 4, src += 16) {
+#ifdef WK_NEON
+        uint32x4x4_t v = vld4q_u32(src);
+        uint32x4_t a = vorrq_u32(v.val[0], vshlq_n_u32(v.val[1], 2));
+        uint32x4_t b = vorrq_u32(v.val[2], vshlq_n_u32(v.val[3], 2));
+
+        vst1q_u32(dst + i, vorrq_u32(a, vshlq_n_u32(b, 4)));
+#elif defined(WK_SSE2)
+        const __m128i *v = (const __m128i *)src;
+        __m128i a = wk_merge(v[0], v[1], 2);
+        __m128i b = wk_merge(v[2], v[3], 2);
+
+        _mm_storeu_si128((__m128i *)(dst + i), wk_merge(a, b, 4));
+#else
+        for (unsigned j = 0; j < 4; j++) {
+            const uint32_t *s = src + j * 4;
+            dst[i + j] = s[0] | (s[1] << 2) | (s[2] << 4) | (s[3] << 6);
+        }
+#endif
     }
-
-    return dest_next;
 }
 
-/*
- * WK_pack_4bits()
- * Pack an even number of words holding 4-bit patterns in the low bits
- * of each byte into half as many words.
- * note: pad out the input with zeroes to an even number of words!
- */
-
-static WK_word *WK_pack_4bits(WK_word *source_buf, WK_word *source_end,
-                              WK_word *dest_buf)
+static void WK_pack_4bits(const uint32_t *src, WK_word *dst, unsigned words)
 {
-    register WK_word *src_next = source_buf;
-    WK_word *dest_next = dest_buf;
+#if defined(WK_NEON) || defined(WK_SSE2)
+    for (; words >= 4; words -= 4, dst += 4, src += 8) {
+#ifdef WK_NEON
+        uint32x4x2_t v = vld2q_u32(src);
 
-    /* this loop should probably be unrolled */
-    while (src_next < source_end) {
-        register WK_word temp = src_next[0];
-        temp |= (src_next[1] << 4);
+        vst1q_u32(dst, vorrq_u32(v.val[0], vshlq_n_u32(v.val[1], 4)));
+#else
+        const __m128i *v = (const __m128i *)src;
 
-        dest_next[0] = temp;
-        dest_next++;
-        src_next += 2;
+        _mm_storeu_si128((__m128i *)dst, wk_merge(v[0], v[1], 4));
+#endif
     }
-
-    return dest_next;
+#endif
+    for (; words; words--, src += 2) {
+        *dst++ = src[0] | (src[1] << 4);
+    }
 }
 
-/*
- * WK_pack_3_tenbits()
- * Pack a sequence of three ten bit items into one word.
- * note: pad out the input with zeroes to an even number of words!
- */
-static WK_word *WK_pack_3_tenbits(WK_word *source_buf, WK_word *source_end,
-                                  WK_word *dest_buf)
+static void WK_pack_3_tenbits(const uint16_t *src, WK_word *dst, unsigned words)
 {
-    register WK_word *src_next = source_buf;
-    WK_word *dest_next = dest_buf;
+    for (; words >= 4; words -= 4, dst += 4, src += 12) {
+#ifdef WK_NEON
+        uint16x4x3_t v = vld3_u16(src);
+        uint32x4_t a = vorrq_u32(vmovl_u16(v.val[0]), vshll_n_u16(v.val[1], 10));
 
-    /* this loop should probably be unrolled */
-    while (src_next < source_end) {
-        register WK_word temp = src_next[0];
-        temp |= (src_next[1] << 10);
-        temp |= (src_next[2] << 20);
-
-        dest_next[0] = temp;
-        dest_next++;
-        src_next += 3;
+        vst1q_u32(dst, vorrq_u32(a, vshlq_n_u32(vmovl_u16(v.val[2]), 20)));
+#else
+        for (unsigned j = 0; j < 4; j++) {
+            const uint16_t *s = src + j * 3;
+            dst[j] = s[0] | (s[1] << 10) | (s[2] << 20);
+        }
+#endif
     }
-
-    return dest_next;
+    for (; words; words--, src += 3) {
+        *dst++ = src[0] | (src[1] << 10) | (src[2] << 20);
+    }
 }
 
-unsigned int WKdm_compress(WK_word *src_buf, WK_word *dest_buf, int byte_budget)
+/* One bit for each nonzero word, in input order. */
+static inline unsigned wk_nonzero_mask(const WK_word *src)
 {
-    unsigned num_input_words = TARGET_PAGE_SIZE / BYTES_PER_WORD;
-    DictionaryElement dictionary[DICTIONARY_SIZE];
+#ifdef WK_NEON
+    static const uint16_t bits[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    uint32x4_t a = vceqzq_u32(vld1q_u32(src));
+    uint32x4_t b = vceqzq_u32(vld1q_u32(src + 4));
+    uint16x8_t zero = vmovn_high_u32(vmovn_u32(a), b);
+
+    return vaddvq_u16(vbicq_u16(vld1q_u16(bits), zero));
+#elif defined(__AVX2__)
+    __m256i v = _mm256_loadu_si256((const __m256i *)src);
+    __m256i z = _mm256_cmpeq_epi32(v, _mm256_setzero_si256());
+
+    return _mm256_movemask_ps(_mm256_castsi256_ps(z)) ^ 0xff;
+#elif defined(WK_SSE2)
+    __m128i a = _mm_loadu_si128((const __m128i *)src);
+    __m128i b = _mm_loadu_si128((const __m128i *)(src + 4));
+    __m128i z = _mm_setzero_si128();
+    unsigned lo = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a, z)));
+    unsigned hi = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(b, z)));
+
+    return (lo | (hi << 4)) ^ 0xff;
+#else
+    unsigned mask = 0;
+
+    for (unsigned i = 0; i < 8; i++) {
+        mask |= (src[i] != 0) << i;
+    }
+    return mask;
+#endif
+}
+
+static void wk_write_mzv(const WK_word *src, WK_word *dst, unsigned n,
+                         unsigned size)
+{
+    uint8_t *out = (uint8_t *)dst;
+    unsigned pos = 8;
 
     /*
-     * arrays that hold output data in intermediate form during modeling
-     * and whose contents are packed into the actual output after modeling
+     * Preserve the original pre-increment and overlapping stores. Bytes
+     * 4..7 stay untouched. Clip the final store if the two bytes beyond
+     * the reported length would cross the end of the output buffer.
      */
+    dst[0] = MZV_MAGIC;
+    for (unsigned i = 0; i < n; i += 8) {
+        unsigned mask = wk_nonzero_mask(src + i);
 
-    /*
-     * sizes of these arrays should be increased if you want to compress
-     * pages larger than 16KB
-     */
-    WK_word tempTagsArray[4096]; /* tags for everything          */
-    WK_word tempQPosArray[4096]; /* queue positions for matches  */
-    WK_word tempLowBitsArray[4096]; /* low bits for partial matches */
+        while (mask) {
+            unsigned j = i + __builtin_ctz(mask);
+            uint16_t offset = j * 4;
 
-    /*
-     * boundary_tmp will be used for keeping track of what's where in
-     * the compressed page during packing
-     */
-    WK_word *boundary_tmp;
+            memcpy(out + pos, src + j, MIN(size - pos, 4u));
+            memcpy(out + pos, &offset, 2);
+            pos += 6;
+            mask &= mask - 1;
+        }
+    }
+}
 
-    /*
-     * Fill pointers for filling intermediate arrays (of queue positions
-     * and low bits) during encoding.
-     * Full words go straight to the destination buffer area reserved
-     * for them.  (Right after where the tags go.)
-     */
-    WK_word *next_full_patt;
-    WK_word *start_next_full_patt;
-    char *next_tag = (char *)tempTagsArray;
-    char *next_qp = (char *)tempQPosArray;
-    char *start_next_qp = next_qp;
-    WK_word *next_low_bits = tempLowBitsArray;
-    WK_word *start_next_low_bits = next_low_bits;
+unsigned int WKdm_compress(void *src, void *dest, unsigned int size)
+{
+    const WK_word *src_buf = src;
+    WK_word *dest_buf = dest;
+    unsigned remaining;
+    unsigned n = PAGE_SIZE_IN_WORDS;
+    unsigned header = HEADER_SIZE_IN_WORDS + n / 16;
+    WK_word dictionary[DICTIONARY_SIZE] = { [0 ... DICTIONARY_SIZE - 1] = 1 };
+    WKdmScratch tmp QEMU_UNINITIALIZED;
+    uint8_t *tags = (uint8_t *)tmp.tags;
+    uint8_t *qp = (uint8_t *)tmp.qpos;
+    unsigned hits = 0, partial = 0, miss = 0;
+    unsigned qp_words, low_words, sparse_size, normal_size;
+    WK_word *full;
 
-    WK_word *next_input_word = src_buf;
-    WK_word *end_of_input = src_buf + num_input_words;
-    int header_size = (TAGS_AREA_OFFSET + TAGS_AREA_SIZE) * BYTES_PER_WORD;
-    byte_budget -= header_size;
-    if (byte_budget <= 0) {
+    if (size > INT_MAX || size <= header * 4) {
         return -1;
     }
+    remaining = size - header * 4;
+    full = dest_buf + header;
 
-    PRELOAD_DICTIONARY;
+    /* A page of ones matches the preloaded dictionary without a miss. */
+    if (src_buf[0] == src_buf[1] &&
+        !memcmp(src_buf, src_buf + 1, (n - 1) * sizeof(WK_word))) {
+        if (src_buf[0] == 1) {
+            if (n / 2 > remaining) {
+                return -1;
+            }
+            dest_buf[0] = header;
+            dest_buf[1] = dest_buf[2] = header + n / 8;
+            memset(dest_buf + HEADER_SIZE_IN_WORDS, 0xff, n / 4);
+            memset(full, 0, n / 2);
+            return dest_buf[2] * 4;
+        }
+        if (src_buf[0] > LOW_BITS_MASK) {
+            if (remaining < 4) {
+                return -1;
+            }
+            full[0] = src_buf[0];
+        }
+        return SV_RETURN;
+    }
 
-    next_full_patt = dest_buf + TAGS_AREA_OFFSET + (num_input_words / 16);
-    start_next_full_patt = next_full_patt;
+    for (unsigned i = 0; i < n; ) {
+        WK_word word = src_buf[i];
+        unsigned slot;
+        WK_word diff;
 
-    while (next_input_word < end_of_input) {
-        WK_word *dict_location;
-        WK_word dict_word;
-        WK_word input_word = *next_input_word;
-
-        /*
-         * compute hash value, which is a byte offset into the dictionary,
-         * and add it to the base address of the dictionary. Cast back and
-         * forth to/from char * so no shifts are needed
-         */
-        dict_location =
-            (WK_word *)((void *)(((char *)dictionary) +
-                                 HASH_TO_DICT_BYTE_OFFSET(input_word)));
-
-        dict_word = *dict_location;
-
-        if (input_word == dict_word) {
-            RECORD_EXACT(dict_location - dictionary);
-        } else if (input_word == 0) {
-            RECORD_ZERO;
-        } else {
-            WK_word input_high_bits = HIGH_BITS(input_word);
-            if (input_high_bits == HIGH_BITS(dict_word)) {
-                RECORD_PARTIAL(dict_location - dictionary,
-                               LOW_BITS(input_word));
-                *dict_location = input_word;
+        /* Slots start at one and only nonzero words ever replace them. */
+        if (word == 0) {
+            if (i + 8 <= n && !wk_nonzero_mask(src_buf + i)) {
+                memset(tags + i, ZERO_TAG, 8);
+                i += 8;
             } else {
-                byte_budget -= 4;
-                if (byte_budget < 0) {
-                    return -1;
-                }
-                RECORD_MISS(input_word);
-                *dict_location = input_word;
+                tags[i++] = ZERO_TAG;
             }
+            continue;
         }
-        next_input_word++;
+
+        slot = wk_slot(word);
+        diff = dictionary[slot] ^ word;
+        if (diff == 0) {
+            qp[hits++] = slot;
+            tags[i++] = EXACT_TAG;
+        } else if (diff > LOW_BITS_MASK) {
+            if (remaining < 4) {
+                return -1;
+            }
+            remaining -= 4;
+            full[miss++] = word;
+            dictionary[slot] = word;
+            tags[i++] = MISS_TAG;
+        } else {
+            qp[hits++] = slot;
+            tmp.low[partial++] = word & LOW_BITS_MASK;
+            dictionary[slot] = word;
+            tags[i++] = PARTIAL_TAG;
+        }
     }
 
-    if (byte_budget < 0) {
+    if ((miss == 0 && hits == 0) ||
+        (partial == 0 && hits == n - 1 && miss == 1 &&
+         (tmp.tags[0] & 0xff) == MISS_TAG) ||
+        (partial == 1 && hits == n && (tmp.tags[0] & 0xff) == PARTIAL_TAG)) {
+        return SV_RETURN;
+    }
+
+    /* The format selection uses estimates, not the padded sizes below. */
+    sparse_size = (miss + hits) * 6 + 4;
+    normal_size = 2 * partial / 3 + miss * 4 + hits / 2 + header * 4;
+    if (sparse_size < normal_size) {
+        if (sparse_size > size) {
+            return -1;
+        }
+        wk_write_mzv(src_buf, dest_buf, n, size);
+        return sparse_size;
+    }
+
+    qp_words = (hits + 7) / 8;
+    low_words = (partial + 2) / 3;
+    if ((qp_words + low_words) * 4 > remaining) {
         return -1;
     }
+    memset(qp + hits, 0, qp_words * 8 - hits);
+    memset(tmp.low + partial, 0, (low_words * 3 - partial) * sizeof(uint16_t));
 
-    int miss = next_full_patt - start_next_full_patt;
-    int hits = next_qp - start_next_qp;
-    int partial = next_low_bits - start_next_low_bits;
-
-    if (miss == 0 && hits == 0) {
-        /* zero value page */
-        return SV_RETURN;
-    }
-
-    if (partial == 0 && hits == (PAGE_SIZE_IN_WORDS - 1) && miss == 1 &&
-        (tempTagsArray[0] & 0xff) == 2) {
-        /* same value page */
-        return SV_RETURN;
-    }
-
-    if (partial == 1 && hits == PAGE_SIZE_IN_WORDS &&
-        (tempTagsArray[0] & 0xff) == 1) {
-        /* same value page */
-        return SV_RETURN;
-    }
-    int sparse_csize = (miss + hits) * 6 + 4;
-    int normal_csize = 2 * partial / 3 + miss * 4 + hits / 2 + header_size;
-
-    if (sparse_csize < normal_csize) {
-        /* Mostly Zero */
-        *(dest_buf++) = MZV_MAGIC;
-        unsigned short *output = (unsigned short *)dest_buf;
-        next_input_word = (WK_word *)src_buf;
-        while (next_input_word < end_of_input) {
-            WK_word input_word = *next_input_word;
-            if (input_word != 0) {
-                *(uint32_t *)(output += 2) = input_word;
-                *(output++) = (char *)next_input_word - (char *)src_buf;
-            }
-            next_input_word++;
-        }
-        return sparse_csize;
-    }
-
-    /*
-     * Record (into the header) where we stopped writing full words,
-     * which is where we will pack the queue positions.  (Recall
-     * that we wrote the full words directly into the dest buffer
-     * during modeling.
-     */
-
-    SET_QPOS_AREA_START(dest_buf, next_full_patt);
-
-    /*
-     * Pack the tags into the tags area, between the page header
-     * and the full words area.  We don't pad for the packer
-     * because we assume that the page size is a multiple of 16.
-     */
-
-    boundary_tmp = WK_pack_2bits(tempTagsArray, (WK_word *)((void *)next_tag),
-                                 dest_buf + HEADER_SIZE_IN_WORDS);
-
-    /* Pack the queue positions into the area just after
-     * the full words.  We have to round up the source
-     * region to a multiple of two words.
-     */
-
-    {
-        unsigned int num_bytes_to_pack =
-            (unsigned int)(next_qp - (char *)tempQPosArray);
-        /* ceil((double) num_bytes_to_pack / 8) */
-        unsigned int num_packed_words = (num_bytes_to_pack + 7) >> 3;
-        unsigned int num_source_words = num_packed_words * 2;
-        WK_word *endQPosArray = tempQPosArray + num_source_words;
-
-        /* Pad out the array with zeros to avoid corrupting real packed values.
-         */
-        for (; /* next_qp is already set as desired */
-             next_qp < (char *)endQPosArray; next_qp++) {
-            *next_qp = 0;
-        }
-
-        boundary_tmp =
-            WK_pack_4bits(tempQPosArray, endQPosArray, next_full_patt);
-        /*
-         * Record (into the header) where we stopped packing queue positions,
-         * which is where we will start packing low bits.
-         */
-        SET_LOW_BITS_AREA_START(dest_buf, boundary_tmp);
-    }
-
-    /*
-     * Pack the low bit patterns into the area just after
-     * the queue positions.  We have to round up the source
-     * region to a multiple of three words.
-     */
-
-    {
-        unsigned int num_tenbits_to_pack =
-            (unsigned int)(next_low_bits - tempLowBitsArray);
-        /* ceil((double) num_tenbits_to_pack / 3) */
-        unsigned int num_packed_words = (num_tenbits_to_pack + 2) / 3;
-        unsigned int num_source_words = num_packed_words * 3;
-        WK_word *endLowBitsArray = tempLowBitsArray + num_source_words;
-
-        /* Pad out the array with zeros to avoid corrupting real packed values.
-         */
-
-        for (; /* next_low_bits is already set as desired */
-             next_low_bits < endLowBitsArray; next_low_bits++) {
-            *next_low_bits = 0;
-        }
-
-        boundary_tmp =
-            WK_pack_3_tenbits(tempLowBitsArray, endLowBitsArray, boundary_tmp);
-
-SET_LOW_BITS_AREA_END
-(dest_buf, boundary_tmp);
-}
-
-return (unsigned int)((char *)boundary_tmp - (char *)dest_buf);
+    dest_buf[0] = header + miss;
+    dest_buf[1] = dest_buf[0] + qp_words;
+    dest_buf[2] = dest_buf[1] + low_words;
+    WK_pack_2bits(tmp.tags, dest_buf + HEADER_SIZE_IN_WORDS, n / 16);
+    WK_pack_4bits(tmp.qpos, dest_buf + dest_buf[0], qp_words);
+    WK_pack_3_tenbits(tmp.low, dest_buf + dest_buf[1], low_words);
+    return dest_buf[2] * 4;
 }

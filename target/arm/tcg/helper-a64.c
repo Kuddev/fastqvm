@@ -37,12 +37,40 @@
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "fpu/softfloat.h"
-#include <zlib.h> /* for crc32 */
 #include "vec_internal.h"
 #include "WKdm.h"
 
-#if defined(__x86_64__) && !defined(__ILP32__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+#if defined(__aarch64__) && defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL)
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#define HAVE_HOST_CRC32C
+#elif defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#define HAVE_HOST_CRC32C
+#include "host/cpuinfo.h"
+#include "qemu/cpuid.h"
+#include <nmmintrin.h>
+#endif
+
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
 #include "sinapis-pixels.c.inc"
+
+void HELPER(sinapis_ldst1_slow)(CPUARMState *env, uint64_t addr, uint32_t oi,
+                                uint32_t rt, uint32_t rpt, uint32_t store)
+{
+    uintptr_t ra = GETPC();
+
+    for (unsigned r = 0; r < rpt; r++) {
+        uint64_t *reg = aa64_vfp_qreg(env, (rt + r) % 32);
+
+        for (unsigned i = 0; i < 2; i++, addr += 8) {
+            if (store) {
+                cpu_stq_mmu(env, addr, reg[i], oi, ra);
+            } else {
+                reg[i] = cpu_ldq_mmu(env, addr, oi, ra);
+            }
+        }
+    }
+}
 #endif
 
 /* C2.4.7 Multiply and divide */
@@ -68,7 +96,12 @@ int64_t HELPER(sdiv64)(int64_t num, int64_t den)
 
 uint64_t HELPER(rbit64)(uint64_t x)
 {
+#if defined(__aarch64__) && !__has_builtin(__builtin_bitreverse64)
+    asm("rbit %0, %1" : "=r"(x) : "r"(x));
+    return x;
+#else
     return revbit64(x);
+#endif
 }
 
 void HELPER(msr_i_spsel)(CPUARMState *env, uint32_t imm)
@@ -140,35 +173,36 @@ static inline uint32_t float_rel_to_flags(int res)
     return flags;
 }
 
-uint64_t HELPER(vfp_cmph_a64)(uint32_t x, uint32_t y, float_status *fp_status)
-{
-    return float_rel_to_flags(float16_compare_quiet(x, y, fp_status));
+/*
+ * For normals and zero the magnitude bits are already ordered. Negate
+ * negative magnitudes to reverse their order and map both zeros to 0.
+ * Softfloat handles unordered inputs and denormal exception flags.
+ */
+#define A64_FCMP(NAME, TYPE, SIZE, CMP)                                 \
+uint64_t HELPER(NAME)(TYPE x, TYPE y, float_status *fpst)               \
+{                                                                       \
+    float##SIZE a = x, b = y;                                           \
+                                                                        \
+    if (likely((float##SIZE##_is_normal(a) || float##SIZE##_is_zero(a)) && \
+               (float##SIZE##_is_normal(b) || float##SIZE##_is_zero(b)))) { \
+        int##SIZE##_t ax = float##SIZE##_abs(a);                        \
+        int##SIZE##_t bx = float##SIZE##_abs(b);                        \
+                                                                        \
+        ax = float##SIZE##_is_neg(a) ? -ax : ax;                        \
+        bx = float##SIZE##_is_neg(b) ? -bx : bx;                        \
+        return ax == bx ? PSTATE_Z | PSTATE_C                           \
+                        : ax < bx ? PSTATE_N : PSTATE_C;                \
+    }                                                                   \
+    return float_rel_to_flags(float##SIZE##_##CMP(a, b, fpst));         \
 }
 
-uint64_t HELPER(vfp_cmpeh_a64)(uint32_t x, uint32_t y, float_status *fp_status)
-{
-    return float_rel_to_flags(float16_compare(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmps_a64)(float32 x, float32 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float32_compare_quiet(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmpes_a64)(float32 x, float32 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float32_compare(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmpd_a64)(float64 x, float64 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float64_compare_quiet(x, y, fp_status));
-}
-
-uint64_t HELPER(vfp_cmped_a64)(float64 x, float64 y, float_status *fp_status)
-{
-    return float_rel_to_flags(float64_compare(x, y, fp_status));
-}
+A64_FCMP(vfp_cmph_a64, uint32_t, 16, compare_quiet)
+A64_FCMP(vfp_cmpeh_a64, uint32_t, 16, compare)
+A64_FCMP(vfp_cmps_a64, float32, 32, compare_quiet)
+A64_FCMP(vfp_cmpes_a64, float32, 32, compare)
+A64_FCMP(vfp_cmpd_a64, float64, 64, compare_quiet)
+A64_FCMP(vfp_cmped_a64, float64, 64, compare)
+#undef A64_FCMP
 
 float32 HELPER(vfp_mulxs)(float32 a, float32 b, float_status *fpst)
 {
@@ -220,46 +254,40 @@ uint64_t HELPER(neon_cgt_f64)(float64 a, float64 b, float_status *fpst)
  * multiply-add-and-halve.
  * The FPCR.AH == 1 versions need to avoid flipping the sign of NaN.
  */
-#define DO_RECPS(NAME, CTYPE, FLOATTYPE, CHSFN)                         \
+#define DO_RECIP_STEP(NAME, CTYPE, FLOATTYPE, CHSFN, SQRT)             \
     CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
     {                                                                   \
-        a = FLOATTYPE ## _squash_input_denormal(a, fpst);               \
-        b = FLOATTYPE ## _squash_input_denormal(b, fpst);               \
-        a = FLOATTYPE ## _ ## CHSFN(a);                                 \
-        if ((FLOATTYPE ## _is_infinity(a) && FLOATTYPE ## _is_zero(b)) || \
-            (FLOATTYPE ## _is_infinity(b) && FLOATTYPE ## _is_zero(a))) { \
-            return FLOATTYPE ## _two;                                   \
+        /* Only exponent zero can need flushing or produce 0 * Inf. */  \
+        if (unlikely(FLOATTYPE##_is_zero_or_denormal(a) ||              \
+                     FLOATTYPE##_is_zero_or_denormal(b))) {             \
+            a = FLOATTYPE##_squash_input_denormal(a, fpst);             \
+            b = FLOATTYPE##_squash_input_denormal(b, fpst);             \
+            if ((FLOATTYPE##_is_infinity(a) && FLOATTYPE##_is_zero(b)) || \
+                (FLOATTYPE##_is_infinity(b) && FLOATTYPE##_is_zero(a))) { \
+                return SQRT ? FLOATTYPE##_one_point_five : FLOATTYPE##_two; \
+            }                                                           \
         }                                                               \
-        return FLOATTYPE ## _muladd(a, b, FLOATTYPE ## _two, 0, fpst);  \
+        a = FLOATTYPE##_##CHSFN(a);                                     \
+        if (SQRT) {                                                     \
+            return FLOATTYPE##_muladd_scalbn(a, b, FLOATTYPE##_three,   \
+                                             -1, 0, fpst);              \
+        }                                                               \
+        return FLOATTYPE##_muladd(a, b, FLOATTYPE##_two, 0, fpst);      \
     }
 
-DO_RECPS(recpsf_f16, uint32_t, float16, chs)
-DO_RECPS(recpsf_f32, float32, float32, chs)
-DO_RECPS(recpsf_f64, float64, float64, chs)
-DO_RECPS(recpsf_ah_f16, uint32_t, float16, ah_chs)
-DO_RECPS(recpsf_ah_f32, float32, float32, ah_chs)
-DO_RECPS(recpsf_ah_f64, float64, float64, ah_chs)
-
-#define DO_RSQRTSF(NAME, CTYPE, FLOATTYPE, CHSFN)                       \
-    CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
-    {                                                                   \
-        a = FLOATTYPE ## _squash_input_denormal(a, fpst);               \
-        b = FLOATTYPE ## _squash_input_denormal(b, fpst);               \
-        a = FLOATTYPE ## _ ## CHSFN(a);                                 \
-        if ((FLOATTYPE ## _is_infinity(a) && FLOATTYPE ## _is_zero(b)) || \
-            (FLOATTYPE ## _is_infinity(b) && FLOATTYPE ## _is_zero(a))) { \
-            return FLOATTYPE ## _one_point_five;                        \
-        }                                                               \
-        return FLOATTYPE ## _muladd_scalbn(a, b, FLOATTYPE ## _three,   \
-                                           -1, 0, fpst);                \
-    }                                                                   \
-
-DO_RSQRTSF(rsqrtsf_f16, uint32_t, float16, chs)
-DO_RSQRTSF(rsqrtsf_f32, float32, float32, chs)
-DO_RSQRTSF(rsqrtsf_f64, float64, float64, chs)
-DO_RSQRTSF(rsqrtsf_ah_f16, uint32_t, float16, ah_chs)
-DO_RSQRTSF(rsqrtsf_ah_f32, float32, float32, ah_chs)
-DO_RSQRTSF(rsqrtsf_ah_f64, float64, float64, ah_chs)
+DO_RECIP_STEP(recpsf_f16, uint32_t, float16, chs, false)
+DO_RECIP_STEP(recpsf_f32, float32, float32, chs, false)
+DO_RECIP_STEP(recpsf_f64, float64, float64, chs, false)
+DO_RECIP_STEP(recpsf_ah_f16, uint32_t, float16, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f32, float32, float32, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f64, float64, float64, ah_chs, false)
+DO_RECIP_STEP(rsqrtsf_f16, uint32_t, float16, chs, true)
+DO_RECIP_STEP(rsqrtsf_f32, float32, float32, chs, true)
+DO_RECIP_STEP(rsqrtsf_f64, float64, float64, chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f16, uint32_t, float16, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f32, float32, float32, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f64, float64, float64, ah_chs, true)
+#undef DO_RECIP_STEP
 
 /* Floating-point reciprocal exponent - see FPRecpX in ARM ARM */
 uint32_t HELPER(frecpx_f16)(uint32_t a, float_status *fpst)
@@ -407,26 +435,122 @@ AH_MINMAX_HELPER(vfp_ah_maxd, float64, float64, max)
 AH_MINMAX_HELPER(sme2_ah_fmax_b16, bfloat16, bfloat16, max)
 AH_MINMAX_HELPER(sme2_ah_fmin_b16, bfloat16, bfloat16, min)
 
-/* 64-bit versions of the CRC helpers. Note that although the operation
- * (and the prototypes of crc32c() and crc32() mean that only the bottom
- * 32 bits of the accumulator and result are used, we pass and return
- * uint64_t for convenience of the generated code. Unlike the 32-bit
- * instruction set versions, val may genuinely have 64 bits of data in it.
- * The upper bytes of val (above the number specified by 'bytes') must have
- * been zeroed out by the caller.
+/*
+ * Slice k is the reflected IEEE CRC of one byte followed by k zero bytes.
+ * Build the tables before any vCPU starts, outside the instruction path.
  */
+static uint32_t crc32_slice[8][256];
+
+static void __attribute__((constructor)) crc32_init_slices(void)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        uint32_t c = i;
+
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        }
+        crc32_slice[0][i] = c;
+    }
+    for (int k = 1; k < 8; k++) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = crc32_slice[k - 1][i];
+
+            crc32_slice[k][i] = (c >> 8) ^ crc32_slice[0][c & 0xff];
+        }
+    }
+}
+
+static inline uint32_t crc32_word(uint32_t x, int k)
+{
+    return crc32_slice[k + 3][x & 0xff] ^
+           crc32_slice[k + 2][(x >> 8) & 0xff] ^
+           crc32_slice[k + 1][(x >> 16) & 0xff] ^
+           crc32_slice[k][x >> 24];
+}
+
+/* A64 passes X registers, but both the input and output CRC are 32 bits. */
 uint64_t HELPER(crc32_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
-    uint8_t buf[8];
+    uint32_t crc = acc;
+    uint32_t x = crc ^ val;
 
-    stq_le_p(buf, val);
-
-    /* zlib crc32 converts the accumulator and output to one's complement.  */
-    return crc32(acc ^ 0xffffffff, buf, bytes) ^ 0xffffffff;
+    switch (bytes) {
+    case 1:
+        return (crc >> 8) ^ crc32_slice[0][x & 0xff];
+    case 2:
+        return (crc >> 16) ^ crc32_slice[1][x & 0xff] ^
+               crc32_slice[0][(x >> 8) & 0xff];
+    case 4:
+        return crc32_word(x, 0);
+    case 8:
+        return crc32_word(x, 4) ^ crc32_word(val >> 32, 0);
+    default:
+        g_assert_not_reached();
+    }
 }
+
+#ifdef HAVE_HOST_CRC32C
+static bool have_crc32c;
+
+#ifdef __aarch64__
+static void __attribute__((constructor)) crc32c_init_arm(void)
+{
+    have_crc32c = qemu_getauxval(AT_HWCAP) & HWCAP_CRC32;
+}
+
+__attribute__((target("+crc")))
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    switch (bytes) {
+    case 1:
+        return __crc32cb(crc, val);
+    case 2:
+        return __crc32ch(crc, val);
+    case 4:
+        return __crc32cw(crc, val);
+    case 8:
+        return __crc32cd(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#else
+static void __attribute__((constructor)) crc32c_init_x86(void)
+{
+    unsigned a, b, c, d;
+
+    /* QEMU tracks SSE4.1 but not SSE4.2. Check the latter independently. */
+    have_crc32c = (cpuinfo_init() & CPUINFO_SSE41) &&
+                  __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_2);
+}
+
+__attribute__((target("sse4.2")))
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    /* Both ISAs use the raw Castagnoli accumulator, without complements. */
+    switch (bytes) {
+    case 1:
+        return _mm_crc32_u8(crc, val);
+    case 2:
+        return _mm_crc32_u16(crc, val);
+    case 4:
+        return _mm_crc32_u32(crc, val);
+    case 8:
+        return _mm_crc32_u64(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#endif
+#endif
 
 uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
 {
+#ifdef HAVE_HOST_CRC32C
+    if (likely(have_crc32c)) {
+        return crc32c_host(acc, val, bytes);
+    }
+#endif
     uint8_t buf[8];
 
     stq_le_p(buf, val);
@@ -556,26 +680,15 @@ uint32_t HELPER(advsimd_acgt_f16)(uint32_t a, uint32_t b, float_status *fpst)
     return ADVSIMD_CMPRES(compare == float_relation_greater);
 }
 
-/* round to integral */
+/* Round to integral with the same exception rules as scalar VFP. */
 uint32_t HELPER(advsimd_rinth_exact)(uint32_t x, float_status *fp_status)
 {
-    return float16_round_to_int(x, fp_status);
+    return HELPER(rinth_exact)(x, fp_status);
 }
 
 uint32_t HELPER(advsimd_rinth)(uint32_t x, float_status *fp_status)
 {
-    int old_flags = get_float_exception_flags(fp_status), new_flags;
-    float16 ret;
-
-    ret = float16_round_to_int(x, fp_status);
-
-    /* Suppress any inexact exceptions the conversion produced */
-    if (!(old_flags & float_flag_inexact)) {
-        new_flags = get_float_exception_flags(fp_status);
-        set_float_exception_flags(new_flags & ~float_flag_inexact, fp_status);
-    }
-
-    return ret;
+    return HELPER(rinth)(x, fp_status);
 }
 
 static int el_from_spsr(uint32_t spsr)
@@ -636,7 +749,8 @@ static void cpsr_write_from_spsr_elx(CPUARMState *env,
     cpsr_write(env, val, mask, CPSRWriteRaw);
 }
 
-void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+G_GNUC_NO_INLINE
+static void exception_return_slow(CPUARMState *env, uint64_t new_pc)
 {
     ARMCPU *cpu = env_archcpu(env);
     int cur_el = arm_current_el(env);
@@ -814,6 +928,62 @@ illegal_return:
                   "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
 }
 
+void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+    uint32_t spsr = env->banked_spsr[aarch64_banked_spsr_index(1)];
+    uint32_t mode = spsr & (PSTATE_M | PSTATE_nRW | PSTATE_IL);
+    int new_el, tbii;
+
+    /*
+     * With EL1 the highest EL, EL1 is A64 and HCR_EL2 is ineffective.
+     * Leave both guarded returns and GL0 changes (including the shared
+     * EL0 TLB flush) to the full path. Check before changing either SP.
+     */
+    if (unlikely(cpu_isar_feature(aa64_rme, cpu) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu) ||
+                 !is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 (env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                   BIT_ULL(ARM_FEATURE_EL2) |
+                                   BIT_ULL(ARM_FEATURE_EL3))) ||
+                 arm_current_el(env) != 1 ||
+                 (mode != PSTATE_MODE_EL0t && mode != PSTATE_MODE_EL1t &&
+                  mode != PSTATE_MODE_EL1h) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 /* MDSCR_EL1.{SS,KDE,MDE} */
+                 (env->cp15.mdscr_el1 & (BIT(0) | BIT(13) | BIT(15))) ||
+                 cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
+                 !QTAILQ_EMPTY(&cs->watchpoints) ||
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR))) {
+        exception_return_slow(env, new_pc);
+        return;
+    }
+
+    new_el = mode >> 2;
+    env->sp_el[env->pstate & PSTATE_SP] = env->xregs[31];
+    arm_clear_exclusive(env);
+    pstate_write(env, spsr & aarch64_pstate_valid_mask(&cpu->isar));
+    /* As in the full path, clear SS after populating the NZCV cache. */
+    env->pstate &= ~PSTATE_SS;
+    env->xregs[31] = env->sp_el[mode & PSTATE_SP];
+    helper_rebuild_hflags_a64(env, new_el);
+
+    /* Both targets use the two-range EL1 translation regime. */
+    tbii = EX_TBFLAG_A64(env->hflags, TBII);
+    if ((tbii >> extract64(new_pc, 55, 1)) & 1) {
+        new_pc = sextract64(new_pc, 0, 56);
+    }
+    env->pc = new_pc;
+}
+
 void HELPER(gexit)(CPUARMState *env)
 {
     int cur_el = arm_current_el(env);
@@ -909,10 +1079,10 @@ void HELPER(gexit)(CPUARMState *env)
     return;
 }
 
-void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+static inline QEMU_ALWAYS_INLINE void dc_zva_block(CPUARMState *env,
+                                                  uint64_t vaddr_in,
+                                                  int blocklen, uintptr_t ra)
 {
-    uintptr_t ra = GETPC();
-
     /*
      * Implement DC ZVA, which zeroes a fixed-length block of memory.
      * Note that we do not implement the (architecturally mandated)
@@ -920,7 +1090,6 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
      * (which matches the usual QEMU behaviour of not implementing either
      * alignment faults or any memory attribute handling).
      */
-    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
     uint64_t vaddr = vaddr_in & ~(blocklen - 1);
     int mmu_idx = arm_env_mmu_index(env);
     void *mem;
@@ -953,6 +1122,19 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
     }
 
     memset(mem, 0, blocklen);
+}
+
+void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+{
+    uintptr_t ra = GETPC();
+    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
+
+    /* Specialize alignment and RAM stores for a 64-byte cache line. */
+    if (likely(blocklen == 64)) {
+        dc_zva_block(env, vaddr_in, 64, ra);
+    } else {
+        dc_zva_block(env, vaddr_in, blocklen, ra);
+    }
 }
 
 void HELPER(unaligned_access)(CPUARMState *env, uint64_t addr,
@@ -1843,6 +2025,7 @@ static bool is_guarded_page(CPUARMState *env, target_ulong addr, uintptr_t ra)
                                   false, &host, &full, ra);
 
     assert(!(flags & TLB_INVALID_MASK));
+    (void)flags;
     return full->extra.arm.guarded;
 }
 

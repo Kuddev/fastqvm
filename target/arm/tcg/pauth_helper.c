@@ -26,7 +26,166 @@
 #include "tcg/tcg-gvec-desc.h"
 #include "qemu/xxhash.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !HOST_BIG_ENDIAN
+#include <arm_neon.h>
+#define PAC_SIMD
+#define PAC_TARGET
+#elif defined(__x86_64__)
+#include <tmmintrin.h>
+#define PAC_SIMD
+#define PAC_TARGET __attribute__((target("ssse3")))
+#endif
 
+static const uint64_t pac_rc[] = {
+    0x0000000000000000ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull,
+    0x082EFA98EC4E6C89ull, 0x452821E638D01377ull,
+};
+static const uint64_t pac_alpha = 0xC0AC29B7C97C50DDull;
+
+#ifdef PAC_SIMD
+/* Keep one cell per byte throughout the permutation, low cell first. */
+typedef uint8_t PACCells __attribute__((vector_size(16)));
+
+static inline PAC_TARGET PACCells pac_unpack(uint64_t x)
+{
+#ifdef __aarch64__
+    uint8x16_t bytes = vreinterpretq_u8_u64(vdupq_n_u64(x));
+
+    return vzip1q_u8(vandq_u8(bytes, vdupq_n_u8(15)), vshrq_n_u8(bytes, 4));
+#else
+    __m128i bytes = _mm_cvtsi64_si128(x);
+    __m128i cells = _mm_unpacklo_epi8(bytes, _mm_srli_epi16(bytes, 4));
+
+    return (PACCells)_mm_and_si128(cells, _mm_set1_epi8(15));
+#endif
+}
+
+static inline PAC_TARGET uint64_t pac_pack(PACCells x)
+{
+#ifdef __aarch64__
+    uint16x8_t pairs = vreinterpretq_u16_u8(x);
+
+    return vget_lane_u64(vreinterpret_u64_u8(
+        vmovn_u16(vorrq_u16(pairs, vshrq_n_u16(pairs, 4)))), 0);
+#else
+    __m128i pairs = _mm_maddubs_epi16((__m128i)x, _mm_set1_epi16(0x1001));
+
+    return _mm_cvtsi128_si64(_mm_packus_epi16(pairs, pairs));
+#endif
+}
+
+static inline PAC_TARGET PACCells pac_tbl(PACCells table, PACCells index)
+{
+#ifdef __aarch64__
+    return vqtbl1q_u8(table, index);
+#else
+    return (PACCells)_mm_shuffle_epi8((__m128i)table, (__m128i)index);
+#endif
+}
+
+static inline PAC_TARGET PACCells pac_mix(PACCells x, bool inverse)
+{
+    static const PACCells rol1 = {
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15
+    };
+    static const PACCells rol2 = {
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15
+    };
+
+    /*
+     * Combine the cell permutation with the three row rotations.
+     * Forward indices are Shuffle[(i + offset) % 16], inverse indices
+     * are (InvShuffle[i] + offset) % 16, for offsets 4, 8 and 12.
+     */
+    static const PACCells rows[2][3] = {
+        {
+            { 7, 12, 1, 10, 8, 3, 14, 5, 2, 9, 4, 15, 13, 6, 11, 0 },
+            { 8, 3, 14, 5, 2, 9, 4, 15, 13, 6, 11, 0, 7, 12, 1, 10 },
+            { 2, 9, 4, 15, 13, 6, 11, 0, 7, 12, 1, 10, 8, 3, 14, 5 },
+        },
+        {
+            { 7, 10, 0, 13, 2, 15, 5, 8, 12, 1, 11, 6, 9, 4, 14, 3 },
+            { 11, 14, 4, 1, 6, 3, 9, 12, 0, 5, 15, 10, 13, 8, 2, 7 },
+            { 15, 2, 8, 5, 10, 7, 13, 0, 4, 9, 3, 14, 1, 12, 6, 11 },
+        },
+    };
+
+    PACCells a = pac_tbl(rol1, x);
+    PACCells b = pac_tbl(rol2, x);
+
+    return pac_tbl(a, rows[inverse][0]) ^ pac_tbl(b, rows[inverse][1]) ^
+           pac_tbl(a, rows[inverse][2]);
+}
+
+static inline PAC_TARGET PACCells pac_tweak(PACCells x)
+{
+    static const PACCells perm = {
+        4, 5, 6, 7, 11, 2, 3, 8, 12, 13, 14, 15, 0, 1, 10, 9
+    };
+    static const PACCells rot = {
+        0, 8, 9, 1, 2, 10, 11, 3, 4, 12, 13, 5, 6, 14, 15, 7
+    };
+    static const PACCells mask = {
+        0, 0, 15, 0, 15, 0, 0, 15, 0, 0, 0, 15, 15, 0, 15, 15
+    };
+
+    x = pac_tbl(x, perm);
+    return (x & ~mask) | (pac_tbl(rot, x) & mask);
+}
+
+static PAC_TARGET uint64_t pac_simd(uint64_t data, uint64_t modifier,
+                                    ARMPACKey key, bool isqarma3)
+{
+    static const PACCells inverse = {
+        3, 6, 12, 9, 14, 11, 1, 4, 8, 13, 7, 2, 5, 0, 10, 15
+    };
+    static const PACCells sub = {
+        11, 6, 8, 15, 12, 0, 9, 14, 3, 7, 4, 5, 13, 2, 1, 10
+    };
+    static const PACCells inv = {
+        5, 14, 13, 8, 10, 11, 1, 9, 2, 6, 15, 0, 4, 12, 7, 3
+    };
+    static const PACCells sub1 = {
+        10, 13, 14, 6, 15, 7, 3, 5, 9, 8, 0, 12, 11, 1, 2, 4
+    };
+    PACCells s = isqarma3 ? sub1 : sub;
+    PACCells r = isqarma3 ? sub1 : inv;
+    PACCells k0 = pac_unpack(key.hi);
+    PACCells k1 = pac_unpack(key.lo);
+    PACCells modk0 = pac_unpack(ror64(key.hi, 1) ^ (key.hi >> 63));
+    PACCells t = pac_unpack(modifier);
+    PACCells x = pac_unpack(data ^ key.hi);
+    PACCells rk[ARRAY_SIZE(pac_rc)];
+    int rounds = isqarma3 ? 3 : 5;
+    int i;
+
+    /* The reverse half reuses the forward round keys, with Alpha added. */
+    for (i = 0; i < rounds; i++) {
+        rk[i] = t ^ k1 ^ pac_unpack(pac_rc[i]);
+        t = pac_tweak(t);
+        x ^= rk[i];
+        if (i != 0) {
+            x = pac_mix(x, false);
+        }
+        x = pac_tbl(s, x);
+    }
+
+    x = pac_tbl(s, pac_mix(x ^ modk0 ^ t, false));
+    x = pac_tbl(pac_mix(x, false) ^ k1, inverse);
+    x = pac_mix(pac_tbl(r, x), true) ^ k0 ^ t;
+
+    for (i = rounds - 1; i >= 0; i--) {
+        x = pac_tbl(r, x);
+        if (i != 0) {
+            x = pac_mix(x, true);
+        }
+        x ^= rk[i] ^ pac_unpack(pac_alpha);
+    }
+    return pac_pack(x ^ modk0);
+}
+#endif
+
+#if !defined(PAC_SIMD) || defined(__x86_64__)
 static uint64_t pac_cell_shuffle(uint64_t i)
 {
     uint64_t o = 0;
@@ -81,49 +240,39 @@ static uint64_t pac_cell_inv_shuffle(uint64_t i)
     return o;
 }
 
-static uint64_t pac_sub(uint64_t i)
+/*
+ * Algebraic normal form of PACSub1, PACInvSub and PACSub, respectively.
+ * a..d are the input bits from low to high. Each product is the AND of
+ * its named planes. For each output plane, the coefficient of monomial k
+ * is the XOR of that output bit over all subsets of k.
+ */
+static uint64_t pac_sub(uint64_t x, bool qarma3, bool inverse)
 {
-    static const uint8_t sub[16] = {
-        0xb, 0x6, 0x8, 0xf, 0xc, 0x0, 0x9, 0xe,
-        0x3, 0x7, 0x4, 0x5, 0xd, 0x2, 0x1, 0xa,
-    };
-    uint64_t o = 0;
-    int b;
+    const uint64_t one = 0x1111111111111111ull;
+    uint64_t a = x & one, b = (x >> 1) & one;
+    uint64_t c = (x >> 2) & one, d = (x >> 3) & one;
+    uint64_t ab = a & b, ac = a & c, ad = a & d;
+    uint64_t bc = b & c, bd = b & d, cd = c & d;
+    uint64_t abc = ab & c, abd = ab & d, acd = ac & d, bcd = bc & d;
+    uint64_t p, q, r, t;
 
-    for (b = 0; b < 64; b += 4) {
-        o |= (uint64_t)sub[(i >> b) & 0xf] << b;
+    if (qarma3) {
+        p = a ^ ab ^ c ^ ac ^ abc ^ d ^ bd ^ cd;
+        q = one ^ a ^ ab ^ ac ^ d ^ ad ^ abd ^ cd;
+        r = a ^ b ^ ab ^ c ^ ac ^ ad ^ bd ^ cd ^ acd;
+        t = one ^ ab ^ ac ^ bc ^ bd ^ bcd;
+    } else if (inverse) {
+        p = one ^ a ^ c ^ bc ^ abc ^ d ^ ad ^ bd ^ abd ^ cd ^ bcd;
+        q = a ^ ab ^ c ^ ac ^ bc ^ abc ^ d ^ ad ^ acd;
+        r = one ^ ab ^ c ^ abc ^ d ^ ad ^ bd ^ abd ^ acd ^ bcd;
+        t = a ^ b ^ ab ^ c ^ ac ^ ad ^ cd ^ bcd;
+    } else {
+        p = one ^ a ^ b ^ c ^ ac ^ abc ^ ad ^ abd ^ cd ^ bcd;
+        q = one ^ b ^ ab ^ c ^ bc ^ abd ^ acd;
+        r = a ^ c ^ bc ^ bd ^ abd ^ bcd;
+        t = one ^ a ^ ab ^ d ^ ad ^ abd ^ cd ^ acd ^ bcd;
     }
-    return o;
-}
-
-static uint64_t pac_sub1(uint64_t i)
-{
-    static const uint8_t sub1[16] = {
-        0xa, 0xd, 0xe, 0x6, 0xf, 0x7, 0x3, 0x5,
-        0x9, 0x8, 0x0, 0xc, 0xb, 0x1, 0x2, 0x4,
-    };
-    uint64_t o = 0;
-    int b;
-
-    for (b = 0; b < 64; b += 4) {
-        o |= (uint64_t)sub1[(i >> b) & 0xf] << b;
-    }
-    return o;
-}
-
-static uint64_t pac_inv_sub(uint64_t i)
-{
-    static const uint8_t inv_sub[16] = {
-        0x5, 0xe, 0xd, 0x8, 0xa, 0xb, 0x1, 0x9,
-        0x2, 0x6, 0xf, 0x0, 0x4, 0xc, 0x7, 0x3,
-    };
-    uint64_t o = 0;
-    int b;
-
-    for (b = 0; b < 64; b += 4) {
-        o |= (uint64_t)inv_sub[(i >> b) & 0xf] << b;
-    }
-    return o;
+    return p | (q << 1) | (r << 2) | (t << 3);
 }
 
 static uint64_t pac_mult(uint64_t i)
@@ -137,49 +286,26 @@ static uint64_t pac_mult(uint64_t i)
     return rol64(r1, 16) ^ rol64(r1, 48) ^ rol64(r2, 32);
 }
 
-static uint64_t tweak_cell_rot(uint64_t cell)
-{
-    return (cell >> 1) | (((cell ^ (cell >> 1)) & 1) << 3);
-}
-
 static uint64_t tweak_shuffle(uint64_t i)
 {
-    uint64_t o = 0;
+    /* Rotate cells 2, 4, 7, 11, 12, 14 and 15 after the permutation. */
+    const uint64_t mask = 0xff0ff000f00f0f00ull;
+    uint64_t x = ((i >> 16) & 0x0000ffff0000ffffull)
+               | (extract64(i, 44, 4) << 16)
+               | (extract64(i, 8, 8) << 20)
+               | (extract64(i, 32, 4) << 28)
+               | (i << 48 & 0x00ff000000000000ull)
+               | (extract64(i, 40, 4) << 56)
+               | (extract64(i, 36, 4) << 60);
+    uint64_t rot = ((x >> 1) & 0x7777777777777777ull) |
+                   (((x ^ (x >> 1)) << 3) & 0x8888888888888888ull);
 
-    o |= extract64(i, 16, 4) << 0;
-    o |= extract64(i, 20, 4) << 4;
-    o |= tweak_cell_rot(extract64(i, 24, 4)) << 8;
-    o |= extract64(i, 28, 4) << 12;
-
-    o |= tweak_cell_rot(extract64(i, 44, 4)) << 16;
-    o |= extract64(i,  8, 4) << 20;
-    o |= extract64(i, 12, 4) << 24;
-    o |= tweak_cell_rot(extract64(i, 32, 4)) << 28;
-
-    o |= extract64(i, 48, 4) << 32;
-    o |= extract64(i, 52, 4) << 36;
-    o |= extract64(i, 56, 4) << 40;
-    o |= tweak_cell_rot(extract64(i, 60, 4)) << 44;
-
-    o |= tweak_cell_rot(extract64(i,  0, 4)) << 48;
-    o |= extract64(i,  4, 4) << 52;
-    o |= tweak_cell_rot(extract64(i, 40, 4)) << 56;
-    o |= tweak_cell_rot(extract64(i, 36, 4)) << 60;
-
-    return o;
+    return (x & ~mask) | (rot & mask);
 }
 
-static uint64_t pauth_computepac_architected(uint64_t data, uint64_t modifier,
-                                             ARMPACKey key, bool isqarma3)
+static uint64_t pac_scalar(uint64_t data, uint64_t modifier,
+                           ARMPACKey key, bool isqarma3)
 {
-    static const uint64_t RC[5] = {
-        0x0000000000000000ull,
-        0x13198A2E03707344ull,
-        0xA4093822299F31D0ull,
-        0x082EFA98EC4E6C89ull,
-        0x452821E638D01377ull,
-    };
-    const uint64_t alpha = 0xC0AC29B7C97C50DDull;
     int iterations = isqarma3 ? 2 : 4;
     /*
      * Note that in the ARM pseudocode, key0 contains bits <127:64>
@@ -187,7 +313,7 @@ static uint64_t pauth_computepac_architected(uint64_t data, uint64_t modifier,
      */
     uint64_t key0 = key.hi, key1 = key.lo;
     uint64_t workingval, runningmod, roundkey, modk0;
-    uint64_t tweaks[ARRAY_SIZE(RC)];
+    uint64_t tweaks[ARRAY_SIZE(pac_rc)];
     int i;
 
     modk0 = (key0 << 63) | ((key0 >> 1) ^ (key0 >> 63));
@@ -197,16 +323,12 @@ static uint64_t pauth_computepac_architected(uint64_t data, uint64_t modifier,
     for (i = 0; i <= iterations; ++i) {
         roundkey = key1 ^ runningmod;
         workingval ^= roundkey;
-        workingval ^= RC[i];
+        workingval ^= pac_rc[i];
         if (i > 0) {
             workingval = pac_cell_shuffle(workingval);
             workingval = pac_mult(workingval);
         }
-        if (isqarma3) {
-            workingval = pac_sub1(workingval);
-        } else {
-            workingval = pac_sub(workingval);
-        }
+        workingval = pac_sub(workingval, isqarma3, false);
         /* The inverse rounds consume these same tweaks in reverse order. */
         tweaks[i] = runningmod;
         runningmod = tweak_shuffle(runningmod);
@@ -215,43 +337,47 @@ static uint64_t pauth_computepac_architected(uint64_t data, uint64_t modifier,
     workingval ^= roundkey;
     workingval = pac_cell_shuffle(workingval);
     workingval = pac_mult(workingval);
-    if (isqarma3) {
-        workingval = pac_sub1(workingval);
-    } else {
-        workingval = pac_sub(workingval);
-    }
+    workingval = pac_sub(workingval, isqarma3, false);
     workingval = pac_cell_shuffle(workingval);
     workingval = pac_mult(workingval);
     workingval ^= key1;
     workingval = pac_cell_inv_shuffle(workingval);
-    if (isqarma3) {
-        workingval = pac_sub1(workingval);
-    } else {
-        workingval = pac_inv_sub(workingval);
-    }
+    workingval = pac_sub(workingval, isqarma3, true);
     workingval = pac_mult(workingval);
     workingval = pac_cell_inv_shuffle(workingval);
     workingval ^= key0;
     workingval ^= runningmod;
     for (i = 0; i <= iterations; ++i) {
-        if (isqarma3) {
-            workingval = pac_sub1(workingval);
-        } else {
-            workingval = pac_inv_sub(workingval);
-        }
+        workingval = pac_sub(workingval, isqarma3, true);
         if (i < iterations) {
             workingval = pac_mult(workingval);
             workingval = pac_cell_inv_shuffle(workingval);
         }
         runningmod = tweaks[iterations - i];
         roundkey = key1 ^ runningmod;
-        workingval ^= RC[iterations - i];
+        workingval ^= pac_rc[iterations - i];
         workingval ^= roundkey;
-        workingval ^= alpha;
+        workingval ^= pac_alpha;
     }
     workingval ^= modk0;
 
     return workingval;
+}
+#endif
+
+static uint64_t pauth_computepac_architected(uint64_t data, uint64_t modifier,
+                                             ARMPACKey key, bool isqarma3)
+{
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("ssse3")) {
+        return pac_simd(data, modifier, key, isqarma3);
+    }
+#elif defined(PAC_SIMD)
+    return pac_simd(data, modifier, key, isqarma3);
+#endif
+#if !defined(PAC_SIMD) || defined(__x86_64__)
+    return pac_scalar(data, modifier, key, isqarma3);
+#endif
 }
 
 static uint64_t pauth_computepac_impdef(uint64_t data, uint64_t modifier,
@@ -263,7 +389,7 @@ static uint64_t pauth_computepac_impdef(uint64_t data, uint64_t modifier,
 static uint64_t pauth_computepac(CPUARMState *env, uint64_t data,
                                  uint64_t modifier, ARMPACKey key)
 {
-    if (arm_current_el(env) && (env->cp15.apctl_el1 & APCTL_KernKeyEn)) {
+    if ((env->cp15.apctl_el1 & APCTL_KernKeyEn) && arm_current_el(env)) {
         key.lo ^= env->keys.kernel.lo;
         key.hi ^= env->keys.kernel.hi;
     }
@@ -284,70 +410,30 @@ static uint64_t pauth_addpac(CPUARMState *env, uint64_t ptr, uint64_t modifier,
     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
     ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
     ARMPauthFeature pauth_feature = cpu_isar_feature(pauth_feature, cpu);
-    uint64_t pac, ext_ptr, ext, test;
-    int bot_bit, top_bit;
+    uint64_t mask = pauth_ptr_mask(param);
+    uint64_t ext = sextract64(ptr, param.tbi ? 55 : 63, 1);
+    uint64_t ext_ptr = (ptr & ~mask) | (ext & mask);
+    uint64_t pac = pauth_computepac(env, ext_ptr, modifier, *key);
 
-    /* If tagged pointers are in use, use ptr<55>, otherwise ptr<63>.  */
-    if (param.tbi) {
-        ext = sextract64(ptr, 55, 1);
-    } else {
-        ext = sextract64(ptr, 63, 1);
-    }
-
-    /* Build a pointer with known good extension bits.  */
-    top_bit = 64 - 8 * param.tbi;
-    bot_bit = 64 - param.tsz;
-    ext_ptr = deposit64(ptr, bot_bit, top_bit - bot_bit, ext);
-
-    pac = pauth_computepac(env, ext_ptr, modifier, *key);
-
-    /*
-     * Check if the ptr has good extension bits and corrupt the
-     * pointer authentication code if not.
-     */
-    test = sextract64(ptr, bot_bit, top_bit - bot_bit);
-    if (test != 0 && test != -1) {
-        if (pauth_feature >= PauthFeat_2) {
-            /* No action required */
-        } else if (pauth_feature == PauthFeat_EPAC) {
+    if (pauth_feature >= PauthFeat_2) {
+        pac ^= ptr;
+    } else if (unlikely(ptr != ext_ptr)) {
+        /* Corrupt the PAC for a non-canonical extension. */
+        if (pauth_feature == PauthFeat_EPAC) {
             pac = 0;
         } else {
-            /*
-             * Note that our top_bit is one greater than the pseudocode's
-             * version, hence "- 2" here.
-             */
-            pac ^= MAKE_64BIT_MASK(top_bit - 2, 1);
+            pac ^= 1ull << (param.tbi ? 54 : 62);
         }
     }
 
-    /*
-     * Preserve the determination between upper and lower at bit 55,
-     * and insert pointer authentication code.
-     */
-    if (pauth_feature >= PauthFeat_2) {
-        pac ^= ptr;
-    }
-    if (param.tbi) {
-        ptr &= ~MAKE_64BIT_MASK(bot_bit, 55 - bot_bit + 1);
-        pac &= MAKE_64BIT_MASK(bot_bit, 54 - bot_bit + 1);
-    } else {
-        ptr &= MAKE_64BIT_MASK(0, bot_bit);
-        pac &= ~(MAKE_64BIT_MASK(55, 1) | MAKE_64BIT_MASK(0, bot_bit));
-    }
-    ext &= MAKE_64BIT_MASK(55, 1);
-    return pac | ext | ptr;
+    /* Preserve the range selector even when the top byte is not ignored. */
+    return ext_ptr ^ ((ext_ptr ^ pac) & mask & ~(1ull << 55));
 }
 
-static uint64_t pauth_original_ptr(uint64_t ptr, ARMVAParameters param)
+static uint64_t pauth_original_ptr(uint64_t ptr, uint64_t mask)
 {
-    uint64_t mask = pauth_ptr_mask(param);
-
-    /* Note that bit 55 is used whether or not the regime has 2 ranges. */
-    if (extract64(ptr, 55, 1)) {
-        return ptr | mask;
-    } else {
-        return ptr & ~mask;
-    }
+    /* Bit 55 is used even in a regime with only one range. */
+    return (ptr & ~mask) | (sextract64(ptr, 55, 1) & mask);
 }
 
 static G_NORETURN
@@ -366,24 +452,18 @@ static uint64_t pauth_auth(CPUARMState *env, uint64_t ptr, uint64_t modifier,
     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
     ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
     ARMPauthFeature pauth_feature = cpu_isar_feature(pauth_feature, cpu);
-    int bot_bit, top_bit;
-    uint64_t pac, orig_ptr, cmp_mask;
-
-    orig_ptr = pauth_original_ptr(ptr, param);
-    pac = pauth_computepac(env, orig_ptr, modifier, *key);
-    bot_bit = 64 - param.tsz;
-    top_bit = 64 - 8 * param.tbi;
-
-    cmp_mask = MAKE_64BIT_MASK(bot_bit, top_bit - bot_bit);
-    cmp_mask &= ~MAKE_64BIT_MASK(55, 1);
+    uint64_t mask = pauth_ptr_mask(param);
+    uint64_t orig_ptr = pauth_original_ptr(ptr, mask);
+    uint64_t pac = pauth_computepac(env, orig_ptr, modifier, *key);
+    uint64_t cmp_mask = mask & ~(1ull << 55);
 
     if (pauth_feature >= PauthFeat_2) {
         ARMPauthFeature fault_feature =
             is_combined ? PauthFeat_FPACCOMBINED : PauthFeat_FPAC;
         uint64_t result = ptr ^ (pac & cmp_mask);
 
-        if (pauth_feature >= fault_feature
-            && ((result ^ sextract64(result, 55, 1)) & cmp_mask)) {
+        /* Outside cmp_mask both pointers still agree, including bit 55. */
+        if (pauth_feature >= fault_feature && result != orig_ptr) {
             pauth_fail_exception(env, data, keynumber, ra);
         }
         return result;
@@ -405,7 +485,7 @@ static uint64_t pauth_strip(CPUARMState *env, uint64_t ptr, bool data)
     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
     ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
 
-    return pauth_original_ptr(ptr, param);
+    return pauth_original_ptr(ptr, pauth_ptr_mask(param));
 }
 
 static G_NORETURN

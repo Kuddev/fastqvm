@@ -145,6 +145,10 @@ static uint64_t virtio_mmio_read(void *opaque, hwaddr offset, unsigned size)
                       __func__);
         return 0;
     }
+
+    if (likely(offset == VIRTIO_MMIO_INTERRUPT_STATUS)) {
+        return qatomic_read(&vdev->isr);
+    }
     switch (offset) {
     case VIRTIO_MMIO_MAGIC_VALUE:
         return VIRT_MAGIC;
@@ -194,8 +198,6 @@ static uint64_t virtio_mmio_read(void *opaque, hwaddr offset, unsigned size)
             return 0;
         }
         return proxy->vqs[vdev->queue_sel].enabled;
-    case VIRTIO_MMIO_INTERRUPT_STATUS:
-        return qatomic_read(&vdev->isr);
     case VIRTIO_MMIO_STATUS:
         return vdev->status;
     case VIRTIO_MMIO_CONFIG_GENERATION:
@@ -300,6 +302,25 @@ static void virtio_mmio_write(void *opaque, hwaddr offset, uint64_t value,
                       __func__);
         return;
     }
+
+    if (offset == VIRTIO_MMIO_QUEUE_NOTIFY) {
+        vq_idx = value;
+        if (vq_idx < VIRTIO_QUEUE_MAX && virtio_queue_get_num(vdev, vq_idx)) {
+            if (virtio_vdev_has_feature(vdev, VIRTIO_F_NOTIFICATION_DATA)) {
+                VirtQueue *vq = virtio_get_queue(vdev, vq_idx);
+
+                virtio_queue_set_shadow_avail_idx(vq, (value >> 16) & 0xFFFF);
+            }
+            virtio_queue_notify(vdev, vq_idx);
+        }
+        return;
+    }
+    if (offset == VIRTIO_MMIO_INTERRUPT_ACK) {
+        qatomic_and(&vdev->isr, ~value);
+        virtio_update_irq(vdev);
+        return;
+    }
+
     switch (offset) {
     case VIRTIO_MMIO_DEVICE_FEATURES_SEL:
         if (value) {
@@ -406,21 +427,6 @@ static void virtio_mmio_write(void *opaque, hwaddr offset, uint64_t value,
         } else {
             proxy->vqs[vdev->queue_sel].enabled = 0;
         }
-        break;
-    case VIRTIO_MMIO_QUEUE_NOTIFY:
-        vq_idx = value;
-        if (vq_idx < VIRTIO_QUEUE_MAX && virtio_queue_get_num(vdev, vq_idx)) {
-            if (virtio_vdev_has_feature(vdev, VIRTIO_F_NOTIFICATION_DATA)) {
-                VirtQueue *vq = virtio_get_queue(vdev, vq_idx);
-
-                virtio_queue_set_shadow_avail_idx(vq, (value >> 16) & 0xFFFF);
-            }
-            virtio_queue_notify(vdev, vq_idx);
-        }
-        break;
-    case VIRTIO_MMIO_INTERRUPT_ACK:
-        qatomic_and(&vdev->isr, ~value);
-        virtio_update_irq(vdev);
         break;
     case VIRTIO_MMIO_STATUS:
         if (!(value & VIRTIO_CONFIG_S_DRIVER_OK)) {
@@ -537,7 +543,8 @@ static const MemoryRegionOps virtio_mem_ops = {
 
 static void virtio_mmio_update_irq(DeviceState *opaque, uint16_t vector)
 {
-    VirtIOMMIOProxy *proxy = VIRTIO_MMIO(opaque);
+    VirtIOMMIOProxy *proxy = container_of(opaque, VirtIOMMIOProxy,
+                                          parent_obj.parent_obj);
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     int level;
 

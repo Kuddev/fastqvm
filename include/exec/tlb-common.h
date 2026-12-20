@@ -46,6 +46,20 @@ typedef union CPUTLBEntry {
 
 QEMU_BUILD_BUG_ON(sizeof(CPUTLBEntry) != (1 << CPU_TLB_ENTRY_BITS));
 
+/* Input-only bit in CPUTLBEntryFull.tlb_fill_flags, consumed on refill. */
+#define TLB_FILL_TTBR1_GLOBAL (1u << 5)
+
+/* Guest VA and host address are both 64 bits on supported hosts.
+ * A zero length disables the corresponding access. */
+typedef struct CPUTLBLinearPhysmap {
+    uintptr_t va_base;
+    uintptr_t r_limit;
+    uintptr_t w_limit;
+    uintptr_t addend;
+} CPUTLBLinearPhysmap;
+
+QEMU_BUILD_BUG_ON(sizeof(CPUTLBLinearPhysmap) != 4 * sizeof(uintptr_t));
+
 /*
  * Data elements that are per MMU mode, accessed by the fast path.
  * The structure is aligned to aid loading the pair with one insn.
@@ -55,10 +69,8 @@ typedef struct CPUTLBDescFast {
 #define SINAPIS_SHADOW_INLINE
     /* Derived translations. Never shared across CPUs or MMU modes. */
     uintptr_t shadow_base, shadow_addend;
-    uint64_t shadow_lines, shadow_write[8];
+    uint64_t shadow_write[8];
     uintptr_t shadow_checks, shadow_hits, shadow_st_checks, shadow_st_hits;
-    /* One bit per eight potentially stale hardware views. */
-    uint64_t shadow_retire;
     bool shadow_group64 QEMU_ALIGNED(2 * sizeof(void *));
     /* Only the owner publishes an aligned 8 MiB VA prefix. Bit 3 is
      * always zero in the JIT's scalar prefix and alignment mask. Set
@@ -74,14 +86,26 @@ typedef struct CPUTLBDescFast {
     uint64_t shadow_write_tag[512];
     /* Both tag arrays validate the same indexed RAM addend. */
     uintptr_t shadow_page_addend[512];
+    /* Keep the empty-window check next to mask/table, away from tags.
+     * One bit per eight touched or potentially stale hardware views. */
+    uint64_t shadow_retire, shadow_lines;
 #endif
-    /* Keep MMU 0's mask and table nearest to env. The x64 JIT can use
-     * disp8 for both even with the inline shadow arrays enabled. */
-    /* Contains (n_entries - 1) << CPU_TLB_ENTRY_BITS */
-    uintptr_t mask;
-    /* The array of tlb entries itself. */
+    /* ARM loads the pair at offset zero. On x86 keep it within disp8
+     * of env for MMU 0, including with the optional inline arrays. */
+    uintptr_t mask QEMU_ALIGNED(2 * sizeof(void *));
     CPUTLBEntry *table;
+    /* One owner-local cache shared across this CPU's modes. */
+    struct CPUTLBRamCache *ram_cache;
+    bool linear_enabled, linear_seed, seed_write;
+    CPUTLBLinearPhysmap linear QEMU_ALIGNED(2 * sizeof(void *));
 } CPUTLBDescFast QEMU_ALIGNED(2 * sizeof(void *));
+
+#ifndef SINAPIS_SHADOW_INLINE
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
+#endif
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) !=
+                  offsetof(CPUTLBDescFast, mask) + sizeof(void *));
+QEMU_BUILD_BUG_ON(__alignof__(CPUTLBDescFast) < 2 * sizeof(void *));
 
 /* Grants run on the owner under the TLB lock, excluding both local
  * invalidation and remote dirty reset. Two revokers may overlap. Clear
@@ -107,9 +131,13 @@ static inline void sinapis_shadow_reset_write(CPUTLBDescFast *fast)
 static inline void sinapis_shadow_invalidate(CPUTLBDescFast *fast)
 {
 #ifdef SINAPIS_SHADOW_INLINE
+    uint64_t lines = fast->shadow_lines;
+
+    if (!lines) {
+        return;
+    }
     fast->shadow_range = UINTPTR_MAX;
     /* A sparse flush need only visit groups of eight touched tags. */
-    uint64_t lines = fast->shadow_lines;
     fast->shadow_retire |= lines;
     if (lines == UINT64_MAX) {
         memset(fast->shadow_read_tag, -1, sizeof(fast->shadow_read_tag));
@@ -120,15 +148,15 @@ static inline void sinapis_shadow_invalidate(CPUTLBDescFast *fast)
             lines &= lines - 1;
         }
     }
-    fast->shadow_lines = 0;
     sinapis_shadow_reset_write(fast);
+    qatomic_set(&fast->shadow_lines, 0);
 #endif
 }
 
 static inline void sinapis_shadow_forget(CPUTLBDescFast *fast, uint64_t va)
 {
 #ifdef SINAPIS_SHADOW_INLINE
-    if (((va - fast->shadow_base) >> 14) < 512) {
+    if (fast->shadow_lines && ((va - fast->shadow_base) >> 14) < 512) {
         /* A 64 KiB host view is authorized as one unit. Any leaf
          * invalidation removes all four grants before remapping. */
         unsigned index = (va >> 14) & 511;

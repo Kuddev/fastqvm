@@ -54,42 +54,58 @@ static void fdmon_epoll_update(AioContext *ctx,
     }
 }
 
+static int epoll_wait_ns(AioContext *ctx, struct epoll_event *events,
+                         int maxevents, int64_t timeout)
+{
+    if (timeout > 0) {
+        GPollFD pfd = {
+            .fd = ctx->epollfd,
+            .events = G_IO_IN | G_IO_OUT | G_IO_HUP | G_IO_ERR,
+        };
+        int ret;
+
+#if defined(CONFIG_PPOLL) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 35)
+        /* Use the same nanosecond timeout and cap as qemu_poll_ns(). */
+        struct timespec ts = {
+            .tv_sec = MIN(timeout / NANOSECONDS_PER_SECOND, INT32_MAX),
+            .tv_nsec = timeout % NANOSECONDS_PER_SECOND,
+        };
+
+        ret = epoll_pwait2(pfd.fd, events, maxevents, &ts, NULL);
+        if (ret >= 0 || (errno != ENOSYS && errno != EPERM)) {
+            return ret;
+        }
+        /* Older kernels and syscall filters may require the two-step wait. */
+#endif
+#endif
+        ret = qemu_poll_ns(&pfd, 1, timeout);
+        if (ret <= 0) {
+            return ret;
+        }
+        timeout = 0;
+    }
+
+    return epoll_wait(ctx->epollfd, events, maxevents, timeout);
+}
+
 static int fdmon_epoll_wait(AioContext *ctx, AioHandlerList *ready_list,
                             int64_t timeout)
 {
-    GPollFD pfd = {
-        .fd = ctx->epollfd,
-        .events = G_IO_IN | G_IO_OUT | G_IO_HUP | G_IO_ERR,
-    };
-    AioHandler *node;
-    int i, ret = 0;
-    struct epoll_event events[128];
+    /* Only entries filled by the kernel are read below. */
+    QEMU_UNINITIALIZED struct epoll_event events[128];
+    int i, ret;
 
-    if (timeout > 0) {
-        ret = qemu_poll_ns(&pfd, 1, timeout);
-        if (ret > 0) {
-            timeout = 0;
-        }
-    }
-    if (timeout <= 0 || ret > 0) {
-        ret = epoll_wait(ctx->epollfd, events,
-                         ARRAY_SIZE(events),
-                         timeout);
-        if (ret <= 0) {
-            goto out;
-        }
-        for (i = 0; i < ret; i++) {
-            int ev = events[i].events;
-            int revents = (ev & EPOLLIN ? G_IO_IN : 0) |
-                          (ev & EPOLLOUT ? G_IO_OUT : 0) |
-                          (ev & EPOLLHUP ? G_IO_HUP : 0) |
-                          (ev & EPOLLERR ? G_IO_ERR : 0);
+    ret = epoll_wait_ns(ctx, events, ARRAY_SIZE(events), timeout);
+    for (i = 0; i < ret; i++) {
+        int ev = events[i].events;
+        int revents = (ev & EPOLLIN ? G_IO_IN : 0) |
+                      (ev & EPOLLOUT ? G_IO_OUT : 0) |
+                      (ev & EPOLLHUP ? G_IO_HUP : 0) |
+                      (ev & EPOLLERR ? G_IO_ERR : 0);
 
-            node = events[i].data.ptr;
-            aio_add_ready_handler(ready_list, node, revents);
-        }
+        aio_add_ready_handler(ready_list, events[i].data.ptr, revents);
     }
-out:
     return ret;
 }
 

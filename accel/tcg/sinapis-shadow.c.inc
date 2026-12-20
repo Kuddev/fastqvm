@@ -116,11 +116,6 @@ static void sinapis_shadow_vm_changed(void *opaque, bool running, RunState state
         return;
     }
     if (running) {
-        /* Retry a regular section on every resume. Indexed large-page RAM
-         * never enters this probe or requires a second section handle. */
-        if (cfg->auto_layout) {
-            cfg->indexed = false;
-        }
 #ifdef CONFIG_WIN32
         if (!cfg->observe && !cfg->indexed) {
             HANDLE proc = GetCurrentProcess(), section;
@@ -147,19 +142,18 @@ static void sinapis_shadow_vm_changed(void *opaque, bool running, RunState state
                     cfg->base, cfg->rw);
             }
             if (cfg->auto_layout && size != SINAPIS_SHADOW_PAGE) {
-                /* Scattered 16 KiB leaves cannot share a 64 KiB view.
-                 * Borrow the already mapped RAM under individual tags. */
-#ifdef CONFIG_WIN32
-                CloseHandle((HANDLE)cfg->file);
-                cfg->file = 0;
-#endif
-                cfg->indexed = true;
-                info_report("shadow: auto_indexed view_kib=%u", size / 1024);
-            } else if (!size) {
+                warn_report("shadow: auto requires 16 KiB views (got %u KiB), "
+                            "using SoftMMU. Set SINAPIS_SHADOW_MODE=indexed "
+                            "to opt in to indexed RAM", size / 1024);
+                size = 0;
+            }
+            if (!size) {
 #ifdef CONFIG_WIN32
                 CloseHandle((HANDLE)cfg->file);
 #endif
-                warn_report("shadow: no compatible section views, using SoftMMU");
+                if (!cfg->auto_layout) {
+                    warn_report("shadow: no compatible views, using SoftMMU");
+                }
                 return;
             } else {
                 cfg->group64 = size == SINAPIS_SHADOW_GUARD;
@@ -216,13 +210,13 @@ static void sinapis_shadow_vm_changed(void *opaque, bool running, RunState state
                     " direct=%" PRIu64 " bypass=%" PRIu64 " sparse=%" PRIu64
                     " stores=%" PRIu64 " active=%u enables=%u disables=%u"
                     " deferred=%" PRIu64 " seeded=%" PRIu64
-                    " reprotected=%" PRIu64 " view_fallback=%u",
+                    " reprotected=%" PRIu64 " indexed=%u",
                     ap, checks, hits, p->candidates, p->mapped, p->replaced,
                     p->reads, p->window.faults, p->failed, p->samples,
                     p->selections, p->base, st_checks, st_hits,
                     p->direct, p->bypass, p->sparse, p->stores, p->active,
                     p->activations, p->deactivations, p->deferred, p->seeded,
-                    p->reprotected, p->indexed && !cfg->indexed);
+                    p->reprotected, p->indexed);
 #ifndef CONFIG_PLUGIN
         if (cfg->fault) {
             qatomic_store_release(&sinapis_owners[ap].thread, 0);
@@ -264,9 +258,23 @@ void sinapis_tcg_shadow_register(MemoryRegion *ram, unsigned ap_count)
     cfg->fast = cfg->rw || !strcmp(mode, "fastread") || !strcmp(mode, "fastverify");
     const char *layout = g_getenv("SINAPIS_TCG_SHADOW_LAYOUT");
     cfg->adaptive = cfg->fast && !g_strcmp0(layout, "adaptive");
-    cfg->indexed = cfg->fast && !g_strcmp0(layout, "indexed");
+    /* The existing JIT uses a per-slot addend for auto and indexed only. */
+    cfg->indexed = cfg->fast &&
+        !g_strcmp0(g_getenv("SINAPIS_SHADOW_MODE"), "indexed");
+    if (cfg->fast && !g_strcmp0(layout, "indexed") && !cfg->indexed) {
+        warn_report("shadow: indexed requires SINAPIS_SHADOW_MODE=indexed, "
+                    "using SoftMMU");
+        return;
+    }
+    if (cfg->indexed && !sinapis_shadow_auto_layout(layout) &&
+        g_strcmp0(layout, "indexed")) {
+        warn_report("shadow: indexed requires auto or indexed JIT layout, "
+                    "using SoftMMU");
+        return;
+    }
     cfg->group64 = cfg->fast && !g_strcmp0(layout, "group64");
-    cfg->auto_layout = cfg->fast && sinapis_shadow_auto_layout(layout);
+    cfg->auto_layout = cfg->fast && !cfg->indexed &&
+                       sinapis_shadow_auto_layout(layout);
     if (cfg->fast && sinapis_shadow_fault_layout(layout)) {
 #ifdef CONFIG_PLUGIN
         return;
@@ -317,15 +325,15 @@ void sinapis_tcg_shadow_register(MemoryRegion *ram, unsigned ap_count)
              * Indexed grants borrow that view. Never split a large section
              * into 16 or 64 KiB replacement views. */
             size_t large = GetLargePageMinimum();
-            if ((!cfg->indexed && !cfg->auto_layout) ||
+            if (!cfg->indexed ||
                 large <= SINAPIS_SHADOW_GUARD ||
                 ram->align != large || qemu_ram_get_used_length(rb) % large ||
                 (uintptr_t)qemu_ram_get_host_addr(rb) % large) {
-                warn_report("shadow: require regular pages or aligned indexed RAM");
+                warn_report("shadow: large RAM requires explicit "
+                            "SINAPIS_SHADOW_MODE=indexed and aligned pages, "
+                            "using SoftMMU");
                 return;
             }
-            cfg->auto_layout = false;
-            cfg->indexed = true;
             info_report("shadow: indexed_large_kib=%zu", large / 1024);
         }
 #else
@@ -509,7 +517,10 @@ static void sinapis_shadow_grant(CPUState *cpu, int mmu_idx, uintptr_t tag,
         assert(count == 1);
         f->shadow_page_addend[index] = addend;
     }
-    f->shadow_lines |= UINT64_C(1) << (index >> 3);
+    /* Only the owner adds lines. Remote dirty resets sample this word
+     * under the same lock used below to publish write tags. */
+    qatomic_set(&f->shadow_lines,
+                f->shadow_lines | (UINT64_C(1) << (index >> 3)));
     for (unsigned i = 0; i < count; i++) {
         f->shadow_read_tag[index + i] = tag + i * SINAPIS_SHADOW_PAGE;
     }
@@ -789,19 +800,11 @@ static void sinapis_shadow_lookup(CPUState *cpu, MMULookupLocals *l,
     return;
 
 view_failed:
-    if (!cfg->auto_layout) {
-        sinapis_shadow_fail(cpu, p);
-        return;
+    if (cfg->auto_layout) {
+        warn_report("shadow: AP %u view replacement failed, using SoftMMU", ap);
     }
-    /* A successful startup probe cannot guarantee later placeholder splits
-     * or replacements. Retire this AP's views in every MMU mode before
-     * borrowing RAM. Other APs retain their own layout until VM stop. */
-    sinapis_drop_aliases(cpu);
-    if (p->ready) {
-        sinapis_shadow_release(&p->window);
-        p->ready = false;
-    }
-    p->indexed = true;
+    sinapis_shadow_fail(cpu, p);
+    return;
 
 indexed:
     /* Only a plain SoftMMU entry may authorize a leaf. On a store miss

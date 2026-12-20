@@ -173,6 +173,7 @@ struct qht_tsan_lock {
  *       find the whole struct.
  * @buckets: array of head buckets. It is constant once the map is created.
  * @n_buckets: number of head buckets. It is constant once the map is created.
+ * @mask: immutable bucket index mask, computed when the map is created
  * @n_added_buckets: number of added (i.e. "non-head") buckets
  * @n_added_buckets_threshold: threshold to trigger an upward resize once the
  *                             number of added buckets surpasses it.
@@ -184,6 +185,7 @@ struct qht_map {
     struct rcu_head rcu;
     struct qht_bucket *buckets;
     size_t n_buckets;
+    size_t mask;
     size_t n_added_buckets;
     size_t n_added_buckets_threshold;
 #ifdef CONFIG_TSAN
@@ -305,7 +307,7 @@ static inline void qht_head_init(struct qht_map *map, struct qht_bucket *b)
 static inline
 struct qht_bucket *qht_map_to_bucket(const struct qht_map *map, uint32_t hash)
 {
-    return &map->buckets[hash & (map->n_buckets - 1)];
+    return &map->buckets[hash & map->mask];
 }
 
 /* acquire all bucket locks from a map */
@@ -443,6 +445,7 @@ static struct qht_map *qht_map_create(size_t n_buckets)
 
     map = g_malloc(sizeof(*map));
     map->n_buckets = n_buckets;
+    map->mask = n_buckets - 1;
 
     map->n_added_buckets = 0;
     map->n_added_buckets_threshold = n_buckets /
@@ -559,6 +562,14 @@ void *qht_do_lookup(const struct qht_bucket *head, qht_lookup_func_t func,
     int i;
 
     do {
+        /* Keep each hash load the same width as the corresponding store. */
+#if QHT_BUCKET_ENTRIES == 4
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 4
+#endif
+#endif
         for (i = 0; i < QHT_BUCKET_ENTRIES; i++) {
             if (qatomic_read(&b->hashes[i]) == hash) {
                 /* The pointer is dereferenced before seqlock_read_retry,
@@ -573,7 +584,7 @@ void *qht_do_lookup(const struct qht_bucket *head, qht_lookup_func_t func,
             }
         }
         b = qatomic_rcu_read(&b->next);
-    } while (b);
+    } while (unlikely(b));
 
     return NULL;
 }
@@ -653,7 +664,7 @@ static void *qht_insert__locked(const struct qht *ht, struct qht_map *map,
     new = b;
     i = 0;
     qatomic_inc(&map->n_added_buckets);
-    if (unlikely(qht_map_needs_resize(map)) && needs_resize) {
+    if (needs_resize && unlikely(qht_map_needs_resize(map))) {
         *needs_resize = true;
     }
 
@@ -758,8 +769,10 @@ static inline void qht_bucket_remove_entry(struct qht_bucket *orig, int pos)
         qatomic_set(&orig->pointers[pos], NULL);
         return;
     }
+    /* The prefix through pos is full and we just checked its successor. */
+    i = pos + 2;
     do {
-        for (i = 0; i < QHT_BUCKET_ENTRIES; i++) {
+        for (; i < QHT_BUCKET_ENTRIES; i++) {
             if (b->pointers[i]) {
                 continue;
             }
@@ -769,6 +782,7 @@ static inline void qht_bucket_remove_entry(struct qht_bucket *orig, int pos)
             qht_debug_assert(prev);
             return qht_entry_move(orig, pos, prev, QHT_BUCKET_ENTRIES - 1);
         }
+        i = 0;
         prev = b;
         b = b->next;
     } while (b);

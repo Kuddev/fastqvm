@@ -152,6 +152,7 @@ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
 #define TCG_CT_CONST_ORRI 0x1000
 #define TCG_CT_CONST_ANDI 0x2000
 #define TCG_CT_CONST_CMP  0x4000
+#define TCG_CT_CONST_ADD2 0x8000
 
 #define ALL_GENERAL_REGS  0xffffffffu
 #define ALL_VECTOR_REGS   0xffffffff00000000ull
@@ -162,25 +163,33 @@ static inline bool is_aimm(uint64_t val)
     return (val & ~0xfff) == 0 || (val & ~0xfff000) == 0;
 }
 
-/* Match a constant valid for logical operations.  */
-static inline bool is_limm(uint64_t val)
+/* Return N:immr:imms for a logical immediate, or -1 if not encodable. */
+static inline int encode_limm(TCGType type, uint64_t val)
 {
-    /* Taking a simplified view of the logical immediates for now, ignoring
-       the replication that can happen across the field.  Match bit patterns
-       of the forms
-           0....01....1
-           0..01..10..0
-       and their inverses.  */
+    unsigned shift, ones, width;
+    uint64_t rotated;
 
-    /* Make things easier below, by testing the form with msb clear. */
-    if ((int64_t)val < 0) {
-        val = ~val;
+    if (type == TCG_TYPE_I32) {
+        val = deposit64(val, 32, 32, val);
     }
-    if (val == 0) {
-        return false;
+    if (val == 0 || val == UINT64_MAX) {
+        return -1;
     }
-    val += val & -val;
-    return (val & (val - 1)) == 0;
+
+    /*
+     * Rotate a circular 0-to-1 transition to bit zero. The trailing
+     * ones and leading zeros must form one whole repeating element.
+     */
+    shift = ctz64(val & ~rol64(val, 1));
+    rotated = ror64(val, shift);
+    ones = ctz64(~rotated);
+    width = ones + clz64(rotated);
+    if (width != 64 && (!is_power_of_2(width) || ror64(val, width) != val)) {
+        return -1;
+    }
+
+    return (width == 64) << 12 | (-shift & (width - 1)) << 6 |
+           ((-2 * width) & 63) | (ones - 1);
 }
 
 /* Return true if v16 is a valid 16-bit shifted immediate.  */
@@ -314,10 +323,17 @@ static bool tcg_target_const_match(int64_t val, int ct,
         }
     }
 
-    if ((ct & TCG_CT_CONST_AIMM) && (is_aimm(val) || is_aimm(-val))) {
+    if ((ct & TCG_CT_CONST_AIMM) && (is_aimm(val) || is_aimm(-(uint64_t)val))) {
         return 1;
     }
-    if ((ct & TCG_CT_CONST_LIMM) && is_limm(val)) {
+    if ((ct & TCG_CT_CONST_ADD2) && val >= -0xffffff && val <= 0xffffff) {
+        /* Leave single MOVZ, MOVN and logical immediates to the allocator. */
+        uint64_t bits = val < 0 ? ~val : val;
+
+        return bits > 0xffff && (bits & 0xffff) &&
+               encode_limm(type, val) < 0;
+    }
+    if ((ct & TCG_CT_CONST_LIMM) && encode_limm(type, val) >= 0) {
         return 1;
     }
     if ((ct & TCG_CT_CONST_ZERO) && val == 0) {
@@ -735,9 +751,7 @@ static void tcg_out_insn_3401(TCGContext *s, AArch64Insn insn, TCGType ext,
     tcg_out32(s, insn | ext << 31 | aimm << 10 | rn << 5 | rd);
 }
 
-/* This function can be used for both 3.4.2 (Bitfield) and 3.4.4
-   (Logical immediate).  Both insn groups have N, IMMR and IMMS fields
-   that feed the DecodeBitMasks pseudo function.  */
+/* Bitfield instructions. */
 static void tcg_out_insn_3402(TCGContext *s, AArch64Insn insn, TCGType ext,
                               TCGReg rd, TCGReg rn, int n, int immr, int imms)
 {
@@ -745,7 +759,12 @@ static void tcg_out_insn_3402(TCGContext *s, AArch64Insn insn, TCGType ext,
               | rn << 5 | rd);
 }
 
-#define tcg_out_insn_3404  tcg_out_insn_3402
+static void tcg_out_insn_3404(TCGContext *s, AArch64Insn insn, TCGType ext,
+                              TCGReg rd, TCGReg rn, int enc)
+{
+    tcg_debug_assert(enc >= 0);
+    tcg_out32(s, insn | ext << 31 | enc << 10 | rn << 5 | rd);
+}
 
 static void tcg_out_insn_3403(TCGContext *s, AArch64Insn insn, TCGType ext,
                               TCGReg rd, TCGReg rn, TCGReg rm, int imms)
@@ -921,35 +940,10 @@ static void tcg_out_movr_sp(TCGContext *s, TCGType ext, TCGReg rd, TCGReg rn)
     tcg_out_insn(s, 3401, ADDI, ext, rd, rn, 0);
 }
 
-/* This function is used for the Logical (immediate) instruction group.
-   The value of LIMM must satisfy IS_LIMM.  See the comment above about
-   only supporting simplified logical immediates.  */
 static void tcg_out_logicali(TCGContext *s, AArch64Insn insn, TCGType ext,
                              TCGReg rd, TCGReg rn, uint64_t limm)
 {
-    unsigned h, l, r, c;
-
-    tcg_debug_assert(is_limm(limm));
-
-    h = clz64(limm);
-    l = ctz64(limm);
-    if (l == 0) {
-        r = 0;                  /* form 0....01....1 */
-        c = ctz64(~limm) - 1;
-        if (h == 0) {
-            r = clz64(~limm);   /* form 1..10..01..1 */
-            c += r;
-        }
-    } else {
-        r = 64 - l;             /* form 1....10....0 or 0..01..10..0 */
-        c = r - h - 1;
-    }
-    if (ext == TCG_TYPE_I32) {
-        r &= 31;
-        c &= 31;
-    }
-
-    tcg_out_insn_3404(s, insn, ext, rd, rn, ext, r, c);
+    tcg_out_insn_3404(s, insn, ext, rd, rn, encode_limm(ext, limm));
 }
 
 static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
@@ -1095,10 +1089,9 @@ static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece,
 static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
                          tcg_target_long value)
 {
-    tcg_target_long svalue = value;
     tcg_target_long ivalue = ~value;
     tcg_target_long t0, t1, t2;
-    int s0, s1;
+    int s0, s1, enc;
     AArch64Insn opc;
 
     switch (type) {
@@ -1110,12 +1103,8 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         g_assert_not_reached();
     }
 
-    /* For 32-bit values, discard potential garbage in value.  For 64-bit
-       values within [2**31, 2**32-1], we can create smaller sequences by
-       interpreting this as a negative 32-bit number, while ensuring that
-       the high 32 bits are cleared by setting SF=0.  */
+    /* A W-register write also clears the high half of a 64-bit value. */
     if (type == TCG_TYPE_I32 || (value & ~0xffffffffull) == 0) {
-        svalue = (int32_t)value;
         value = (uint32_t)value;
         ivalue = (uint32_t)ivalue;
         type = TCG_TYPE_I32;
@@ -1131,11 +1120,14 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
         return;
     }
 
-    /* Check for bitfield immediates.  For the benefit of 32-bit quantities,
-       use the sign-extended value.  That lets us match rotated values such
-       as 0xff0000ff with the same 64-bit logic matching 0xffffffffff0000ff. */
-    if (is_limm(svalue)) {
-        tcg_out_logicali(s, I3404_ORRI, type, rd, TCG_REG_XZR, svalue);
+    if (type == TCG_TYPE_I32 && !(ivalue & 0xffff)) {
+        tcg_out_insn(s, 3405, MOVN, type, rd, ivalue >> 16, 16);
+        return;
+    }
+
+    enc = encode_limm(type, value);
+    if (enc >= 0) {
+        tcg_out_insn(s, 3404, ORRI, type, rd, TCG_REG_XZR, enc);
         return;
     }
 
@@ -1577,14 +1569,19 @@ static void tcg_out_extrl_i64_i32(TCGContext *s, TCGReg rd, TCGReg rn)
 
 static void tcg_out_mb(TCGContext *s, unsigned a0)
 {
-    static const uint32_t sync[] = {
-        [0 ... TCG_MO_ALL]            = DMB_ISH | DMB_LD | DMB_ST,
-        [TCG_MO_ST_ST]                = DMB_ISH | DMB_ST,
-        [TCG_MO_LD_LD]                = DMB_ISH | DMB_LD,
-        [TCG_MO_LD_ST]                = DMB_ISH | DMB_LD,
-        [TCG_MO_LD_ST | TCG_MO_LD_LD] = DMB_ISH | DMB_LD,
-    };
-    tcg_out32(s, sync[a0 & TCG_MO_ALL]);
+    switch (a0 & TCG_MO_ALL) {
+    case TCG_MO_ST_ST:
+        tcg_out32(s, DMB_ISH | DMB_ST);
+        break;
+    case TCG_MO_LD_LD:
+    case TCG_MO_LD_ST:
+    case TCG_MO_LD_ST | TCG_MO_LD_LD:
+        tcg_out32(s, DMB_ISH | DMB_LD);
+        break;
+    default:
+        tcg_out32(s, DMB_ISH | DMB_LD | DMB_ST);
+        break;
+    }
 }
 
 typedef struct {
@@ -1659,6 +1656,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
 
     unsigned s_mask = (1u << s_bits) - 1;
     unsigned mem_index = get_mmuidx(oi);
+    int fast_ofs = tlb_mask_table_ofs(s, mem_index);
     TCGReg addr_adj;
     uint64_t compare_mask;
 
@@ -1670,12 +1668,18 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     /* Load CPUTLBDescFast.{mask,table} into {tmp0,tmp1}. */
     QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
     QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);
-    tcg_out_insn(s, 3401, SUBI, addr_type,
-                    TCG_REG_TMP0, TCG_AREG0, -tlb_mask_table_ofs(s, mem_index));
-    tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
-                    TCG_REG_TMP0, 0, 1, 0);
+    /* Low MMU indices are close enough to env for LDP's scaled imm7. */
+    if (addr_type == TCG_TYPE_I64 && fast_ofs >= -512) {
+        tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
+                     TCG_AREG0, fast_ofs, 1, 0);
+    } else {
+        tcg_out_insn(s, 3401, SUBI, addr_type,
+                     TCG_REG_TMP0, TCG_AREG0, -fast_ofs);
+        tcg_out_insn(s, 3314, LDP, TCG_REG_TMP0, TCG_REG_TMP1,
+                     TCG_REG_TMP0, 0, 1, 0);
+    }
 
-    /* Extract the TLB index from the address into X0.  */
+    /* Extract the TLB index from the address into TMP0.  */
     tcg_out_insn(s, 3502S, AND_LSR, TCG_TYPE_I64,
                     TCG_REG_TMP0, TCG_REG_TMP0, addr_reg,
                     TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
@@ -2025,15 +2029,25 @@ static void tgen_add(TCGContext *s, TCGType type,
 static void tgen_addi(TCGContext *s, TCGType type,
                       TCGReg a0, TCGReg a1, tcg_target_long a2)
 {
-    if (a2 >= 0) {
-        tcg_out_insn(s, 3401, ADDI, type, a0, a1, a2);
-    } else {
-        tcg_out_insn(s, 3401, SUBI, type, a0, a1, -a2);
+    AArch64Insn insn;
+    uint64_t imm;
+
+    if (type == TCG_TYPE_I32) {
+        a2 = (int32_t)a2;
     }
+    insn = a2 < 0 ? I3401_SUBI : I3401_ADDI;
+    imm = a2 < 0 ? -a2 : a2;
+    /* Only plain ADD can split the offset without changing carry-out. */
+    if (imm > 0xfff && (imm & 0xfff)) {
+        tcg_out_insn_3401(s, insn, type, a0, a1, imm & ~0xfff);
+        a1 = a0;
+        imm &= 0xfff;
+    }
+    tcg_out_insn_3401(s, insn, type, a0, a1, imm);
 }
 
 static const TCGOutOpBinary outop_add = {
-    .base.static_constraint = C_O1_I2(r, r, rA),
+    .base.static_constraint = C_O1_I2(r, r, rAD),
     .out_rrr = tgen_add,
     .out_rri = tgen_addi,
 };

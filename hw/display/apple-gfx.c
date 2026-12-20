@@ -356,6 +356,10 @@ static void apple_gfx_copy_to_console(DisplaySurface *surface,
     uint8_t *dst = surface_data(surface);
 
     /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
+    if (src_stride == row_bytes && dst_stride == row_bytes) {
+        memcpy(dst, pixels, row_bytes * height);
+        return;
+    }
     for (uint32_t y = 0; y < height; y++) {
         memcpy(dst + (size_t)y * dst_stride,
                pixels + (size_t)y * src_stride, row_bytes);

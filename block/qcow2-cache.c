@@ -37,9 +37,15 @@ typedef struct Qcow2CachedTable {
 
 struct Qcow2Cache {
     Qcow2CachedTable       *entries;
+    /* Bucket heads and links store the entry index + 1, zero ends a chain. */
+    int32_t                *buckets;
+    int32_t                *next;
+    int                     hash_shift;
+    int                     last_hit_idx;
     struct Qcow2Cache      *depends;
     int                     size;
     int                     table_size;
+    int                     table_bits;
     bool                    depends_on_flush;
     void                   *table_array;
     uint64_t                lru_counter;
@@ -53,10 +59,51 @@ static inline void *qcow2_cache_get_table_addr(Qcow2Cache *c, int table)
 
 static inline int qcow2_cache_get_table_idx(Qcow2Cache *c, void *table)
 {
-    ptrdiff_t table_offset = (uint8_t *) table - (uint8_t *) c->table_array;
-    int idx = table_offset / c->table_size;
-    assert(idx >= 0 && idx < c->size && table_offset % c->table_size == 0);
+    size_t table_offset = (uint8_t *) table - (uint8_t *) c->table_array;
+    size_t idx = table_offset >> c->table_bits;
+    assert(idx < c->size && !(table_offset & (c->table_size - 1)));
     return idx;
+}
+
+static inline int32_t *qcow2_cache_bucket(Qcow2Cache *c, uint64_t offset)
+{
+    /* Take high bits so that regularly spaced tables spread across buckets. */
+    uint64_t key = offset >> c->table_bits;
+    return &c->buckets[(key * 0x9e3779b97f4a7c15ULL) >> c->hash_shift];
+}
+
+static inline int qcow2_cache_lookup(Qcow2Cache *c, uint64_t offset)
+{
+    int i = c->last_hit_idx;
+
+    /* The hint always names a slot. Invalidation clears the slot's offset. */
+    if (c->entries[i].offset == offset) {
+        return i;
+    }
+    for (i = *qcow2_cache_bucket(c, offset) - 1; i >= 0; i = c->next[i] - 1) {
+        if (c->entries[i].offset == offset) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void qcow2_cache_remove(Qcow2Cache *c, int i)
+{
+    uint64_t offset = c->entries[i].offset;
+    int32_t *link;
+
+    if (!offset) {
+        return;
+    }
+
+    link = qcow2_cache_bucket(c, offset);
+    while (*link != i + 1) {
+        assert(*link);
+        link = &c->next[*link - 1];
+    }
+    *link = c->next[i];
+    c->entries[i].offset = 0;
 }
 
 static inline const char *qcow2_cache_get_name(BDRVQcow2State *s, Qcow2Cache *c)
@@ -106,7 +153,7 @@ void qcow2_cache_clean_unused(Qcow2Cache *c)
 
         /* And count how many we can clean in a row */
         while (i < c->size && can_clean_entry(c, i)) {
-            c->entries[i].offset = 0;
+            qcow2_cache_remove(c, i);
             c->entries[i].lru_counter = 0;
             i++;
             to_clean++;
@@ -125,26 +172,37 @@ Qcow2Cache *qcow2_cache_create(BlockDriverState *bs, int num_tables,
 {
     BDRVQcow2State *s = bs->opaque;
     Qcow2Cache *c;
+    uint64_t buckets = 2 * pow2ceil(num_tables);
 
     assert(num_tables > 0);
     assert(is_power_of_2(table_size));
     assert(table_size >= (1 << MIN_CLUSTER_BITS));
     assert(table_size <= s->cluster_size);
 
+    if (buckets + num_tables > SIZE_MAX / sizeof(*c->buckets) ||
+        num_tables > SIZE_MAX / table_size) {
+        return NULL;
+    }
+
     c = g_new0(Qcow2Cache, 1);
     c->size = num_tables;
     c->table_size = table_size;
+    c->table_bits = ctz32(table_size);
+    c->hash_shift = 64 - ctz64(buckets);
+    c->buckets = g_try_new0(int32_t, buckets + num_tables);
     c->entries = g_try_new0(Qcow2CachedTable, num_tables);
     c->table_array = qemu_try_blockalign(bs->file->bs,
                                          (size_t) num_tables * c->table_size);
 
-    if (!c->entries || !c->table_array) {
+    if (!c->buckets || !c->entries || !c->table_array) {
         qemu_vfree(c->table_array);
+        g_free(c->buckets);
         g_free(c->entries);
         g_free(c);
-        c = NULL;
+        return NULL;
     }
 
+    c->next = c->buckets + buckets;
     return c;
 }
 
@@ -157,6 +215,7 @@ int qcow2_cache_destroy(Qcow2Cache *c)
     }
 
     qemu_vfree(c->table_array);
+    g_free(c->buckets);
     g_free(c->entries);
     g_free(c);
 
@@ -312,12 +371,46 @@ int qcow2_cache_empty(BlockDriverState *bs, Qcow2Cache *c)
         c->entries[i].offset = 0;
         c->entries[i].lru_counter = 0;
     }
+    memset(c->buckets, 0, (c->next - c->buckets) * sizeof(*c->buckets));
 
     qcow2_cache_table_release(c, 0, c->size);
 
     c->lru_counter = 0;
 
     return 0;
+}
+
+static int qcow2_cache_find_victim(Qcow2Cache *c, uint64_t offset)
+{
+    uint64_t min_lru_counter = UINT64_MAX;
+    int min_lru_index = -1;
+
+    /* Preserve the circular scan order for ties, including empty slots. */
+    int lookup_index = ((offset >> c->table_bits) * 4) % c->size;
+
+    for (int pass = 0; pass < 2; pass++) {
+        int end = pass ? lookup_index : c->size;
+
+        for (int i = pass ? 0 : lookup_index; i < end; i++) {
+            const Qcow2CachedTable *t = &c->entries[i];
+
+            if (t->ref == 0 && t->lru_counter < min_lru_counter) {
+                if (!t->lru_counter) {
+                    return i;
+                }
+                min_lru_counter = t->lru_counter;
+                min_lru_index = i;
+            }
+        }
+    }
+
+    if (min_lru_index == -1) {
+        /* This can't happen in current synchronous code, but leave the check
+         * here as a reminder for whoever starts using AIO with the cache */
+        abort();
+    }
+
+    return min_lru_index;
 }
 
 static int GRAPH_RDLOCK
@@ -327,46 +420,27 @@ qcow2_cache_do_get(BlockDriverState *bs, Qcow2Cache *c, uint64_t offset,
     BDRVQcow2State *s = bs->opaque;
     int i;
     int ret;
-    int lookup_index;
-    uint64_t min_lru_counter = UINT64_MAX;
-    int min_lru_index = -1;
+    int32_t *bucket;
 
     assert(offset != 0);
 
     trace_qcow2_cache_get(qemu_coroutine_self(), c == s->l2_table_cache,
                           offset, read_from_disk);
 
-    if (!QEMU_IS_ALIGNED(offset, c->table_size)) {
+    if (offset & (c->table_size - 1)) {
         qcow2_signal_corruption(bs, true, -1, -1, "Cannot get entry from %s "
                                 "cache: Offset %#" PRIx64 " is unaligned",
                                 qcow2_cache_get_name(s, c), offset);
         return -EIO;
     }
 
-    /* Check if the table is already cached */
-    i = lookup_index = (offset / c->table_size * 4) % c->size;
-    do {
-        const Qcow2CachedTable *t = &c->entries[i];
-        if (t->offset == offset) {
-            goto found;
-        }
-        if (t->ref == 0 && t->lru_counter < min_lru_counter) {
-            min_lru_counter = t->lru_counter;
-            min_lru_index = i;
-        }
-        if (++i == c->size) {
-            i = 0;
-        }
-    } while (i != lookup_index);
-
-    if (min_lru_index == -1) {
-        /* This can't happen in current synchronous code, but leave the check
-         * here as a reminder for whoever starts using AIO with the cache */
-        abort();
+    i = qcow2_cache_lookup(c, offset);
+    if (i >= 0) {
+        goto found;
     }
 
     /* Cache miss: write a table back and replace it */
-    i = min_lru_index;
+    i = qcow2_cache_find_victim(c, offset);
     trace_qcow2_cache_get_replace_entry(qemu_coroutine_self(),
                                         c == s->l2_table_cache, i);
 
@@ -377,7 +451,12 @@ qcow2_cache_do_get(BlockDriverState *bs, Qcow2Cache *c, uint64_t offset,
 
     trace_qcow2_cache_get_read(qemu_coroutine_self(),
                                c == s->l2_table_cache, i);
-    c->entries[i].offset = 0;
+    /*
+     * Metadata access is serialized by the caller. The clean timer may
+     * unlink other entries during I/O, so keep this slot unindexed until
+     * the read succeeds and fetch the bucket head only then.
+     */
+    qcow2_cache_remove(c, i);
     if (read_from_disk) {
         if (c == s->l2_table_cache) {
             BLKDBG_EVENT(bs->file, BLKDBG_L2_LOAD);
@@ -391,9 +470,13 @@ qcow2_cache_do_get(BlockDriverState *bs, Qcow2Cache *c, uint64_t offset,
     }
 
     c->entries[i].offset = offset;
+    bucket = qcow2_cache_bucket(c, offset);
+    c->next[i] = *bucket;
+    *bucket = i + 1;
 
     /* And return the right table */
 found:
+    c->last_hit_idx = i;
     c->entries[i].ref++;
     *table = qcow2_cache_get_table_addr(c, i);
 
@@ -440,6 +523,12 @@ void *qcow2_cache_is_table_offset(Qcow2Cache *c, uint64_t offset)
 {
     int i;
 
+    if (offset) {
+        i = qcow2_cache_lookup(c, offset);
+        return i < 0 ? NULL : qcow2_cache_get_table_addr(c, i);
+    }
+
+    /* Offset zero matches the first unused slot, which isn't indexed. */
     for (i = 0; i < c->size; i++) {
         if (c->entries[i].offset == offset) {
             return qcow2_cache_get_table_addr(c, i);
@@ -454,7 +543,7 @@ void qcow2_cache_discard(Qcow2Cache *c, void *table)
 
     assert(c->entries[i].ref == 0);
 
-    c->entries[i].offset = 0;
+    qcow2_cache_remove(c, i);
     c->entries[i].lru_counter = 0;
     c->entries[i].dirty = false;
 

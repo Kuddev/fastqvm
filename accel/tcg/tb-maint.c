@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/interval-tree.h"
 #include "qemu/qtree.h"
 #include "exec/cputlb.h"
@@ -64,10 +65,14 @@ static bool tb_cmp(const void *ap, const void *bp)
             tb_page_addr1(a) == tb_page_addr1(b));
 }
 
+static bool lazy_jmp_inval;
+
 void tb_htable_init(void)
 {
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
+    const char *e = getenv("VPHONE_JC_LAZY_INVAL");
 
+    lazy_jmp_inval = !(e && *e == '0');
     qht_init(&tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
 #ifdef _WIN32
     track_invalidations = !g_strcmp0(g_getenv("FASTQVM_CPU_PROFILE"), "1");
@@ -131,7 +136,7 @@ void page_table_config_init(void)
     assert(v_l2_levels >= 0);
 }
 
-static PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc)
+static PageDesc *page_find_leaf(tb_page_addr_t index, bool alloc)
 {
     PageDesc *pd;
     void **lp;
@@ -183,7 +188,30 @@ static PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc)
         }
     }
 
-    return pd + (index & (V_L2_SIZE - 1));
+    return pd;
+}
+
+/*
+ * Published leaves live for the process lifetime. Even a full TB flush
+ * clears the lists in place. Cache only the address, never a miss, lock
+ * state or first_tb. A miss still walks the RCU-published radix tree.
+ */
+static inline PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc)
+{
+    static __thread tb_page_addr_t cached_index = -1;
+    static __thread PageDesc *cached_leaf;
+    tb_page_addr_t leaf = index >> V_L2_BITS;
+
+    if (unlikely(leaf != cached_index)) {
+        PageDesc *pd = page_find_leaf(index, alloc);
+
+        if (!pd) {
+            return NULL;
+        }
+        cached_leaf = pd;
+        cached_index = leaf;
+    }
+    return cached_leaf + (index & (V_L2_SIZE - 1));
 }
 
 static inline PageDesc *page_find(tb_page_addr_t index)
@@ -212,27 +240,20 @@ struct page_entry {
 
 /**
  * struct page_collection - tracks a set of pages (i.e. &struct page_entry's)
- * @tree:   Binary search tree (BST) of the pages, with key == page index
- * @max:    Pointer to the page in @tree with the highest page index
+ * @tree: ordered lock set on overflow or retry
+ * @max: highest page index already added
+ * @count: number of entries in @small
+ * @small: insertion-order storage for short, uncontended ranges
  *
- * To avoid deadlock we lock pages in ascending order of page index.
- * When operating on a set of pages, we need to keep track of them so that
- * we can lock them in order and also unlock them later. For this we collect
- * pages (i.e. &struct page_entry's) in a binary search @tree. Given that the
- * @tree implementation we use does not provide an O(1) operation to obtain the
- * highest-ranked element, we use @max to keep track of the inserted page
- * with the highest index. This is valuable because if a page is not in
- * the tree and its index is higher than @max's, then we can lock it
- * without breaking the locking order rule.
- *
- * Note on naming: 'struct page_set' would be shorter, but we already have a few
- * page_set_*() helpers, so page_collection is used instead to avoid confusion.
- *
- * See also: page_collection_lock().
+ * Blocking acquisitions must be in ascending physical page order. An
+ * out-of-order trylock failure promotes the entire set (including the
+ * failed entry) to the tree before dropping locks and retrying in order.
  */
 struct page_collection {
     QTree *tree;
-    struct page_entry *max;
+    tb_page_addr_t max;
+    unsigned count;
+    struct page_entry small[16];
 };
 
 typedef int PageForEachNext;
@@ -241,46 +262,36 @@ typedef int PageForEachNext;
 
 #ifdef CONFIG_DEBUG_TCG
 
-static __thread GHashTable *ht_pages_locked_debug;
-
-static void ht_pages_locked_debug_init(void)
+static GHashTable *locked_pages(void)
 {
-    if (ht_pages_locked_debug) {
-        return;
+    static GPrivate tables = G_PRIVATE_INIT((GDestroyNotify)g_hash_table_unref);
+    GHashTable *pages = g_private_get(&tables);
+
+    if (!pages) {
+        pages = g_hash_table_new(NULL, NULL);
+        g_private_set(&tables, pages);
     }
-    ht_pages_locked_debug = g_hash_table_new(NULL, NULL);
-}
-
-static bool page_is_locked(const PageDesc *pd)
-{
-    PageDesc *found;
-
-    ht_pages_locked_debug_init();
-    found = g_hash_table_lookup(ht_pages_locked_debug, pd);
-    return !!found;
+    return pages;
 }
 
 static void page_lock__debug(PageDesc *pd)
 {
-    ht_pages_locked_debug_init();
-    assert(!page_is_locked(pd));
-    g_hash_table_insert(ht_pages_locked_debug, pd, pd);
+    bool added = g_hash_table_add(locked_pages(), pd);
+
+    assert(added);
 }
 
 static void page_unlock__debug(const PageDesc *pd)
 {
-    bool removed;
+    bool removed = g_hash_table_remove(locked_pages(), pd);
 
-    ht_pages_locked_debug_init();
-    assert(page_is_locked(pd));
-    removed = g_hash_table_remove(ht_pages_locked_debug, pd);
     assert(removed);
 }
 
 static void do_assert_page_locked(const PageDesc *pd,
                                   const char *file, int line)
 {
-    if (unlikely(!page_is_locked(pd))) {
+    if (unlikely(!g_hash_table_contains(locked_pages(), pd))) {
         error_report("assert_page_lock: PageDesc %p not locked @ %s:%d",
                      pd, file, line);
         abort();
@@ -290,8 +301,7 @@ static void do_assert_page_locked(const PageDesc *pd,
 
 void assert_no_pages_locked(void)
 {
-    ht_pages_locked_debug_init();
-    assert(g_hash_table_size(ht_pages_locked_debug) == 0);
+    assert(g_hash_table_size(locked_pages()) == 0);
 }
 
 #else /* !CONFIG_DEBUG_TCG */
@@ -410,17 +420,6 @@ void tb_unlock_pages(TranslationBlock *tb)
     page_unlock(page_find_alloc(pindex0, false));
 }
 
-static inline struct page_entry *
-page_entry_new(PageDesc *pd, tb_page_addr_t index)
-{
-    struct page_entry *pe = g_malloc(sizeof(*pe));
-
-    pe->index = index;
-    pe->pd = pd;
-    pe->locked = false;
-    return pe;
-}
-
 static void page_entry_destroy(gpointer p)
 {
     struct page_entry *pe = p;
@@ -467,45 +466,6 @@ static gboolean page_entry_unlock(gpointer key, gpointer value, gpointer data)
     return FALSE;
 }
 
-/*
- * Trylock a page, and if successful, add the page to a collection.
- * Returns true ("busy") if the page could not be locked; false otherwise.
- */
-static bool page_trylock_add(struct page_collection *set, tb_page_addr_t addr)
-{
-    tb_page_addr_t index = addr >> TARGET_PAGE_BITS;
-    struct page_entry *pe;
-    PageDesc *pd;
-
-    pe = q_tree_lookup(set->tree, &index);
-    if (pe) {
-        return false;
-    }
-
-    pd = page_find(index);
-    if (pd == NULL) {
-        return false;
-    }
-
-    pe = page_entry_new(pd, index);
-    q_tree_insert(set->tree, &pe->index, pe);
-
-    /*
-     * If this is either (1) the first insertion or (2) a page whose index
-     * is higher than any other so far, just lock the page and move on.
-     */
-    if (set->max == NULL || pe->index > set->max->index) {
-        set->max = pe;
-        do_page_entry_lock(pe);
-        return false;
-    }
-    /*
-     * Try to acquire out-of-order lock; if busy, return busy so that we acquire
-     * locks in order.
-     */
-    return page_entry_trylock(pe);
-}
-
 static gint tb_page_addr_cmp(gconstpointer ap, gconstpointer bp, gpointer udata)
 {
     tb_page_addr_t a = *(const tb_page_addr_t *)ap;
@@ -519,31 +479,115 @@ static gint tb_page_addr_cmp(gconstpointer ap, gconstpointer bp, gpointer udata)
     return 1;
 }
 
+static struct page_entry *page_collection_lookup(struct page_collection *set,
+                                                  tb_page_addr_t index)
+{
+    if (set->tree) {
+        return q_tree_lookup(set->tree, &index);
+    }
+    if (set->count) {
+        tb_page_addr_t offset = index - set->small[0].index;
+
+        /* Contiguous ranges usually have no holes or extra pages. */
+        if (offset < set->count && set->small[offset].index == index) {
+            return &set->small[offset];
+        }
+    }
+    for (unsigned i = 0; i < set->count; i++) {
+        if (set->small[i].index == index) {
+            return &set->small[i];
+        }
+    }
+    return NULL;
+}
+
+static void page_collection_promote(struct page_collection *set)
+{
+    if (!set->tree) {
+        set->tree = q_tree_new_full(tb_page_addr_cmp, NULL, NULL,
+                                    page_entry_destroy);
+        for (unsigned i = 0; i < set->count; i++) {
+            struct page_entry *pe = g_new(struct page_entry, 1);
+
+            *pe = set->small[i];
+            q_tree_insert(set->tree, &pe->index, pe);
+        }
+    }
+}
+
+/* Return true if an out-of-order acquisition would block. */
+static bool page_trylock_add(struct page_collection *set, tb_page_addr_t index,
+                             PageDesc *pd)
+{
+    struct page_entry *pe;
+
+    if (index <= set->max && page_collection_lookup(set, index)) {
+        return false;
+    }
+    if (!pd) {
+        /* The other page of a linked TB is necessarily allocated. */
+        pd = page_find(index);
+        assert(pd);
+    }
+    if (!set->tree && set->count < ARRAY_SIZE(set->small)) {
+        pe = &set->small[set->count++];
+    } else {
+        page_collection_promote(set);
+        pe = g_new(struct page_entry, 1);
+    }
+    *pe = (struct page_entry) { .pd = pd, .index = index };
+    if (set->tree) {
+        q_tree_insert(set->tree, &pe->index, pe);
+    }
+    if (index >= set->max) {
+        set->max = index;
+        do_page_entry_lock(pe);
+        return false;
+    }
+    return page_entry_trylock(pe);
+}
+
+/* The interval is clipped to the page whose list we are walking. A TB
+ * mapping both virtual pages to this page has only its first list entry. */
+static inline bool tb_page_overlaps(const TranslationBlock *tb, int n,
+                                    tb_page_addr_t start, tb_page_addr_t last)
+{
+    tb_page_addr_t first = tb_page_addr0(tb);
+    tb_page_addr_t end = first + tb->size - 1;
+
+    if (n == 0) {
+        if (first <= last) {
+            return end >= start;
+        }
+        if (likely(tb_page_addr1(tb) == -1)) {
+            return false;
+        }
+    }
+    return tb_page_addr1(tb) == (start & TARGET_PAGE_MASK) &&
+           (start & ~TARGET_PAGE_MASK) <= (end & ~TARGET_PAGE_MASK);
+}
+
 /*
  * Lock a range of pages ([@start,@last]) as well as the pages of all
  * intersecting TBs.
  * Locking order: acquire locks in ascending order of page index.
  */
-static struct page_collection *page_collection_lock(tb_page_addr_t start,
-                                                    tb_page_addr_t last)
+static void page_collection_lock(struct page_collection *set,
+                                 tb_page_addr_t start, tb_page_addr_t last)
 {
-    struct page_collection *set = g_malloc(sizeof(*set));
-    tb_page_addr_t index;
+    tb_page_addr_t index, index_last = last >> TARGET_PAGE_BITS;
     PageDesc *pd;
 
-    start >>= TARGET_PAGE_BITS;
-    last >>= TARGET_PAGE_BITS;
     assert(start <= last);
 
-    set->tree = q_tree_new_full(tb_page_addr_cmp, NULL, NULL,
-                                page_entry_destroy);
-    set->max = NULL;
+    set->tree = NULL;
+    set->max = 0;
+    set->count = 0;
     assert_no_pages_locked();
 
  retry:
-    q_tree_foreach(set->tree, page_entry_lock, NULL);
-
-    for (index = start; index <= last; index++) {
+    for (index = start >> TARGET_PAGE_BITS; index <= index_last; index++) {
+        tb_page_addr_t base = index << TARGET_PAGE_BITS;
         TranslationBlock *tb;
         PageForEachNext n;
 
@@ -551,29 +595,41 @@ static struct page_collection *page_collection_lock(tb_page_addr_t start,
         if (pd == NULL) {
             continue;
         }
-        if (page_trylock_add(set, index << TARGET_PAGE_BITS)) {
-            q_tree_foreach(set->tree, page_entry_unlock, NULL);
-            goto retry;
+        if (page_trylock_add(set, index, pd)) {
+            goto busy;
         }
         assert_page_locked(pd);
         PAGE_FOR_EACH_TB(unused, unused, pd, tb, n) {
-            if (page_trylock_add(set, tb_page_addr0(tb)) ||
-                (tb_page_addr1(tb) != -1 &&
-                 page_trylock_add(set, tb_page_addr1(tb)))) {
-                /* drop all locks, and reacquire in order */
-                q_tree_foreach(set->tree, page_entry_unlock, NULL);
-                goto retry;
+            /* This page is already locked. Only an intersecting TB can
+             * require removal from a second page list. */
+            if (tb_page_addr1(tb) != -1 &&
+                tb_page_overlaps(tb, n, MAX(base, start),
+                                 MIN(base | ~TARGET_PAGE_MASK, last)) &&
+                page_trylock_add(set, tb->page_addr[n ^ 1] >> TARGET_PAGE_BITS,
+                                 NULL)) {
+                goto busy;
             }
         }
     }
-    return set;
+    return;
+
+ busy:
+    page_collection_promote(set);
+    q_tree_foreach(set->tree, page_entry_unlock, NULL);
+    q_tree_foreach(set->tree, page_entry_lock, NULL);
+    goto retry;
 }
 
 static void page_collection_unlock(struct page_collection *set)
 {
-    /* entries are unlocked and freed via page_entry_destroy */
-    q_tree_destroy(set->tree);
-    g_free(set);
+    if (set->tree) {
+        /* Entries are unlocked and freed by page_entry_destroy. */
+        q_tree_destroy(set->tree);
+    } else {
+        for (unsigned i = 0; i < set->count; i++) {
+            page_unlock(set->small[i].pd);
+        }
+    }
 }
 
 /* Set to NULL all the 'first_tb' fields in all PageDescs. */
@@ -634,20 +690,6 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
     }
 }
 
-static void tb_record(TranslationBlock *tb)
-{
-    tb_page_addr_t paddr0 = tb_page_addr0(tb);
-    tb_page_addr_t paddr1 = tb_page_addr1(tb);
-    tb_page_addr_t pindex0 = paddr0 >> TARGET_PAGE_BITS;
-    tb_page_addr_t pindex1 = paddr1 >> TARGET_PAGE_BITS;
-
-    assert(paddr0 != -1);
-    if (unlikely(paddr1 != -1) && pindex0 != pindex1) {
-        tb_page_add(page_find_alloc(pindex1, false), tb, 1);
-    }
-    tb_page_add(page_find_alloc(pindex0, false), tb, 0);
-}
-
 static void tb_page_remove(PageDesc *pd, TranslationBlock *tb)
 {
     TranslationBlock *tb1;
@@ -666,18 +708,22 @@ static void tb_page_remove(PageDesc *pd, TranslationBlock *tb)
     assert_not_reached();
 }
 
-static void tb_remove(TranslationBlock *tb)
+static void tb_remove(TranslationBlock *tb, TBLink *link, int n)
 {
-    tb_page_addr_t paddr0 = tb_page_addr0(tb);
-    tb_page_addr_t paddr1 = tb_page_addr1(tb);
-    tb_page_addr_t pindex0 = paddr0 >> TARGET_PAGE_BITS;
-    tb_page_addr_t pindex1 = paddr1 >> TARGET_PAGE_BITS;
+    tb_page_addr_t first = tb_page_addr0(tb);
+    tb_page_addr_t second = tb_page_addr1(tb);
 
-    assert(paddr0 != -1);
-    if (unlikely(paddr1 != -1) && pindex0 != pindex1) {
-        tb_page_remove(page_find_alloc(pindex1, false), tb);
+    assert(first != -1);
+    if (link) {
+        *link = tb->page_next[n];
+    } else {
+        tb_page_remove(page_find(first >> TARGET_PAGE_BITS), tb);
     }
-    tb_page_remove(page_find_alloc(pindex0, false), tb);
+    if (unlikely(second != -1) && ((first ^ second) & TARGET_PAGE_MASK)) {
+        /* Only the opposite list needs a search. Direct invalidation
+         * passes n == 0 and has already removed the first entry. */
+        tb_page_remove(page_find(tb->page_addr[n ^ 1] >> TARGET_PAGE_BITS), tb);
+    }
 }
 
 /*
@@ -730,20 +776,14 @@ void queue_tb_flush(CPUState *cs)
 }
 
 /* remove @orig from its @n_orig-th jump list */
-static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+static void __attribute__((noinline))
+tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig, TBLink ptr,
+                        TranslationBlock *dest)
 {
-    TBLink ptr, ptr_locked;
-    TranslationBlock *dest;
+    TBLink ptr_locked;
     TranslationBlock *tb;
     TBLink *pprev;
     int n;
-
-    /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
-    ptr = qatomic_or_fetch(&orig->jmp_dest[n_orig], 1);
-    dest = tb_link_ptr(ptr, NULL);
-    if (dest == NULL) {
-        return;
-    }
 
     qemu_spin_lock(&dest->jmp_lock);
     /*
@@ -758,7 +798,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
          * tb_jump_unlink(dest). Seeing here another destination would be a bug,
          * because we set the LSB above.
          */
-        assert(ptr_locked == 1 && dest->cflags & CF_INVALID);
+        assert(ptr_locked == 1 && (tb_cflags(dest) & CF_INVALID));
         return;
     }
     /*
@@ -813,36 +853,22 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     qemu_spin_unlock(&dest->jmp_lock);
 }
 
-static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+static void tb_jmp_cache_inval_tb(TranslationBlock *tb, uint32_t cflags)
 {
     CPUState *cpu;
 
-    if (tb_cflags(tb) & CF_PCREL) {
-        static int lazy = -1;
+    if (likely(cflags & CF_PCREL)) {
+        /* Any virtual address can name this TB. Pair CF_INVALID with the
+         * reader's barrier even if an eager flush races an owner fill. */
+        smp_wmb();
+        CPU_FOREACH(cpu) {
+            CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-        if (unlikely(lazy < 0)) {
-            const char *e = getenv("VPHONE_JC_LAZY_INVAL");
-            lazy = !(e && *e == '0');
-        }
-        /* A TB may be at any virtual address */
-        if (lazy) {
-            /*
-             * vphone-linux: each CPU starts a new epoch at its next lookup
-             * (tb-jmp-cache.h 'inval'): emptying 2^17 entries on every CPU
-             * for each invalidation was 8% of QEMU during app switches.
-             * CF_INVALID is set before this barrier.
-             */
-            smp_wmb();
-            CPU_FOREACH(cpu) {
-                CPUJumpCache *jc = cpu->tb_jmp_cache;
-
-                if (jc) {
-                    qatomic_inc(&jc->inval);
+            if (jc) {
+                qatomic_inc(&jc->inval);
+                if (unlikely(!lazy_jmp_inval)) {
+                    tcg_flush_jmp_cache(cpu);
                 }
-            }
-        } else {
-            CPU_FOREACH(cpu) {
-                tcg_flush_jmp_cache(cpu);
             }
         }
     } else {
@@ -851,26 +877,40 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
         CPU_FOREACH(cpu) {
             CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
+            if (!jc) {
+                continue;
             }
+            /* Do not evict a replacement published by the owner. */
+            if (qatomic_read(&jc->array[h].tb) == tb) {
+                qatomic_cmpxchg(&jc->array[h].tb, tb, NULL);
+            }
+#ifdef VPHONE_IBC_HAS_VICTIM
+            if (qatomic_read(&jc->array[h].victim) == tb) {
+                qatomic_cmpxchg(&jc->array[h].victim, tb, NULL);
+            }
+#endif
         }
     }
 }
 
-/*
- * If @rm_from_page_list is set, call with the TB's pages'
- * locks held.
- */
-static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+/* Hold the page locks when removing from page lists. @link is the
+ * iterator's current link on @page, if available. */
+static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list,
+                                  TBLink *link, int page)
 {
-    uint32_t h;
+    uint32_t h, orig_cflags;
     tb_page_addr_t phys_pc;
-    uint32_t orig_cflags = tb_cflags(tb);
+    bool incoming;
 
-    /* make sure no further incoming jumps will be chained to this TB */
     qemu_spin_lock(&tb->jmp_lock);
-    qatomic_set(&tb->cflags, tb->cflags | CF_INVALID);
+    orig_cflags = tb_cflags(tb);
+    if (unlikely(orig_cflags & CF_INVALID)) {
+        qemu_spin_unlock(&tb->jmp_lock);
+        return;
+    }
+    qatomic_set(&tb->cflags, orig_cflags | CF_INVALID);
+    /* No new incoming jumps can be added after CF_INVALID is visible. */
+    incoming = tb->jmp_list_head != 0;
     qemu_spin_unlock(&tb->jmp_lock);
 
     /* remove the TB from the hash list */
@@ -888,30 +928,37 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
 
     /* remove the TB from the page list */
     if (rm_from_page_list) {
-        tb_remove(tb);
+        tb_remove(tb, link, page);
     }
 
-    /* remove the TB from the hash list */
-    tb_jmp_cache_inval_tb(tb);
+    tb_jmp_cache_inval_tb(tb, orig_cflags);
 
-    /* suppress this TB from the jump lists */
+    /* Close each generated exit even if it has no destination. A concurrent
+     * linker must lose its CAS or publish a link for us to remove. */
+#pragma GCC unroll 5
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
         if (tb->jmp_reset_offset[n] != TB_JMP_OFFSET_INVALID) {
-            tb_remove_from_jmp_list(tb, n);
+            TBLink ptr = qatomic_or_fetch(&tb->jmp_dest[n], 1);
+            TranslationBlock *dest = tb_link_ptr(ptr, NULL);
+
+            if (dest) {
+                tb_remove_from_jmp_list(tb, n, ptr, dest);
+            }
         }
     }
 
     /* suppress any remaining jumps to this TB */
-    tb_jmp_unlink(tb);
+    if (incoming) {
+        tb_jmp_unlink(tb);
+    }
 
-    qatomic_set(&tb_ctx.tb_phys_invalidate_count,
-                tb_ctx.tb_phys_invalidate_count + 1);
+    qatomic_inc(&tb_ctx.tb_phys_invalidate_count);
 }
 
-static void tb_phys_invalidate__locked(TranslationBlock *tb)
+static void tb_phys_invalidate__locked(TranslationBlock *tb, TBLink *link, int n)
 {
     qemu_thread_jit_write();
-    do_tb_phys_invalidate(tb, true);
+    do_tb_phys_invalidate(tb, true, link, n);
     qemu_thread_jit_execute();
 }
 
@@ -922,10 +969,10 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
 {
     if (page_addr == -1 && tb_page_addr0(tb) != -1) {
         tb_lock_pages(tb);
-        do_tb_phys_invalidate(tb, true);
+        do_tb_phys_invalidate(tb, true, NULL, 0);
         tb_unlock_pages(tb);
     } else {
-        do_tb_phys_invalidate(tb, false);
+        do_tb_phys_invalidate(tb, false, NULL, 0);
     }
 }
 
@@ -940,11 +987,19 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
 TranslationBlock *tb_link_page(TranslationBlock *tb)
 {
     void *existing_tb = NULL;
+    tb_page_addr_t first = tb_page_addr0(tb) >> TARGET_PAGE_BITS;
+    tb_page_addr_t second = tb_page_addr1(tb) >> TARGET_PAGE_BITS;
+    PageDesc *p0 = page_find(first), *p1 = NULL;
     uint32_t h;
 
     tcg_debug_assert(!(tb->cflags & CF_INVALID));
 
-    tb_record(tb);
+    assert(tb_page_addr0(tb) != -1);
+    if (unlikely(tb_page_addr1(tb) != -1) && first != second) {
+        p1 = page_find(second);
+        tb_page_add(p1, tb, 1);
+    }
+    tb_page_add(p0, tb, 0);
 
     /* add in the hash table */
     h = tb_hash_func(tb_page_addr0(tb), (tb->cflags & CF_PCREL ? 0 : tb->pc),
@@ -964,137 +1019,140 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
     }
 #endif
 
-    /* remove TB from the page(s) if we couldn't insert it */
+    /* Both list heads are still ours under the translation page locks. */
     if (unlikely(existing_tb)) {
-        tb_remove(tb);
-        tb_unlock_pages(tb);
-        return existing_tb;
+        p0->first_tb = tb->page_next[0];
+        if (p1) {
+            p1->first_tb = tb->page_next[1];
+        }
+        tb = existing_tb;
     }
-
-    tb_unlock_pages(tb);
+    if (p1) {
+        page_unlock(p1);
+    }
+    page_unlock(p0);
     return tb;
 }
 
 /*
- * @p must be non-NULL.
- * Call with all @pages locked.
- * (@cpu, @retaddr) may be (NULL, 0) outside of a cpu context,
- * in which case precise_smc need not be detected.
+ * Return false if removing an intersecting TB would require another lock.
+ * The caller retries with ordered locks. Already removed TBs stay removed,
+ * so preserve precise SMC state across the retry.
  */
-static void
-tb_invalidate_phys_page_range__locked(CPUState *cpu,
-                                      struct page_collection *pages,
-                                      PageDesc *p, tb_page_addr_t start,
-                                      tb_page_addr_t last,
-                                      uintptr_t retaddr)
+static bool tb_invalidate_phys_page_range__locked(CPUState *cpu, PageDesc *p,
+                                                  tb_page_addr_t start,
+                                                  tb_page_addr_t last,
+                                                  uintptr_t retaddr,
+                                                  bool single_lock,
+                                                  bool *current_tb_modified)
 {
     TranslationBlock *tb;
     PageForEachNext n;
-    bool current_tb_modified = false;
+    TBLink *link = &p->first_tb;
     TranslationBlock *current_tb = NULL;
 
-    /* Range may not cross a page. */
+    assert_page_locked(p);
     tcg_debug_assert(((start ^ last) & TARGET_PAGE_MASK) == 0);
 
-    if (retaddr && cpu && cpu->cc->tcg_ops->precise_smc) {
-        current_tb = tcg_tb_lookup(retaddr);
-    }
-
-    /*
-     * We remove all the TBs in the range [start, last].
-     * XXX: see if in some cases it could be faster to invalidate all the code
-     */
     PAGE_FOR_EACH_TB(start, last, p, tb, n) {
-        tb_page_addr_t tb_start, tb_last;
-
-        /* NOTE: this is subtle as a TB may span two physical pages */
-        tb_start = tb_page_addr0(tb);
-        tb_last = tb_start + tb->size - 1;
-        if (n == 0) {
-            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
-        } else {
-            tb_start = tb_page_addr1(tb);
-            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+        if (!tb_page_overlaps(tb, n, start, last)) {
+            link = &tb->page_next[n];
+            continue;
         }
-        if (!(tb_last < start || tb_start > last)) {
-            if (unlikely(current_tb == tb) &&
-                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
-                /*
-                 * If we are modifying the current TB, we must stop
-                 * its execution. We could be more precise by checking
-                 * that the modification is after the current PC, but it
-                 * would require a specialized function to partially
-                 * restore the CPU state.
-                 */
-                current_tb_modified = true;
-                cpu_restore_state_from_tb(cpu, current_tb, retaddr);
-            }
-            tb_phys_invalidate__locked(tb);
+        if (unlikely(single_lock && tb_page_addr1(tb) != -1 &&
+                     ((tb_page_addr0(tb) ^ tb_page_addr1(tb)) &
+                      TARGET_PAGE_MASK))) {
+            return false;
         }
+        if (retaddr && !current_tb && cpu && cpu->cc->tcg_ops->precise_smc) {
+            current_tb = tcg_tb_lookup(retaddr);
+        }
+        if (unlikely(current_tb == tb) &&
+            (tb_cflags(tb) & CF_COUNT_MASK) != 1) {
+            *current_tb_modified = true;
+            cpu_restore_state_from_tb(cpu, tb, retaddr);
+        }
+        tb_phys_invalidate__locked(tb, link, n);
     }
 
-    /* if no code remaining, no need to continue to use slow writes */
     if (!p->first_tb) {
         tlb_unprotect_code(start);
     }
+    return true;
+}
 
-    if (unlikely(current_tb_modified)) {
-        page_collection_unlock(pages);
-        /* Force execution of one insn next time.  */
+/* Keep the lock set off the single-page caller's stack. */
+static void __attribute__((noinline))
+tb_invalidate_pages(CPUState *cpu, tb_page_addr_t start, tb_page_addr_t last,
+                    uintptr_t retaddr, bool *modified)
+{
+    struct page_collection pages;
+    tb_page_addr_t index = start >> TARGET_PAGE_BITS;
+    tb_page_addr_t index_last = last >> TARGET_PAGE_BITS;
+
+    page_collection_lock(&pages, start, last);
+    for (; index <= index_last; index++) {
+        struct page_entry *pe = page_collection_lookup(&pages, index);
+        tb_page_addr_t base = index << TARGET_PAGE_BITS;
+
+        if (pe) {
+            tb_page_addr_t end = MIN(base | ~TARGET_PAGE_MASK, last);
+
+            tb_invalidate_phys_page_range__locked(cpu, pe->pd, MAX(base, start),
+                                                 end, retaddr, false, modified);
+        }
+    }
+    page_collection_unlock(&pages);
+}
+
+/* Invalidate the inclusive range. A CPU store supplies a return address
+ * for precise SMC. DMA and watchpoint invalidations pass zero. */
+static void tb_invalidate_range(CPUState *cpu, tb_page_addr_t start,
+                                tb_page_addr_t last, uintptr_t retaddr)
+{
+    tb_page_addr_t index = start >> TARGET_PAGE_BITS;
+    tb_page_addr_t index_last = last >> TARGET_PAGE_BITS;
+    bool modified = false;
+
+    if (likely(index == index_last)) {
+        PageDesc *p = page_find(index);
+        bool done;
+
+        if (!p) {
+            return;
+        }
+        /* Serialize even an empty list with tb_page_add and code protection. */
+        page_lock(p);
+        if (!p->first_tb) {
+            tlb_unprotect_code(start);
+            page_unlock(p);
+            return;
+        }
+        done = tb_invalidate_phys_page_range__locked(cpu, p, start, last,
+                                                     retaddr, true, &modified);
+        page_unlock(p);
+        if (likely(done)) {
+            goto out;
+        }
+    }
+
+    tb_invalidate_pages(cpu, start, last, retaddr, &modified);
+
+ out:
+    if (unlikely(modified)) {
         cpu->cflags_next_tb = 1 | CF_NOIRQ | curr_cflags(cpu);
         cpu_loop_exit_noexc(cpu);
     }
 }
 
-/*
- * Invalidate all TBs which intersect with the target physical address range
- * [start;last]. NOTE: start and end may refer to *different* physical pages.
- * 'is_cpu_write_access' should be true if called from a real cpu write
- * access: the virtual CPU will exit the current TB if code is modified inside
- * this TB.
- */
 void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
                               tb_page_addr_t last)
 {
-    struct page_collection *pages;
-    tb_page_addr_t index, index_last;
-
-    pages = page_collection_lock(start, last);
-
-    index_last = last >> TARGET_PAGE_BITS;
-    for (index = start >> TARGET_PAGE_BITS; index <= index_last; index++) {
-        PageDesc *pd = page_find(index);
-        tb_page_addr_t page_start, page_last;
-
-        if (pd == NULL) {
-            continue;
-        }
-        assert_page_locked(pd);
-        page_start = index << TARGET_PAGE_BITS;
-        page_last = page_start | ~TARGET_PAGE_MASK;
-        page_last = MIN(page_last, last);
-        tb_invalidate_phys_page_range__locked(cpu, pages, pd,
-                                              page_start, page_last, 0);
-    }
-    page_collection_unlock(pages);
+    tb_invalidate_range(cpu, start, last, 0);
 }
 
-/*
- * len must be <= 8 and start must be a multiple of len.
- * Called via softmmu_template.h when code areas are written to with
- * iothread mutex not held.
- */
 void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                    unsigned len, uintptr_t ra)
 {
-    PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
-
-    if (p) {
-        ram_addr_t last = start + len - 1;
-        struct page_collection *pages = page_collection_lock(start, last);
-
-        tb_invalidate_phys_page_range__locked(cpu, pages, p,
-                                              start, last, ra);
-        page_collection_unlock(pages);
-    }
+    tb_invalidate_range(cpu, start, start + len - 1, ra);
 }

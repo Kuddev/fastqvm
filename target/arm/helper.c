@@ -35,6 +35,7 @@
 #endif
 #include "cpregs.h"
 #include "target/arm/gtimer.h"
+#include "tcg/host-fpcr.h"
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
@@ -70,6 +71,13 @@ void raw_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
     } else {
         CPREG_FIELD32(env, ri) = value;
     }
+}
+
+static void vmsa_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    arm_ptw_invalidate(env_archcpu(env));
+    raw_write(env, ri, value);
 }
 
 static void *raw_ptr(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -111,7 +119,7 @@ static void write_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri,
     }
 }
 
-static bool raw_accessors_invalid(const ARMCPRegInfo *ri)
+static G_GNUC_UNUSED bool raw_accessors_invalid(const ARMCPRegInfo *ri)
 {
    /*
     * Return true if the regdef would cause an assertion if you called
@@ -179,11 +187,22 @@ bool write_cpustate_to_list(ARMCPU *cpu, bool kvm_sync)
     return ok;
 }
 
+static void gt_invalidate_irq_state(ARMCPU *cpu)
+{
+    if (tcg_enabled()) {
+        memset(cpu->gt_timer_irq_state, -1, sizeof(cpu->gt_timer_irq_state));
+    }
+}
+
 bool write_list_to_cpustate(ARMCPU *cpu)
 {
     int i;
     bool ok = true;
 
+    arm_ptw_invalidate(cpu);
+
+    /* Restoring counter offsets can itself update the timer outputs. */
+    gt_invalidate_irq_state(cpu);
     for (i = 0; i < cpu->cpreg_array_len; i++) {
         uint32_t regidx = kvm_to_cpreg_id(cpu->cpreg_indexes[i]);
         uint64_t v = cpu->cpreg_values[i];
@@ -205,6 +224,8 @@ bool write_list_to_cpustate(ARMCPU *cpu)
             ok = false;
         }
     }
+    /* The interrupt controller restores its inputs independently. */
+    gt_invalidate_irq_state(cpu);
     return ok;
 }
 
@@ -769,6 +790,7 @@ static void scr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
     value &= valid_mask;
     changed = env->cp15.scr_el3 ^ value;
     env->cp15.scr_el3 = value;
+    arm_ptw_invalidate(env_archcpu(env));
 
     /*
      * If SCR_EL3.{NS,NSE} changes, i.e. change of security state,
@@ -939,6 +961,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
      * and so don't need to care about memory attributes.
      */
     { .name = "MAIR_EL1", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .fgt = FGT_MAIR_EL1,
@@ -946,6 +969,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.mair_el[1]),
       .resetvalue = 0 },
     { .name = "MAIR_EL3", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 6, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL3_RW, .fieldoffset = offsetof(CPUARMState, cp15.mair_el[3]),
       .resetvalue = 0 },
@@ -959,12 +983,14 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       * handled in the field definitions.
       */
     { .name = "MAIR0", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .bank_fieldoffsets = { offsetof(CPUARMState, cp15.mair0_s),
                              offsetof(CPUARMState, cp15.mair0_ns) },
       .resetfn = arm_cp_reset_ignore },
     { .name = "MAIR1", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 0, .crn = 10, .crm = 2, .opc2 = 1,
       .access = PL1_RW, .accessfn = access_tvm_trvm,
       .bank_fieldoffsets = { offsetof(CPUARMState, cp15.mair1_s),
@@ -1294,7 +1320,6 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
 {
     CPUARMState *env = &cpu->env;
     uint64_t cnthctl = env->cp15.cnthctl_el2;
-    ARMSecuritySpace ss = arm_security_space(env);
     /* ISTATUS && !IMASK */
     int irqstate = (env->cp15.c14_timer[timeridx].ctl & 6) == 4;
 
@@ -1302,13 +1327,23 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
      * If bit CNTHCTL_EL2.CNT[VP]MASK is set, it overrides IMASK.
      * It is RES0 in Secure and NonSecure state.
      */
-    if ((ss == ARMSS_Root || ss == ARMSS_Realm) &&
+    if (irqstate &&
         ((timeridx == GTIMER_VIRT && (cnthctl & R_CNTHCTL_CNTVMASK_MASK)) ||
          (timeridx == GTIMER_PHYS && (cnthctl & R_CNTHCTL_CNTPMASK_MASK)))) {
-        irqstate = 0;
+        ARMSecuritySpace ss = arm_security_space(env);
+        if (ss == ARMSS_Root || ss == ARMSS_Realm) {
+            irqstate = 0;
+        }
     }
 
-    qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    /* KVM and HVF can drive the same lines outside this function. */
+    if (!tcg_enabled()) {
+        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    } else if (cpu->gt_timer_irq_state[timeridx] != irqstate &&
+               cpu->gt_timer_outputs[timeridx]) {
+        cpu->gt_timer_irq_state[timeridx] = irqstate;
+        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
+    }
     trace_arm_gt_update_irq(timeridx, irqstate);
 }
 
@@ -1410,17 +1445,28 @@ uint64_t gt_direct_access_timer_offset(CPUARMState *env, int timeridx)
     }
 }
 
-static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+static void gt_recalc_timer_internal(ARMCPU *cpu, int timeridx, bool tval,
+                                     uint64_t count, uint64_t offset)
 {
     ARMGenericTimer *gt = &cpu->env.cp15.c14_timer[timeridx];
 
     if (gt->ctl & 1) {
         /*
          * Timer enabled: calculate and set current ISTATUS, irq, and
-         * reset timer to when ISTATUS next has to change
+         * reset timer to when ISTATUS next has to change.
+         * A physical TVAL access below EL2 uses the compare offset.
          */
-        uint64_t offset = gt_indirect_access_timer_offset(&cpu->env, timeridx);
-        uint64_t count = gt_get_countervalue(&cpu->env);
+        if (!tval || timeridx != GTIMER_PHYS ||
+            arm_current_el(&cpu->env) >= 2) {
+            offset = gt_indirect_access_timer_offset(&cpu->env, timeridx);
+        }
+        /*
+         * Only icount is stable throughout this instruction. A short TVAL
+         * may already have expired by the second sample on a running clock.
+         */
+        if (!tval || !icount_enabled()) {
+            count = gt_get_countervalue(&cpu->env);
+        }
         /* Note that this must be unsigned 64 bit arithmetic: */
         int istatus = count - offset >= gt->cval;
         uint64_t nexttick;
@@ -1462,10 +1508,19 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
     } else {
         /* Timer disabled: ISTATUS and timer output always clear */
         gt->ctl &= ~4;
-        timer_del(cpu->gt_timer[timeridx]);
+        /* TCG sysreg writes and the main virtual timer run under the BQL. */
+        if (!tcg_enabled() || !bql_locked() ||
+            timer_pending(cpu->gt_timer[timeridx])) {
+            timer_del(cpu->gt_timer[timeridx]);
+        }
         trace_arm_gt_recalc_disabled(timeridx);
     }
     gt_update_irq(cpu, timeridx);
+}
+
+static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+{
+    gt_recalc_timer_internal(cpu, timeridx, false, 0, 0);
 }
 
 static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1473,6 +1528,7 @@ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    cpu->gt_timer_irq_state[timeridx] = -1;
     timer_del(cpu->gt_timer[timeridx]);
 }
 
@@ -1525,10 +1581,13 @@ static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
 static void do_tval_write(CPUARMState *env, int timeridx, uint64_t value,
                           uint64_t offset)
 {
+    uint64_t count;
+
     trace_arm_gt_tval_write(timeridx, value);
-    env->cp15.c14_timer[timeridx].cval = gt_get_countervalue(env) - offset +
+    count = gt_get_countervalue(env);
+    env->cp15.c14_timer[timeridx].cval = count - offset +
                                          sextract64(value, 0, 32);
-    gt_recalc_timer(env_archcpu(env), timeridx);
+    gt_recalc_timer_internal(env_archcpu(env), timeridx, true, count, offset);
 }
 
 static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2667,7 +2726,7 @@ static void vmsa_ttbcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
          */
         tlb_flush(CPU(cpu));
     }
-    raw_write(env, ri, value);
+    vmsa_reg_write(env, ri, value);
 }
 
 static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2677,7 +2736,7 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     /* For AArch64 the A1 bit could result in a change of ASID, so TLB flush. */
     tlb_flush(CPU(cpu));
-    raw_write(env, ri, value);
+    vmsa_reg_write(env, ri, value);
 }
 
 /*
@@ -2686,6 +2745,19 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
  * so that host perf samples of a vCPU thread can be tagged with the guest
  * address space that ran.
  */
+static G_GNUC_NO_INLINE
+void vphone_asid_trace_emit(CPUARMState *env, uint64_t value, FILE *f,
+                            QemuMutex *lock)
+{
+    uint64_t now = get_clock();
+
+    qemu_mutex_lock(lock);
+    fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n", now,
+            env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
+            extract64(value, 0, 48));
+    qemu_mutex_unlock(lock);
+}
+
 static void vphone_asid_trace(CPUARMState *env, uint64_t value)
 {
     static FILE *f;
@@ -2700,14 +2772,8 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
             qemu_mutex_init(&lock);
         }
     }
-    if (on) {
-        uint64_t now = get_clock();
-        qemu_mutex_lock(&lock);
-        fprintf(f, "%" PRIu64 " %d %u %" PRIx64 "\n",
-                now,
-                env_cpu(env)->cpu_index, (unsigned)extract64(value, 48, 16),
-                value & MAKE_64BIT_MASK(0, 48));
-        qemu_mutex_unlock(&lock);
+    if (unlikely(on)) {
+        vphone_asid_trace_emit(env, value, f, &lock);
     }
 }
 
@@ -2848,11 +2914,12 @@ static void vphone_mark_icount(const char *what)
     };
     g_autoptr(GString) line = g_string_new("vphone-icount ");
     struct timespec ts;
+    uint64_t now;
     CPUState *cs;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_string_append_printf(line, "%s t=%" PRIu64, what,
-                           (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+    now = ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+    g_string_append_printf(line, "%s t=%" PRIu64, what, now);
     for (int i = 0; i < ARRAY_SIZE(names); i++) {
         uint64_t n = 0;
         CPU_FOREACH(cs) {
@@ -2920,25 +2987,48 @@ static void vphone_mark_switch(unsigned asid)
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    bool el1 = ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 &&
-               ri->crn == 2 && ri->crm == 0 && ri->opc2 <= 1;
-    uint64_t changed = cpreg_field_is_64bit(ri) ? raw_read(env, ri) ^ value : 0;
-    bool asid_changed = extract64(changed, 48, 16) != 0;
+    uint64_t changed;
+    bool el1, asid_changed;
 
-    if (el1 && ri->opc2 == 1 && changed) {
-        /* A new TTBR1 base need not change the ASID. */
-        env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
+    if (!cpreg_field_is_64bit(ri)) {
+        raw_write(env, ri, value);
+        return;
     }
+    changed = raw_read(env, ri) ^ value;
+    if (!changed) {
+        return;
+    }
+    el1 = ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 &&
+          ri->crn == 2 && ri->crm == 0 && ri->opc2 <= 1;
+    asid_changed = extract64(changed, 48, 16) != 0;
+
+    /*
+     * PWC entries carry full TTBR (BADDR + ASID) and ASID keys. Preserve
+     * cached L3 table bases across cross-ASID TTBR0 switches so context
+     * switches back to a recent process hit warm walk entries; invalidate on
+     * TTBR1 updates or same-ASID root replacements.
+     */
     if (el1 && ri->opc2 == 0 && asid_changed) {
         vphone_asid_trace(env, value);
         vphone_mark_switch(arm_el1_asid_from_val(env, value));
+    } else {
+        arm_pwc_invalidate(env_archcpu(env));
+        if (el1 && ri->opc2 == 1) {
+            /* A new TTBR1 base need not change the ASID. */
+            env_cpu(env)->tlb_ng_dirty = UINT32_MAX;
+            if (!asid_changed && env->sprr_cfg.unified_perms) {
+                /* ASID changes already invalidate these modes below. */
+                tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_1 |
+                                    ARMMMUIdxBit_E10_1_PAN |
+                                    ARMMMUIdxBit_GE10_1 |
+                                    ARMMMUIdxBit_GE10_1_PAN);
+            }
+        }
     }
-    /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
+    raw_write(env, ri, value);
     if (asid_changed) {
-        ARMCPU *cpu = env_archcpu(env);
-        CPUState *cs = CPU(cpu);
+        CPUState *cs = env_cpu(env);
 
-        raw_write(env, ri, value);
         /*
          * vphone-linux: TTBR0_EL1 or TTBR1_EL1 of AArch64 changes the EL1&0
          * address space, now the ASID of the TTBR TCR_EL1.A1 names; that
@@ -2967,9 +3057,7 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         } else {
             tlb_flush(cs);
         }
-        return;
     }
-    raw_write(env, ri, value);
 }
 
 static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2991,6 +3079,7 @@ static void vmsa_tcr_ttbr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         tlb_flush_by_mmuidx(env_cpu(env), mask);
     }
+    arm_pwc_invalidate(env_archcpu(env));
     raw_write(env, ri, value);
 }
 
@@ -3007,6 +3096,7 @@ static void vttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     if (extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
         tlb_flush_by_mmuidx(cs, alle1_tlbmask(env));
     }
+    arm_pwc_invalidate(env_archcpu(env));
     raw_write(env, ri, value);
 }
 
@@ -3073,13 +3163,12 @@ static const ARMCPRegInfo vmsa_cp_reginfo[] = {
 };
 
 /*
- * Note that unlike TTBCR, writing to TTBCR2 does not require flushing
- * qemu tlbs nor adjusting cached masks.
+ * TTBCR2 changes cached walk parameters without requiring a TLB flush.
  */
 static const ARMCPRegInfo ttbcr2_reginfo = {
     .name = "TTBCR2", .cp = 15, .opc1 = 0, .crn = 2, .crm = 0, .opc2 = 3,
     .access = PL1_RW, .accessfn = access_tvm_trvm,
-    .type = ARM_CP_ALIAS,
+    .type = ARM_CP_ALIAS, .writefn = vmsa_reg_write,
     .bank_fieldoffsets = {
         offsetofhigh32(CPUARMState, cp15.tcr_el[3]),
         offsetofhigh32(CPUARMState, cp15.tcr_el[1]),
@@ -3298,6 +3387,20 @@ static uint64_t aa64_fpcr_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void aa64_fpcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
+    uint32_t val = value;
+
+    /*
+     * Only bypass feature masking for unconditional FPCR bits. A full
+     * write also clears any AArch32 short-vector state absent from val.
+     * Keep native rounding mode synchronization even on an equal write.
+     */
+    if (val == env->vfp.fpcr &&
+        !(val & ~(FPCR_AHP | FPCR_DN | FPCR_FZ | FPCR_RMODE_MASK)) &&
+        !(env->vfp.vec_len | env->vfp.vec_stride) &&
+        !arm_feature(env, ARM_FEATURE_M)) {
+        arm_host_fpcr_reload(env);
+        return;
+    }
     vfp_set_fpcr(env, value);
 }
 
@@ -3522,7 +3625,32 @@ static uint64_t spsel_read(CPUARMState *env, const ARMCPRegInfo *ri)
 
 static void spsel_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t val)
 {
-    update_spsel(env, val);
+    unsigned int el;
+    uint64_t *spx;
+
+    if (!((val ^ env->pstate) & PSTATE_SP)) {
+        return;
+    }
+    if (unlikely(!is_a64(env) || arm_feature(env, ARM_FEATURE_M))) {
+        update_spsel(env, val);
+        return;
+    }
+
+    /*
+     * Switching SPSel exchanges SP_EL0 with exactly one EL or GL bank.
+     * Select it once, as neither the EL nor guarded state depends on SP.
+     */
+    el = arm_current_el(env);
+    assert(el >= 1 && el <= 3);
+    spx = arm_is_guarded(env) ? &env->gxf.sp_gl[el] : &env->sp_el[el];
+    if (val & PSTATE_SP) {
+        env->sp_el[0] = env->xregs[31];
+        env->xregs[31] = *spx;
+    } else {
+        *spx = env->xregs[31];
+        env->xregs[31] = env->sp_el[0];
+    }
+    env->pstate ^= PSTATE_SP;
 }
 
 static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -3546,6 +3674,7 @@ static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
     }
 
+    arm_ptw_invalidate(cpu);
     if (raw_read(env, ri) == value) {
         /*
          * Skip the TLB flush if nothing actually changed; Linux likes
@@ -3938,6 +4067,7 @@ static void do_hcr_write(CPUARMState *env, uint64_t value, uint64_t valid_mask)
         tlb_flush(CPU(cpu));
     }
     env->cp15.hcr_el2 = value;
+    arm_ptw_invalidate(cpu);
 
     /*
      * Updates to VI and VF require us to update the status of
@@ -4271,10 +4401,12 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.cptr_el[2]),
       .readfn = cptr_el2_read, .writefn = cptr_el2_write },
     { .name = "MAIR_EL2", .state = ARM_CP_STATE_BOTH,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 4, .crn = 10, .crm = 2, .opc2 = 0,
       .access = PL2_RW, .fieldoffset = offsetof(CPUARMState, cp15.mair_el[2]),
       .resetvalue = 0 },
     { .name = "HMAIR1", .state = ARM_CP_STATE_AA32,
+      .writefn = vmsa_reg_write,
       .cp = 15, .opc1 = 4, .crn = 10, .crm = 2, .opc2 = 1,
       .access = PL2_RW, .type = ARM_CP_ALIAS,
       .fieldoffset = offsetofhigh32(CPUARMState, cp15.mair_el[2]) },
@@ -4304,12 +4436,13 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .cp = 15, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
       .type = ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = access_el3_aa32ns,
+      .writefn = vmsa_reg_write,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.vtcr_el2) },
     { .name = "VTCR_EL2", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
       .access = PL2_RW,
       .nv2_redirect_offset = 0x40,
-      /* no .writefn needed as this can't cause an ASID change */
+      .writefn = vmsa_reg_write,
       .fieldoffset = offsetof(CPUARMState, cp15.vtcr_el2) },
     { .name = "VTTBR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 6, .crm = 2,
@@ -4337,6 +4470,7 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .writefn = vmsa_tcr_ttbr_el2_write, .raw_writefn = raw_write,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[2]) },
     { .name = "HTTBR", .cp = 15, .opc1 = 4, .crm = 2,
+      .writefn = vmsa_reg_write,
       .access = PL2_RW, .type = ARM_CP_64BIT | ARM_CP_ALIAS,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[2]) },
     { .name = "CNTHCTL_EL2", .state = ARM_CP_STATE_BOTH,
@@ -4415,6 +4549,7 @@ static CPAccessResult sel2_access(CPUARMState *env, const ARMCPRegInfo *ri,
 
 static const ARMCPRegInfo el2_sec_cp_reginfo[] = {
     { .name = "VSTTBR_EL2", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 6, .opc2 = 0,
       .access = PL2_RW, .accessfn = sel2_access,
       .nv2_redirect_offset = 0x30,
@@ -4423,6 +4558,7 @@ static const ARMCPRegInfo el2_sec_cp_reginfo[] = {
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 6, .opc2 = 2,
       .access = PL2_RW, .accessfn = sel2_access,
       .nv2_redirect_offset = 0x48,
+      .writefn = vmsa_reg_write,
       .fieldoffset = offsetof(CPUARMState, cp15.vstcr_el2) },
     /* Secure EL2 Physical Timer */
     { .name = "CNTHPS_TVAL_EL2", .state = ARM_CP_STATE_AA64,
@@ -4520,14 +4656,14 @@ static const ARMCPRegInfo el3_cp_reginfo[] = {
       .writefn = vbar_write, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.mvbar) },
     { .name = "TTBR0_EL3", .state = ARM_CP_STATE_AA64,
+      .writefn = vmsa_reg_write,
       .opc0 = 3, .opc1 = 6, .crn = 2, .crm = 0, .opc2 = 0,
       .access = PL3_RW, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.ttbr0_el[3]) },
     { .name = "TCR_EL3", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 6, .crn = 2, .crm = 0, .opc2 = 2,
       .access = PL3_RW,
-      /* no .writefn needed as this can't cause an ASID change */
-      .resetvalue = 0,
+      .writefn = vmsa_reg_write, .resetvalue = 0,
       .fieldoffset = offsetof(CPUARMState, cp15.tcr_el[3]) },
     { .name = "ELR_EL3", .state = ARM_CP_STATE_AA64,
       .type = ARM_CP_ALIAS,
@@ -6832,6 +6968,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         define_arm_cp_regs(cpu, t2ee_cp_reginfo);
     }
     if (arm_feature(env, ARM_FEATURE_GENERIC_TIMER)) {
+        gt_invalidate_irq_state(cpu);
         define_arm_cp_regs(cpu, generic_timer_cp_reginfo);
     }
     if (cpu_isar_feature(aa64_ecv_traps, cpu)) {
@@ -7422,6 +7559,10 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
 
     r2 = *r;
     r2.name = g_strdup(name);
+    /* Keep direct TCG stores for plain registers when caching is off. */
+    if (!cpu->ptw_cache && r2.writefn == vmsa_reg_write) {
+        r2.writefn = NULL;
+    }
 
     /*
      * Update fields to match the instantiation, overwiting wildcards
@@ -7439,7 +7580,7 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
 
     if (make_const) {
         /* This should not have been a very special register to begin. */
-        int old_special = r2.type & ARM_CP_SPECIAL_MASK;
+        int old_special G_GNUC_UNUSED = r2.type & ARM_CP_SPECIAL_MASK;
         assert(old_special == 0 || old_special == ARM_CP_NOP);
         /*
          * Set the special function to CONST, retaining the other flags.
@@ -7619,7 +7760,7 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * to encompass the generic architectural permission check.
      */
     if (r->state != ARM_CP_STATE_AA32) {
-        CPAccessRights mask;
+        CPAccessRights mask G_GNUC_UNUSED;
         switch (r->opc1) {
         case 0:
             /* min_EL EL1, but some accessible to EL0 via kernel ABI */
@@ -7876,8 +8017,15 @@ void cpsr_write(CPUARMState *env, uint32_t val, uint32_t mask,
                 CPSRWriteType write_type)
 {
     uint32_t changed_daif;
-    bool rebuild_hflags = (write_type != CPSRWriteRaw) &&
-        (mask & (CPSR_M | CPSR_E | CPSR_IL));
+    /*
+     * Guest MSR/CPS and exception returns need one rebuild after the
+     * bank switch and all CPSR updates. Keep the original mask check
+     * for debugger writes and leave raw restores to their caller.
+     */
+    bool rebuild_hflags = write_type == CPSRWriteByInstr ||
+        write_type == CPSRWriteExceptionReturn ||
+        (write_type == CPSRWriteByGDBStub &&
+         (mask & (CPSR_M | CPSR_E | CPSR_IL)));
 
     if (mask & CPSR_NZCV) {
         env->ZF = (~val) & CPSR_Z;
@@ -8894,6 +9042,142 @@ static bool syndrome_is_sync_extabt(uint32_t syndrome)
     }
 }
 
+static inline QEMU_ALWAYS_INLINE
+void aarch64_exception_pstate(ARMCPU *cpu, unsigned int new_el,
+                              uint32_t old_mode)
+{
+    CPUARMState *env = &cpu->env;
+    unsigned int new_mode = aarch64_pstate_mode(new_el, true);
+
+    if (cpu_isar_feature(aa64_pan, cpu)) {
+        /* The value of PSTATE.PAN is normally preserved, except when ... */
+        new_mode |= old_mode & PSTATE_PAN;
+        switch (new_el) {
+        case 2:
+            /* ... the target is EL2 with HCR_EL2.{E2H,TGE} == '11' ...  */
+            if ((arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE))
+                != (HCR_E2H | HCR_TGE)) {
+                break;
+            }
+            /* fall through */
+        case 1:
+            /* ... the target is EL1 ... */
+            /* ... and SCTLR_ELx.SPAN == 0, then set to 1.  */
+            if ((env->cp15.sctlr_el[new_el] & SCTLR_SPAN) == 0) {
+                new_mode |= PSTATE_PAN;
+            }
+            break;
+        }
+    }
+    if (cpu_isar_feature(aa64_mte, cpu)) {
+        new_mode |= PSTATE_TCO;
+    }
+
+    if (cpu_isar_feature(aa64_ssbs, cpu)) {
+        if (env->cp15.sctlr_el[new_el] & SCTLR_DSSBS_64) {
+            new_mode |= PSTATE_SSBS;
+        } else {
+            new_mode &= ~PSTATE_SSBS;
+        }
+    }
+
+    if (cpu_isar_feature(aa64_nmi, cpu)) {
+        if (!(env->cp15.sctlr_el[new_el] & SCTLR_SPINTMASK)) {
+            new_mode |= PSTATE_ALLINT;
+        } else {
+            new_mode &= ~PSTATE_ALLINT;
+        }
+    }
+
+    pstate_write(env, PSTATE_DAIF | new_mode);
+}
+
+/*
+ * Ordinary A64 entry at the highest implemented EL. Only accept exceptions
+ * which need neither PSCI/semihosting nor syndrome conversion. In particular,
+ * GENTER and GXF_ABORT can select GL1 even from an unguarded source.
+ */
+static bool arm_cpu_do_interrupt_el1(ARMCPU *cpu)
+{
+    CPUState *cs = &cpu->parent_obj;
+    CPUARMState *env = &cpu->env;
+    uint32_t ec = syn_get_ec(env->exception.syndrome);
+    unsigned int cur_el, offset;
+    uint32_t old_mode;
+    vaddr addr;
+
+    /*
+     * Exclude a guarded destination as SP selection can change at entry.
+     * A64 EL0 -> EL1 cannot narrow SVE or SME here: both use the EL1
+     * length controls and CPACR_EL1 can only grant more access at EL1.
+     * Same-EL entry also preserves the vector length. The shared PSTATE
+     * and hflags updates handle TCO, BTYPE and extension traps.
+     */
+    if (unlikely(!is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 arm_feature(env, ARM_FEATURE_EL2) ||
+                 arm_feature(env, ARM_FEATURE_EL3) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu))) {
+        return false;
+    }
+
+    cur_el = arm_current_el(env);
+    if (unlikely(cur_el > 1)) {
+        return false;
+    }
+    switch (cs->exception_index) {
+    case EXCP_SWI:
+        if (unlikely(ec != EC_AA64_SVC)) {
+            return false;
+        }
+        offset = 0;
+        break;
+    case EXCP_PREFETCH_ABORT:
+    case EXCP_DATA_ABORT:
+        if (unlikely(ec != EC_INSNABORT && ec != EC_INSNABORT_SAME_EL &&
+                     ec != EC_DATAABORT && ec != EC_DATAABORT_SAME_EL)) {
+            return false;
+        }
+        offset = 0;
+        break;
+    case EXCP_IRQ:
+        offset = 0x80;
+        break;
+    case EXCP_FIQ:
+        offset = 0x100;
+        break;
+    default:
+        return false;
+    }
+
+    assert(bql_locked());
+    old_mode = pstate_read(env);
+    addr = env->cp15.vbar_el[1] + offset;
+    if (cur_el == 0) {
+        addr += 0x400;
+    } else if (old_mode & PSTATE_SP) {
+        addr += 0x200;
+    }
+
+    if (offset == 0) {
+        if (cs->exception_index != EXCP_SWI) {
+            env->cp15.far_el[1] = env->exception.vaddress;
+        }
+        env->cp15.esr_el[1] = env->exception.syndrome;
+    }
+    env->sp_el[(env->pstate & PSTATE_SP) ? cur_el : 0] = env->xregs[31];
+    env->elr_el[1] = env->pc;
+    env->banked_spsr[aarch64_banked_spsr_index(1)] = old_mode;
+    aarch64_exception_pstate(cpu, 1, old_mode);
+    env->xregs[31] = env->sp_el[1];
+    helper_rebuild_hflags_a64(env, 1);
+    env->pc = addr;
+    return true;
+}
+
 /* Handle exception entry to a target EL which is using AArch64 */
 static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
 {
@@ -8902,7 +9186,6 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     unsigned int new_el = env->exception.target_el;
     vaddr addr = env->cp15.vbar_el[new_el];
     bool genter = false;
-    unsigned int new_mode = aarch64_pstate_mode(new_el, true);
     unsigned int old_mode;
     unsigned int cur_el = arm_current_el(env);
     int rt;
@@ -9247,47 +9530,7 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                     env->elr_el[new_el]);
     }
 
-    if (cpu_isar_feature(aa64_pan, cpu)) {
-        /* The value of PSTATE.PAN is normally preserved, except when ... */
-        new_mode |= old_mode & PSTATE_PAN;
-        switch (new_el) {
-        case 2:
-            /* ... the target is EL2 with HCR_EL2.{E2H,TGE} == '11' ...  */
-            if ((arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE))
-                != (HCR_E2H | HCR_TGE)) {
-                break;
-            }
-            /* fall through */
-        case 1:
-            /* ... the target is EL1 ... */
-            /* ... and SCTLR_ELx.SPAN == 0, then set to 1.  */
-            if ((env->cp15.sctlr_el[new_el] & SCTLR_SPAN) == 0) {
-                new_mode |= PSTATE_PAN;
-            }
-            break;
-        }
-    }
-    if (cpu_isar_feature(aa64_mte, cpu)) {
-        new_mode |= PSTATE_TCO;
-    }
-
-    if (cpu_isar_feature(aa64_ssbs, cpu)) {
-        if (env->cp15.sctlr_el[new_el] & SCTLR_DSSBS_64) {
-            new_mode |= PSTATE_SSBS;
-        } else {
-            new_mode &= ~PSTATE_SSBS;
-        }
-    }
-
-    if (cpu_isar_feature(aa64_nmi, cpu)) {
-        if (!(env->cp15.sctlr_el[new_el] & SCTLR_SPINTMASK)) {
-            new_mode |= PSTATE_ALLINT;
-        } else {
-            new_mode &= ~PSTATE_ALLINT;
-        }
-    }
-
-    pstate_write(env, PSTATE_DAIF | new_mode);
+    aarch64_exception_pstate(cpu, new_el, old_mode);
     env->gxf.gxf_status_el[new_el] |= genter;
     env->aarch64 = true;
     aarch64_restore_sp(env, new_el);
@@ -9387,6 +9630,12 @@ void arm_cpu_do_interrupt(CPUState *cs)
 
     assert(!arm_feature(env, ARM_FEATURE_M));
 
+    if (likely(tcg_enabled() && new_el == 1 &&
+               !qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR) &&
+               arm_cpu_do_interrupt_el1(cpu))) {
+        goto done;
+    }
+
     arm_log_exception(cs);
     qemu_log_mask(CPU_LOG_INT, "...from EL%d to EL%d\n", arm_current_el(env),
                   new_el);
@@ -9433,6 +9682,7 @@ void arm_cpu_do_interrupt(CPUState *cs)
 
     arm_call_el_change_hook(cpu);
 
+done:
     if (!kvm_enabled()) {
         cpu_set_interrupt(cs, CPU_INTERRUPT_EXITTB);
     }
@@ -9961,9 +10211,28 @@ void aarch64_sve_change_el(CPUARMState *env, int old_el,
     int old_len, new_len;
     bool old_a64, new_a64, sm;
 
-    /* Nothing to do if no SVE.  */
-    if (!cpu_isar_feature(aa64_sve, cpu)) {
+    /* Same-EL entry and return use identical width and length controls. */
+    if (old_el == new_el || !cpu_isar_feature(aa64_sve, cpu)) {
         return;
+    }
+
+    /*
+     * A64 EL0 and EL1 share ZCR_EL1 and SMCR_EL1 in this regime. Only
+     * ZEN/SMEN == 1 can disable the active vector mode on return to EL0.
+     * Keep that case below to clear any newly inaccessible register bits.
+     */
+    if (el0_a64 && old_el <= 1 && new_el <= 1 &&
+        arm_feature(env, ARM_FEATURE_AARCH64) &&
+        !arm_feature(env, ARM_FEATURE_EL2) &&
+        !arm_feature(env, ARM_FEATURE_EL3)) {
+        uint64_t cpacr = env->cp15.cpacr_el1;
+        unsigned int en = REG_FIELD_EX64(env->svcr, SVCR, SM) ?
+            REG_FIELD_EX64(cpacr, CPACR_EL1, SMEN) :
+            REG_FIELD_EX64(cpacr, CPACR_EL1, ZEN);
+
+        if (new_el == 1 || en != 1) {
+            return;
+        }
     }
 
     /* Nothing to do if FP is disabled in either EL.  */

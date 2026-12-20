@@ -484,6 +484,14 @@ static TCGType choose_vector_type(const TCGOpcode *list, unsigned vece,
      * but v128 is not, but check anyway.
      * In addition, expand_clr needs to handle a multiple of 8.
      */
+    /* No unrolling or smaller tail to check for a single host vector. */
+    if (size == 16 && TCG_TARGET_HAS_v128) {
+        if (!list || tcg_can_emit_vecop_list(list, TCG_TYPE_V128, vece)) {
+            return TCG_TYPE_V128;
+        }
+        /* The opcode may still be supported at V64. */
+        goto try_v64;
+    }
     if (TCG_TARGET_HAS_v256 &&
         check_size_impl(size, 32) &&
         tcg_can_emit_vecop_list(list, TCG_TYPE_V256, vece) &&
@@ -503,6 +511,7 @@ static TCGType choose_vector_type(const TCGOpcode *list, unsigned vece,
           tcg_can_emit_vecop_list(list, TCG_TYPE_V64, vece)))) {
         return TCG_TYPE_V128;
     }
+ try_v64:
     if (TCG_TARGET_HAS_v64 && !prefer_i64 && check_size_impl(size, 8)
         && tcg_can_emit_vecop_list(list, TCG_TYPE_V64, vece)) {
         return TCG_TYPE_V64;
@@ -738,6 +747,11 @@ static void do_dup(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
 /* Likewise, but with zero.  */
 static void expand_clr(TCGv_ptr dbase, uint32_t dofs, uint32_t maxsz)
 {
+    /* A 64-bit host already prefers a single integer store for this tail. */
+    if (TCG_TARGET_REG_BITS == 64 && maxsz == 8) {
+        tcg_gen_st_i64(tcg_constant_i64(0), dbase, dofs);
+        return;
+    }
     do_dup(MO_8, dbase, dofs, maxsz, maxsz, NULL, NULL, 0);
 }
 

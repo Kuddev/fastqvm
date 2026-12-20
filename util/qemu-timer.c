@@ -373,6 +373,9 @@ static void timer_del_locked(QEMUTimerList *timer_list, QEMUTimer *ts)
 {
     QEMUTimer **pt, *t;
 
+    if (ts->expire_time == -1) {
+        return;
+    }
     ts->expire_time = -1;
     pt = &timer_list->active_timers;
     for(;;) {
@@ -433,6 +436,17 @@ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
     bool rearm;
 
     qemu_mutex_lock(&timer_list->active_timers_lock);
+    /*
+     * Preserve callback order on ties. Insertion uses the raw deadline
+     * before clamping it: negative requests go before all zero timers,
+     * nonnegative requests go after all equal deadlines.
+     */
+    if (ts->expire_time == MAX(expire_time, 0) &&
+        (expire_time < 0 ? timer_list->active_timers == ts
+                         : !timer_expired_ns(ts->next, expire_time))) {
+        qemu_mutex_unlock(&timer_list->active_timers_lock);
+        return;
+    }
     timer_del_locked(timer_list, ts);
     rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
     qemu_mutex_unlock(&timer_list->active_timers_lock);

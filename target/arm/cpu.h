@@ -1034,6 +1034,8 @@ struct ArchCPU {
 
     /* GPIO outputs for generic timer */
     qemu_irq gt_timer_outputs[NUM_GTIMERS];
+    /* Last level driven by TCG, or -1 for an unsynchronized output. */
+    int8_t gt_timer_irq_state[NUM_GTIMERS];
     /* GPIO output for GICv3 maintenance interrupt signal */
     qemu_irq gicv3_maintenance_interrupt;
     /* GPIO output for the PMU interrupt */
@@ -1230,6 +1232,9 @@ struct ArchCPU {
     /* Apple PAC boot diversifier */
     uint64_t m_key_lo;
     uint64_t m_key_hi;
+
+    /* Private to the system TCG vCPU. Never part of guest state. */
+    struct ARMPTWCache *ptw_cache;
 };
 
 typedef struct ARMCPUInfo {

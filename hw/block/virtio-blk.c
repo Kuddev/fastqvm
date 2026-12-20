@@ -59,8 +59,10 @@ void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status)
     trace_virtio_blk_req_complete(vdev, req, status);
 
     stb_p(&req->in->status, status);
-    iov_discard_undo(&req->inhdr_undo);
-    iov_discard_undo(&req->outhdr_undo);
+    if (req->inhdr_undo.modified_iov || req->outhdr_undo.modified_iov) {
+        iov_discard_undo(&req->inhdr_undo);
+        iov_discard_undo(&req->outhdr_undo);
+    }
     virtqueue_push(req->vq, &req->elem, req->in_len);
     if (qemu_in_iothread()) {
         virtio_notify_irqfd(vdev, req->vq);
@@ -298,8 +300,14 @@ static void virtio_blk_submit_multireq(VirtIOBlock *s, MultiReqBuffer *mrb)
 
     max_transfer = blk_get_max_transfer(mrb->reqs[0]->dev->blk);
 
-    qsort(mrb->reqs, mrb->num_reqs, sizeof(*mrb->reqs),
-          &multireq_compare);
+    /* Keep the original sort for ties as well as out-of-order requests. */
+    for (i = 1; i < mrb->num_reqs; i++) {
+        if (mrb->reqs[i - 1]->sector_num >= mrb->reqs[i]->sector_num) {
+            qsort(mrb->reqs, mrb->num_reqs, sizeof(*mrb->reqs),
+                  &multireq_compare);
+            break;
+        }
+    }
 
     for (i = 0; i < mrb->num_reqs; i++) {
         VirtIOBlockReq *req = mrb->reqs[i];
@@ -809,22 +817,34 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
         return -1;
     }
 
-    iov_discard_front_undoable(&out_iov, &out_num, sizeof(req->out),
-                               &req->outhdr_undo);
+    if (likely(out_num + in_num == 3 &&
+               out_iov[0].iov_len == sizeof(req->out) &&
+               in_iov[in_num - 1].iov_len == sizeof(*req->in))) {
+        /* Skip whole header and status iovecs without editing elem. */
+        out_iov++;
+        out_num--;
+        in_num--;
+        req->in = in_iov[in_num].iov_base;
+        req->in_len = sizeof(*req->in) + (in_num ? in_iov[0].iov_len : 0);
+        req->outhdr_undo.modified_iov = NULL;
+        req->inhdr_undo.modified_iov = NULL;
+    } else {
+        iov_discard_front_undoable(&out_iov, &out_num, sizeof(req->out),
+                                   &req->outhdr_undo);
 
-    if (in_iov[in_num - 1].iov_len < sizeof(struct virtio_blk_inhdr)) {
-        virtio_error(vdev, "virtio-blk request inhdr too short");
-        iov_discard_undo(&req->outhdr_undo);
-        return -1;
+        if (in_iov[in_num - 1].iov_len < sizeof(*req->in)) {
+            virtio_error(vdev, "virtio-blk request inhdr too short");
+            iov_discard_undo(&req->outhdr_undo);
+            return -1;
+        }
+
+        /* We always touch the last byte, so just see how big in_iov is.  */
+        req->in_len = iov_size(in_iov, in_num);
+        req->in = in_iov[in_num - 1].iov_base + in_iov[in_num - 1].iov_len
+                  - sizeof(*req->in);
+        iov_discard_back_undoable(in_iov, &in_num, sizeof(*req->in),
+                                  &req->inhdr_undo);
     }
-
-    /* We always touch the last byte, so just see how big in_iov is.  */
-    req->in_len = iov_size(in_iov, in_num);
-    req->in = (void *)in_iov[in_num - 1].iov_base
-              + in_iov[in_num - 1].iov_len
-              - sizeof(struct virtio_blk_inhdr);
-    iov_discard_back_undoable(in_iov, &in_num, sizeof(struct virtio_blk_inhdr),
-                              &req->inhdr_undo);
 
     type = virtio_ldl_p(vdev, &req->out.type);
 

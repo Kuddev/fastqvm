@@ -3,6 +3,7 @@
 
 #include "qemu/osdep.h"
 #include "exec/target_page.h"
+#include "WKdm.h"
 
 /* direct-mapped partial matching compressor with simple 22/10 split
  *
@@ -14,149 +15,46 @@
  *  September 1997
  */
 
-/* compressed output format, in memory order
- *  1. a four-word HEADER containing four one-word values:
- *     i.   a one-word code saying what algorithm compressed the data
- *     ii.  an integer WORD offset into the page saying
- *          where the queue position area starts
- *     iii. an integer WORD offset into the page saying where
- *          the low-bits area starts
- *     iv.  an integer WORD offset into the page saying where the
- *          low-bits area ends
- *
- *  2. a 64-word TAGS AREA holding one two-bit tag for each word in
- *     the original (1024-word) page, packed 16 per word
- *
- *  3. a variable-sized FULL WORDS AREA (always word aligned and an
- *     integral number of words) holding full-word patterns that
- *     were not in the dictionary when encoded (i.e., dictionary misses)
- *
- *  4. a variable-sized QUEUE POSITIONS AREA (always word aligned and
- *     an integral number of words) holding four-bit queue positions,
- *     packed eight per word.
- *
- *  5. a variable-sized LOW BITS AREA (always word aligned and an
- *     integral number of words) holding ten-bit low-bit patterns
- *     (from partial matches), packed three per word.
- */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define WK_NEON
+#elif defined(__SSE2__)
+#include <immintrin.h>
+#define WK_SSE2
+#endif
 
-#include "qemu/osdep.h"
-#include "cpu.h"
-
-typedef unsigned int WK_word;
-
-/* at the moment we have dependencies on the page size.  That should
- * be changed to work for any power-of-two size that's at least 16
- * words, or something like that
- */
-
-#define PAGE_SIZE_IN_BYTES TARGET_PAGE_SIZE
-#define PAGE_SIZE_IN_KBYTES (PAGE_SIZE_IN_BYTES / 1024)
-#define PAGE_SIZE_IN_WORDS (PAGE_SIZE_IN_BYTES / 4)
-
-#define DICTIONARY_SIZE 16
+typedef uint32_t WK_word;
 
 /*
- * macros defining the basic layout of stuff in a page
+ * The ARM helpers accept 1 to 16 KiB pages. Three word offsets precede
+ * the tags, full words, queue positions and low bits. Tags and positions
+ * are interleaved in groups of four bytes, not adjacent bit fields.
  */
+#define WK_MAX_WORDS 4096
+#define PAGE_SIZE_IN_WORDS (TARGET_PAGE_SIZE / 4)
 #define HEADER_SIZE_IN_WORDS 3
-#define TAGS_AREA_OFFSET 3
-#define TAGS_AREA_SIZE ((256 * PAGE_SIZE_IN_KBYTES / 4) / 4)
-
-/* the next few are used during compression to write the header */
-#define SET_QPOS_AREA_START(compr_dest_buf, qpos_start_addr) \
-    (compr_dest_buf[0] = qpos_start_addr - compr_dest_buf)
-#define SET_LOW_BITS_AREA_START(compr_dest_buf, lb_start_addr) \
-    (compr_dest_buf[1] = lb_start_addr - compr_dest_buf)
-#define SET_LOW_BITS_AREA_END(compr_dest_buf, lb_end_addr) \
-    (compr_dest_buf[2] = lb_end_addr - compr_dest_buf)
-
-/* the next few are only use during decompression to read the header */
-#define TAGS_AREA_START(decomp_src_buf) (decomp_src_buf + TAGS_AREA_OFFSET)
-#define TAGS_AREA_END(decomp_src_buf) \
-    (TAGS_AREA_START(decomp_src_buf) + TAGS_AREA_SIZE)
-#define FULL_WORD_AREA_START(the_buf) \
-    TAGS_AREA_END                     \
-    (the_buf)
-#define QPOS_AREA_START(decomp_src_buf) (decomp_src_buf + decomp_src_buf[0])
-#define LOW_BITS_AREA_START(decomp_src_buf) \
-    (decomp_src_buf + (decomp_src_buf[1]))
-#define QPOS_AREA_END(the_buf) LOW_BITS_AREA_START(the_buf)
-#define LOW_BITS_AREA_END(decomp_src_buf) (decomp_src_buf + (decomp_src_buf[2]))
-
-/* ============================================================ */
-/* Types and structures */
-
-/* A structure to store each element of the dictionary. */
-typedef WK_word DictionaryElement;
-
-/* ============================================================ */
-/* Misc constants */
-
+#define DICTIONARY_SIZE 16
 #define MZV_MAGIC 0x4321
-
-#define BITS_PER_WORD 32
-#define BYTES_PER_WORD 4
+#define SV_RETURN 0
 #define NUM_LOW_BITS 10
-#define LOW_BITS_MASK 0x3FF
-#define ALL_ONES_MASK 0xFFFFFFFF
-
+#define LOW_BITS_MASK 0x3ff
 #define TWO_BITS_PACKING_MASK 0x03030303
-#define FOUR_BITS_PACKING_MASK 0x0F0F0F0F
-#define TEN_LOW_BITS_MASK 0x000003FF
-#define TWENTY_TWO_HIGH_BITS_MASK 0xFFFFFC00
+#define FOUR_BITS_PACKING_MASK 0x0f0f0f0f
 
-/* Tag values.  NOTE THAT CODE MAY DEPEND ON THE NUMBERS USED.
- * Check for conditionals doing arithmetic on these things
- * before changing them
- */
-#define ZERO_TAG 0x0
-#define PARTIAL_TAG 0x1
-#define MISS_TAG 0x2
-#define EXACT_TAG 0x3
+#define ZERO_TAG 0
+#define PARTIAL_TAG 1
+#define MISS_TAG 2
+#define EXACT_TAG 3
 
-#ifdef BITS_PER_BYTE
-#undef BITS_PER_BYTE
-#endif
-#define BITS_PER_BYTE 8
-
-/* ============================================================ */
-/* Global macros */
-
-/* Shift out the low bits of a pattern to give the high bits pattern.
-   The stripped patterns are used for initial tests of partial
-   matches. */
-#define HIGH_BITS(word_pattern) (word_pattern >> NUM_LOW_BITS)
-
-/* String the high bits of a pattern so the low order bits can
-   be included in an encoding of a partial match. */
-#define LOW_BITS(word_pattern) (word_pattern & LOW_BITS_MASK)
-
-/* Set up the dictionary before performing compression or
-   decompression.  Each element is loaded with some value, the
-   high-bits version of that value, and a next pointer. */
-#define PRELOAD_DICTIONARY  \
-    {                       \
-        dictionary[0] = 1;  \
-        dictionary[1] = 1;  \
-        dictionary[2] = 1;  \
-        dictionary[3] = 1;  \
-        dictionary[4] = 1;  \
-        dictionary[5] = 1;  \
-        dictionary[6] = 1;  \
-        dictionary[7] = 1;  \
-        dictionary[8] = 1;  \
-        dictionary[9] = 1;  \
-        dictionary[10] = 1; \
-        dictionary[11] = 1; \
-        dictionary[12] = 1; \
-        dictionary[13] = 1; \
-        dictionary[14] = 1; \
-        dictionary[15] = 1; \
-    }
+/* Byte access during modeling, four bytes per lane during packing. */
+typedef struct WKdmScratch {
+    uint32_t tags[WK_MAX_WORDS / 4];
+    uint32_t qpos[WK_MAX_WORDS / 4];
+    uint16_t low[WK_MAX_WORDS + 2]; /* pad the last triple */
+} QEMU_ALIGNED(16) WKdmScratch;
 
 /* these are the constants for the hash function lookup table.
- * Only zero maps to zero.  The rest of the tabale is the result
+ * Only zero maps to zero.  The rest of the table is the result
  * of appending 17 randomizations of the multiples of 4 from
  * 4 to 56.  Generated by a Scheme script in hash.scm.
  */
@@ -179,59 +77,11 @@ typedef WK_word DictionaryElement;
             28, 36, 24, 32, 12, 4, 20, 16, 60, 36, 28, 8, 52, 40, 48, 44, 56   \
     }
 
-#define HASH_TO_DICT_BYTE_OFFSET(pattern) \
-    (hashLookupTable[((pattern) >> 10) & 0xFF])
-
 extern const char hashLookupTable[];
 
-/* EMIT... macros emit bytes or words into the intermediate arrays
- */
-
-#define EMIT_BYTE(fill_ptr, byte_value) \
-    {                                   \
-        *fill_ptr++ = byte_value;       \
-    }
-#define EMIT_WORD(fill_ptr, word_value) \
-    {                                   \
-        *fill_ptr++ = word_value;       \
-    }
-
-/* RECORD... macros record the results of modeling in the intermediate
- * arrays
- */
-
-#define RECORD_ZERO                    \
-    {                                  \
-        EMIT_BYTE(next_tag, ZERO_TAG); \
-    }
-
-#define RECORD_EXACT(queue_posn)          \
-    do {                                  \
-        EMIT_BYTE(next_tag, EXACT_TAG);   \
-        EMIT_BYTE(next_qp, (queue_posn)); \
-    } while (0)
-
-#define RECORD_PARTIAL(queue_posn, low_bits_pattern) \
-    do {                                             \
-        EMIT_BYTE(next_tag, PARTIAL_TAG);            \
-        EMIT_BYTE(next_qp, (queue_posn));            \
-        EMIT_WORD(next_low_bits, (low_bits_pattern)) \
-    } while (0)
-
-#define RECORD_MISS(word_pattern)                  \
-    do {                                           \
-        EMIT_BYTE(next_tag, MISS_TAG);             \
-        EMIT_WORD(next_full_patt, (word_pattern)); \
-    } while (0)
-
-
-#define WKdm_SCRATCH_BUF_SIZE 4096
-
-#define SV_RETURN 0
-
-unsigned int WKdm_compress(WK_word *src_buf, WK_word *dest_buf,
-                           int byte_budget);
-
-bool WKdm_decompress(WK_word *src_buf, WK_word *dest_buf, unsigned int size);
+static inline unsigned wk_slot(WK_word word)
+{
+    return hashLookupTable[(word >> NUM_LOW_BITS) & 0xff] / 4;
+}
 
 #endif /* WKDM_INTERNAL_H */

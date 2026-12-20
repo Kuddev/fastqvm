@@ -414,6 +414,8 @@ typedef struct NvmeSg {
         QEMUSGList   qsg;
         QEMUIOVector iov;
     };
+
+    ScatterGatherEntry inline_sg[2];
 } NvmeSg;
 
 typedef enum NvmeTxDirection {

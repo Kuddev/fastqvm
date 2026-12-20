@@ -13,6 +13,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "exec/target_page.h"
+#include "system/xen.h"
 #include "trace.h"
 #include "hw/qdev-properties.h"
 #include "hw/intc/arm_gicv3_its_common.h"
@@ -29,6 +31,108 @@ struct GICv3ITSClass {
     GICv3ITSCommonClass parent_class;
     ResettablePhases parent_phases;
 };
+
+typedef struct ITSRAMRange {
+    hwaddr start;
+    hwaddr size;
+    const uint8_t *ptr;
+} ITSRAMRange;
+
+/*
+ * Cache the two largest plain RAM sections in the GIC DMA address space.
+ * DTEs, ITEs and CTEs are still fetched on every translation. In particular
+ * a command, guest write or migration can change a table without changing
+ * the address space at all.
+ *
+ * The BQL serializes the ITS MMIO callbacks and topology updates. Disable
+ * the shortcut at begin and publish new extents only at commit, after
+ * the new FlatView has been installed.
+ */
+typedef struct GICv3ITS {
+    GICv3ITSState parent_obj;
+    MemoryListener listener;
+    ITSRAMRange ram[2];
+    bool updating;
+} GICv3ITS;
+
+static void its_ram_begin(MemoryListener *listener)
+{
+    GICv3ITS *its = container_of(listener, GICv3ITS, listener);
+
+    its->updating = true;
+    memset(its->ram, 0, sizeof(its->ram));
+}
+
+static void its_ram_region(MemoryListener *listener, MemoryRegionSection *sec)
+{
+    GICv3ITS *its = container_of(listener, GICv3ITS, listener);
+    MemoryRegion *mr = sec->mr;
+    hwaddr start = sec->offset_within_address_space;
+    hwaddr size = int128_getlo(sec->size);
+    hwaddr page_size = qemu_target_page_size();
+    hwaddr skip = -start & (page_size - 1);
+    unsigned slot = 1;
+
+    /* Match the whole-page section in flatview_add_to_dispatch(). */
+    if (size <= skip) {
+        return;
+    }
+    size = ROUND_DOWN(size - skip, page_size);
+    if (size <= its->ram[1].size || !memory_region_is_ram(mr) ||
+        sec->readonly || memory_region_is_ram_device(mr) ||
+        memory_region_is_protected(mr) || memory_region_has_guest_memfd(mr) ||
+        memory_region_has_ram_discard_manager(mr) ||
+        memory_region_is_iommu(mr) || xen_enabled()) {
+        return;
+    }
+    if (size > its->ram[0].size) {
+        its->ram[1] = its->ram[0];
+        slot = 0;
+    }
+    its->ram[slot] = (ITSRAMRange) {
+        .start = start + skip,
+        .size = size,
+        .ptr = memory_region_get_ram_ptr(mr) + sec->offset_within_region + skip,
+    };
+}
+
+static void its_ram_commit(MemoryListener *listener)
+{
+    GICv3ITS *its = container_of(listener, GICv3ITS, listener);
+
+    its->updating = false;
+}
+
+static inline QEMU_ALWAYS_INLINE uint64_t
+its_table_load(GICv3ITSState *s, hwaddr addr, unsigned size, MemTxResult *res)
+{
+    GICv3ITS *its = container_of(s, GICv3ITS, parent_obj);
+    const ITSRAMRange *ram = &its->ram[0];
+    hwaddr offset = addr - ram->start;
+    AddressSpace *as = &s->gicv3->dma_as;
+
+    if (unlikely(offset >= ram->size)) {
+        ram = &its->ram[1];
+        offset = addr - ram->start;
+    }
+    if (likely(offset < ram->size && size <= ram->size - offset &&
+               !its->updating)) {
+        RCU_READ_LOCK_GUARD();
+        const uint8_t *p = ram->ptr + offset;
+        uint64_t value;
+
+        *res = MEMTX_OK;
+        /* Preserve the dependency barrier and the two separate ITE loads. */
+        smp_read_barrier_depends();
+        value = size == 8 ? ldq_le_p(p) : ldl_le_p(p);
+        barrier();
+        return value;
+    }
+    if (size == 8) {
+        return address_space_ldq_le(as, addr, MEMTXATTRS_UNSPECIFIED, res);
+    }
+    return address_space_ldl_le(as, addr, MEMTXATTRS_UNSPECIFIED, res);
+}
 
 /*
  * This is an internal enum used to distinguish between LPI triggered
@@ -142,7 +246,6 @@ static uint64_t table_entry_addr(GICv3ITSState *s, TableDesc *td,
      * 2-level table, but the format of level 2 entries and the format
      * of flat-mapped tables is IMPDEF.
      */
-    AddressSpace *as = &s->gicv3->dma_as;
     uint32_t l2idx;
     uint64_t l2;
     uint32_t num_l2_entries;
@@ -157,9 +260,7 @@ static uint64_t table_entry_addr(GICv3ITSState *s, TableDesc *td,
     /* Two level table */
     l2idx = idx / (td->page_sz / L1TABLE_ENTRY_SIZE);
 
-    l2 = address_space_ldq_le(as,
-                              td->base_addr + (l2idx * L1TABLE_ENTRY_SIZE),
-                              MEMTXATTRS_UNSPECIFIED, res);
+    l2 = its_table_load(s, td->base_addr + l2idx * L1TABLE_ENTRY_SIZE, 8, res);
     if (*res != MEMTX_OK) {
         return -1;
     }
@@ -179,7 +280,6 @@ static uint64_t table_entry_addr(GICv3ITSState *s, TableDesc *td,
  */
 static MemTxResult get_cte(GICv3ITSState *s, uint16_t icid, CTEntry *cte)
 {
-    AddressSpace *as = &s->gicv3->dma_as;
     MemTxResult res = MEMTX_OK;
     uint64_t entry_addr = table_entry_addr(s, &s->ct, icid, &res);
     uint64_t cteval;
@@ -190,7 +290,7 @@ static MemTxResult get_cte(GICv3ITSState *s, uint16_t icid, CTEntry *cte)
         goto out;
     }
 
-    cteval = address_space_ldq_le(as, entry_addr, MEMTXATTRS_UNSPECIFIED, &res);
+    cteval = its_table_load(s, entry_addr, 8, &res);
     if (res != MEMTX_OK) {
         goto out;
     }
@@ -249,19 +349,18 @@ static bool update_ite(GICv3ITSState *s, uint32_t eventid, const DTEntry *dte,
 static MemTxResult get_ite(GICv3ITSState *s, uint32_t eventid,
                            const DTEntry *dte, ITEntry *ite)
 {
-    AddressSpace *as = &s->gicv3->dma_as;
     MemTxResult res = MEMTX_OK;
     uint64_t itel;
     uint32_t iteh;
     hwaddr iteaddr = dte->ittaddr + eventid * ITS_ITT_ENTRY_SIZE;
 
-    itel = address_space_ldq_le(as, iteaddr, MEMTXATTRS_UNSPECIFIED, &res);
+    itel = its_table_load(s, iteaddr, 8, &res);
     if (res != MEMTX_OK) {
         trace_gicv3_its_ite_read_fault(dte->ittaddr, eventid);
         return res;
     }
 
-    iteh = address_space_ldl_le(as, iteaddr + 8, MEMTXATTRS_UNSPECIFIED, &res);
+    iteh = its_table_load(s, iteaddr + 8, 4, &res);
     if (res != MEMTX_OK) {
         trace_gicv3_its_ite_read_fault(dte->ittaddr, eventid);
         return res;
@@ -288,7 +387,6 @@ static MemTxResult get_ite(GICv3ITSState *s, uint32_t eventid,
 static MemTxResult get_dte(GICv3ITSState *s, uint32_t devid, DTEntry *dte)
 {
     MemTxResult res = MEMTX_OK;
-    AddressSpace *as = &s->gicv3->dma_as;
     uint64_t entry_addr = table_entry_addr(s, &s->dt, devid, &res);
     uint64_t dteval;
 
@@ -297,7 +395,7 @@ static MemTxResult get_dte(GICv3ITSState *s, uint32_t devid, DTEntry *dte)
         dte->valid = false;
         goto out;
     }
-    dteval = address_space_ldq_le(as, entry_addr, MEMTXATTRS_UNSPECIFIED, &res);
+    dteval = its_table_load(s, entry_addr, 8, &res);
     if (res != MEMTX_OK) {
         goto out;
     }
@@ -1922,6 +2020,7 @@ static const MemoryRegionOps gicv3_its_translation_ops = {
 static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
 {
     GICv3ITSState *s = ARM_GICV3_ITS_COMMON(dev);
+    GICv3ITS *its = container_of(s, GICv3ITS, parent_obj);
     int i;
 
     for (i = 0; i < s->gicv3->num_cpu; i++) {
@@ -1934,6 +2033,15 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
     gicv3_add_its(s->gicv3, dev);
 
     gicv3_its_init_mmio(s, &gicv3_its_control_ops, &gicv3_its_translation_ops);
+
+    its->listener = (MemoryListener) {
+        .name = "gicv3-its",
+        .begin = its_ram_begin,
+        .region_add = its_ram_region,
+        .region_nop = its_ram_region,
+        .commit = its_ram_commit,
+    };
+    memory_listener_register(&its->listener, &s->gicv3->dma_as);
 
     /* set the ITS default features supported */
     s->typer = REG_FIELD_DP64(s->typer, GITS_TYPER, PHYSICAL, 1);
@@ -1948,6 +2056,14 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
         s->typer = REG_FIELD_DP64(s->typer, GITS_TYPER, VMOVP, 1);
         s->typer = REG_FIELD_DP64(s->typer, GITS_TYPER, VIRTUAL, 1);
     }
+}
+
+static void gicv3_arm_its_unrealize(DeviceState *dev)
+{
+    GICv3ITSState *s = ARM_GICV3_ITS_COMMON(dev);
+    GICv3ITS *its = container_of(s, GICv3ITS, parent_obj);
+
+    memory_listener_unregister(&its->listener);
 }
 
 static void gicv3_its_reset_hold(Object *obj, ResetType type)
@@ -2015,6 +2131,7 @@ static void gicv3_its_class_init(ObjectClass *klass, const void *data)
     GICv3ITSCommonClass *icc = ARM_GICV3_ITS_COMMON_CLASS(klass);
 
     dc->realize = gicv3_arm_its_realize;
+    dc->unrealize = gicv3_arm_its_unrealize;
     device_class_set_props(dc, gicv3_its_props);
     resettable_class_set_parent_phases(rc, NULL, gicv3_its_reset_hold, NULL,
                                        &ic->parent_phases);
@@ -2024,7 +2141,7 @@ static void gicv3_its_class_init(ObjectClass *klass, const void *data)
 static const TypeInfo gicv3_its_info = {
     .name = TYPE_ARM_GICV3_ITS,
     .parent = TYPE_ARM_GICV3_ITS_COMMON,
-    .instance_size = sizeof(GICv3ITSState),
+    .instance_size = sizeof(GICv3ITS),
     .class_init = gicv3_its_class_init,
     .class_size = sizeof(GICv3ITSClass),
 };

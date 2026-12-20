@@ -75,7 +75,6 @@
 #include "migration/options.h"
 #include "migration/vmstate.h"
 
-#include "qemu/range.h"
 #ifndef _WIN32
 #include "qemu/mmap-alloc.h"
 #endif
@@ -135,13 +134,23 @@ typedef struct PhysPageMap {
     MemoryRegionSection *sections;
 } PhysPageMap;
 
+typedef struct PhysRamRange {
+    hwaddr start;
+    hwaddr size;
+    MemoryRegionSection *section;
+    hwaddr offset_within_region;
+} PhysRamRange;
+
 struct AddressSpaceDispatch {
-    MemoryRegionSection *mru_section;
+    /* Immutable after construction, including the section pointers. */
+    PhysRamRange ram[2];
     /* This is a multi-level map on the physical address space.
      * The bottom level has pointers to MemoryRegionSections.
      */
     PhysPageEntry phys_map;
     PhysPageMap map;
+    /* Keep MRU updates off the cache lines read by RAM lookups. */
+    MemoryRegionSection *mru_section QEMU_ALIGNED(64);
 };
 
 #define SUBPAGE_IDX(addr) ((addr) & ~TARGET_PAGE_MASK)
@@ -303,20 +312,53 @@ void address_space_dispatch_compact(AddressSpaceDispatch *d)
     if (d->phys_map.skip) {
         phys_page_compact(&d->phys_map, d->map.nodes);
     }
+
+    /*
+     * phys_section_add() can no longer move the array. Cache the two
+     * largest RAM ranges made of whole pages. Smaller RAM fragments
+     * must go through the subpage container for IOTLB lookups. A 2^64
+     * section has a zero low word and uses the general path.
+     */
+    for (unsigned i = 1; i < d->map.sections_nb; i++) {
+        MemoryRegionSection *s = &d->map.sections[i];
+        hwaddr size = int128_getlo(s->size);
+        unsigned slot;
+
+        if (size < TARGET_PAGE_SIZE || size <= d->ram[1].size ||
+            !memory_region_is_ram(s->mr) || s->readonly || s->mr->subpage ||
+            memory_region_is_ram_device(s->mr) ||
+            memory_region_is_iommu(s->mr)) {
+            continue;
+        }
+        if (size > d->ram[0].size) {
+            d->ram[1] = d->ram[0];
+            slot = 0;
+        } else {
+            slot = 1;
+        }
+        d->ram[slot] = (PhysRamRange) {
+            .start = s->offset_within_address_space,
+            .size = size,
+            .section = s,
+            .offset_within_region = s->offset_within_region,
+        };
+    }
 }
 
 static inline bool section_covers_addr(const MemoryRegionSection *section,
                                        hwaddr addr)
 {
+    hwaddr offset = addr - section->offset_within_address_space;
+
     /* Memory topology clips a memory region to [0, 2^64); size.hi > 0 means
      * the section must cover the entire address space.
      */
-    return int128_gethi(section->size) ||
-           range_covers_byte(section->offset_within_address_space,
-                             int128_getlo(section->size), addr);
+    return unlikely(int128_gethi(section->size)) ||
+           offset < int128_getlo(section->size);
 }
 
-static MemoryRegionSection *phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
+static inline QEMU_ALWAYS_INLINE MemoryRegionSection *
+phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
 {
     PhysPageEntry lp = d->phys_map, *p;
     Node *nodes = d->map.nodes;
@@ -325,7 +367,7 @@ static MemoryRegionSection *phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
     int i;
 
     for (i = P_L2_LEVELS; lp.skip && (i -= lp.skip) >= 0;) {
-        if (lp.ptr == PHYS_MAP_NODE_NIL) {
+        if (unlikely(lp.ptr == PHYS_MAP_NODE_NIL)) {
             return &sections[PHYS_SECTION_UNASSIGNED];
         }
         p = nodes[lp.ptr];
@@ -344,15 +386,19 @@ static MemoryRegionSection *address_space_lookup_region(AddressSpaceDispatch *d,
                                                         hwaddr addr,
                                                         bool resolve_subpage)
 {
-    MemoryRegionSection *section = qatomic_read(&d->mru_section);
+    MemoryRegionSection *mru = qatomic_read(&d->mru_section);
+    MemoryRegionSection *section = mru;
     subpage_t *subpage;
 
-    if (!section || section == &d->map.sections[PHYS_SECTION_UNASSIGNED] ||
-        !section_covers_addr(section, addr)) {
+    if (unlikely(!section || !section_covers_addr(section, addr))) {
         section = phys_page_find(d, addr);
-        qatomic_set(&d->mru_section, section);
+        /* The unassigned section covers all addresses and cannot be cached. */
+        if (section != mru &&
+            section != &d->map.sections[PHYS_SECTION_UNASSIGNED]) {
+            qatomic_set(&d->mru_section, section);
+        }
     }
-    if (resolve_subpage && section->mr->subpage) {
+    if (resolve_subpage && unlikely(section->mr->subpage)) {
         subpage = container_of(section->mr, subpage_t, iomem);
         section = &d->map.sections[subpage->sub_section[SUBPAGE_IDX(addr)]];
     }
@@ -364,9 +410,21 @@ static MemoryRegionSection *
 address_space_translate_internal(AddressSpaceDispatch *d, hwaddr addr, hwaddr *xlat,
                                  hwaddr *plen, bool resolve_subpage)
 {
+    const PhysRamRange *ram = &d->ram[0];
+    hwaddr offset = addr - ram->start;
     MemoryRegionSection *section;
     MemoryRegion *mr;
-    Int128 diff;
+
+    /* Hits need neither the shared MRU nor subpage resolution. */
+    if (unlikely(offset >= ram->size)) {
+        ram = &d->ram[1];
+        offset = addr - ram->start;
+    }
+    if (likely(offset < ram->size)) {
+        *xlat = offset + ram->offset_within_region;
+        *plen = MIN(*plen, ram->size - offset);
+        return ram->section;
+    }
 
     section = address_space_lookup_region(d, addr, resolve_subpage);
     /* Compute offset within MemoryRegionSection */
@@ -389,8 +447,12 @@ address_space_translate_internal(AddressSpaceDispatch *d, hwaddr addr, hwaddr *x
      * the caller really has to do the clamping through memory_access_size.
      */
     if (memory_region_is_ram(mr)) {
-        diff = int128_sub(section->size, int128_make64(addr));
-        *plen = int128_get64(int128_min(diff, int128_make64(*plen)));
+        hwaddr remaining = int128_getlo(section->size) - addr;
+
+        /* A covered byte has 1..2^64 bytes left. Zero denotes 2^64. */
+        if (remaining) {
+            *plen = MIN(*plen, remaining);
+        }
     }
     return section;
 }
@@ -490,15 +552,10 @@ unassigned:
  *
  * This function is called from RCU critical section
  */
-static MemoryRegionSection flatview_do_translate(FlatView *fv,
-                                                 hwaddr addr,
-                                                 hwaddr *xlat,
-                                                 hwaddr *plen_out,
-                                                 hwaddr *page_mask_out,
-                                                 bool is_write,
-                                                 bool is_mmio,
-                                                 AddressSpace **target_as,
-                                                 MemTxAttrs attrs)
+static inline MemoryRegionSection
+flatview_do_translate(FlatView *fv, hwaddr addr, hwaddr *xlat,
+                      hwaddr *plen_out, hwaddr *page_mask_out, bool is_write,
+                      bool is_mmio, AddressSpace **target_as, MemTxAttrs attrs)
 {
     MemoryRegionSection *section;
     IOMMUMemoryRegion *iommu_mr;
@@ -2684,9 +2741,11 @@ static void io_mem_init(void)
 
 AddressSpaceDispatch *address_space_dispatch_new(FlatView *fv)
 {
-    AddressSpaceDispatch *d = g_new0(AddressSpaceDispatch, 1);
+    AddressSpaceDispatch *d = qemu_memalign(_Alignof(AddressSpaceDispatch),
+                                            sizeof(*d));
     uint16_t n;
 
+    memset(d, 0, sizeof(*d));
     n = dummy_section(&d->map, fv, &io_mem_unassigned);
     assert(n == PHYS_SECTION_UNASSIGNED);
 
@@ -2698,7 +2757,7 @@ AddressSpaceDispatch *address_space_dispatch_new(FlatView *fv)
 void address_space_dispatch_free(AddressSpaceDispatch *d)
 {
     phys_sections_free(&d->map);
-    g_free(d);
+    qemu_vfree(d);
 }
 
 static void do_nothing(CPUState *cpu, run_on_cpu_data d)
@@ -3937,6 +3996,7 @@ static void mtree_print_phys_entries(int start, int end, int skip, int ptr)
 
 void mtree_print_dispatch(AddressSpaceDispatch *d, MemoryRegion *root)
 {
+    MemoryRegionSection *mru = qatomic_read(&d->mru_section);
     int i;
 
     qemu_printf("  Dispatch\n");
@@ -3955,7 +4015,7 @@ void mtree_print_dispatch(AddressSpaceDispatch *d, MemoryRegion *root)
             s->mr->name ? s->mr->name : "(noname)",
             i < ARRAY_SIZE(names) ? names[i] : "",
             s->mr == root ? " [ROOT]" : "",
-            s == d->mru_section ? " [MRU]" : "",
+            s == mru ? " [MRU]" : "",
             s->mr->is_iommu ? " [iommu]" : "");
 
         if (s->mr->alias) {

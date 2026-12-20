@@ -2,6 +2,19 @@
 #define TARGET_ARM_TRANSLATE_H
 
 #include "cpu.h"
+
+/* A64 flags2 continues after FPCR.FIZ in cpu.h. Only EL0 without EL2
+ * specializes on these controls. They participate in the full cs_base key. */
+REG_FIELD(TBFLAG_A64, EL0_CNT, 45, 2)
+REG_FIELD(TBFLAG_A64, EL0_DZE, 47, 1)
+REG_FIELD(TBFLAG_A64, EL0_UCT, 48, 1)
+QEMU_BUILD_BUG_ON(R_TBFLAG_A64_FIZ_SHIFT + R_TBFLAG_A64_FIZ_LENGTH >
+                  R_TBFLAG_A64_EL0_CNT_SHIFT);
+QEMU_BUILD_BUG_ON(R_TBFLAG_A64_EL0_UCT_SHIFT + R_TBFLAG_A64_EL0_UCT_LENGTH >
+                  sizeof(((CPUARMTBFlags *)0)->flags2) * CHAR_BIT);
+
+/* hflags.c is shared between ARM targets and has no target_long. */
+#ifdef COMPILING_PER_TARGET
 #include "tcg/tcg-op.h"
 #include "tcg/tcg-op-gvec.h"
 #include "exec/translator.h"
@@ -20,6 +33,22 @@ typedef struct DisasLabel {
     TCGLabel *label;
     target_ulong pc_save;
 } DisasLabel;
+
+typedef enum A64NZCVKind {
+    A64_NZCV_NONE,
+    A64_NZCV_SUB,
+    A64_NZCV_ADD,
+    A64_NZCV_LOGIC,
+} A64NZCVKind;
+
+typedef struct A64NZCV {
+    A64NZCVKind kind;
+    bool sf;
+    uint8_t fallback; /* CCMP/CCMN immediate when failed is -1. */
+    TCGv_i64 lhs, rhs, res;
+    TCGv_i32 failed;  /* Conditional compare mask, NULL if unconditional. */
+    TCGv_i32 cf, vf; /* Optional outputs of addsub_cv. */
+} A64NZCV;
 
 typedef struct DisasContext {
     DisasContextBase base;
@@ -88,6 +117,9 @@ typedef struct DisasContext {
     int current_el;
     ARMCPRegTable_ptr cp_regs;
     uint64_t features; /* CPU features bits */
+    /* Pending A64 flags never cross an exception or control-flow edge. */
+    bool nzcv_fusion;
+    A64NZCV nzcv;
     /* Input to the immediately preceding A64 RBIT in this TB. */
     struct {
         TCGv_i64 input;
@@ -95,6 +127,13 @@ typedef struct DisasContext {
         uint8_t rd;
         bool sf;
     } rbit;
+    /* Consecutive A64 base + immediate accesses in this TB. */
+    struct {
+        TCGArg *first, *last;
+        int offset, next_insn;
+        uint8_t rn, align;
+        bool store, enabled;
+    } ldst;
     bool aarch64;
     bool thumb;
     bool lse2;
@@ -883,4 +922,5 @@ static inline void gen_restore_rmode(TCGv_i32 old, TCGv_ptr fpst)
         return dc_isar_feature(FEAT, s) && FUNC(s, __VA_ARGS__);  \
     }
 
+#endif /* COMPILING_PER_TARGET */
 #endif /* TARGET_ARM_TRANSLATE_H */

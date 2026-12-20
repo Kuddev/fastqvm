@@ -12,6 +12,7 @@
 #include "exec/translation-block.h"
 #include "accel/tcg/cpu-ops.h"
 #include "cpregs.h"
+#include "translate.h"
 
 #define HELPER_H "tcg/helper.h"
 #include "exec/helper-proto.h.inc"
@@ -79,7 +80,7 @@ static CPUARMTBFlags rebuild_hflags_common(CPUARMState *env, int fp_el,
     DP_TBFLAG_ANY(flags, FPEXC_EL, fp_el);
     DP_TBFLAG_ANY(flags, MMUIDX, arm_to_core_mmu_idx(mmu_idx));
 
-    if (arm_singlestep_active(env)) {
+    if (unlikely(env->cp15.mdscr_el1 & 1) && arm_singlestep_active(env)) {
         DP_TBFLAG_ANY(flags, SS_ACTIVE, 1);
     }
 
@@ -234,24 +235,142 @@ static int zt0_exception_el(CPUARMState *env, int el)
     return 0;
 }
 
-static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
-                                        ARMMMUIdx mmu_idx)
+/*
+ * With neither EL2 nor EL3, the only FP trap controls for A-profile
+ * EL0/1 are CPACR_EL1.FPEN and the final TFP test in fp_exception_el().
+ * Keep that test even though CPTR_EL3 normally reads as zero here.
+ */
+static inline int fp_exception_el10(CPUARMState *env, int el)
+{
+    unsigned int fpen = REG_FIELD_EX64(env->cp15.cpacr_el1, CPACR_EL1, FPEN);
+
+    if (!(fpen & 1) || (el == 0 && fpen == 1)) {
+        return 1;
+    }
+    return REG_FIELD_EX64(env->cp15.cptr_el[3], CPTR_EL3, TFP) ? 3 : 0;
+}
+
+static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el)
 {
     CPUARMTBFlags flags = {};
-    ARMMMUIdx stage1 = stage_1_mmu_idx(mmu_idx);
-    uint64_t tcr = regime_tcr(env, mmu_idx);
-    uint64_t hcr = arm_hcr_el2_eff(env);
-    uint64_t sctlr;
-    int tbii, tbid;
+    uint64_t tcr, hcr, sctlr;
+    ARMMMUIdx mmu_idx;
+    int tbii, tbid, fp_el;
 
     DP_TBFLAG_ANY(flags, AARCH64_STATE, 1);
 
+    /*
+     * HCR is ineffective, both address ranges use EL1, and GL0 shares
+     * the EL0 MMU index. Only EL1 needs to distinguish PAN and GL1.
+     */
+    if (likely((unsigned)el <= 1 && is_a64(env) &&
+               arm_feature(env, ARM_FEATURE_V6) &&
+               !(env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                  BIT_ULL(ARM_FEATURE_EL2) |
+                                  BIT_ULL(ARM_FEATURE_EL3) |
+                                  BIT_ULL(ARM_FEATURE_PMSA))))) {
+        fp_el = fp_exception_el10(env, el);
+        mmu_idx = ARMMMUIdx_E10_0;
+        if (el == 1) {
+            mmu_idx = env->pstate & PSTATE_PAN ?
+                ARMMMUIdx_E10_1_PAN : ARMMMUIdx_E10_1;
+            if (arm_is_guarded(env)) {
+                mmu_idx |= ARM_MMU_IDX_A_GXF;
+            }
+        }
+        tcr = env->cp15.tcr_el[1];
+        sctlr = env->cp15.sctlr_el[1];
+        tbid = extract64(tcr, 37, 2);
+        tbii = tbid & ~extract64(tcr, 51, 2);
+        DP_TBFLAG_A64(flags, UNPRIV, el == 1 && !(env->pstate & PSTATE_UAO));
+        DP_TBFLAG_ANY(flags, ALIGN_MEM, (sctlr & (SCTLR_M | SCTLR_A)) != SCTLR_M);
+        goto extensions;
+    }
+
+    fp_el = fp_exception_el(env, el);
+    mmu_idx = arm_mmu_idx_el(env, el);
+    tcr = regime_tcr(env, mmu_idx);
+    hcr = arm_hcr_el2_eff(env);
     /* Get control bits for tagged addresses.  */
     tbid = aa64_va_parameter_tbi(tcr, mmu_idx);
     tbii = tbid & ~aa64_va_parameter_tbid(tcr, mmu_idx);
 
+    sctlr = regime_sctlr(env, stage_1_mmu_idx(mmu_idx));
+
+    if (aprofile_require_alignment(env, el, sctlr)) {
+        DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);
+    }
+
+    /* Compute the condition for using AccType_UNPRIV for LDTR et al. */
+    if (!(env->pstate & PSTATE_UAO)) {
+        switch (mmu_idx) {
+        case ARMMMUIdx_E10_1:
+        case ARMMMUIdx_E10_1_PAN:
+        case ARMMMUIdx_GE10_1:
+        case ARMMMUIdx_GE10_1_PAN:
+            /* FEAT_NV: NV,NV1 == 1,1 means we don't do UNPRIV accesses */
+            if ((hcr & (HCR_NV | HCR_NV1)) != (HCR_NV | HCR_NV1)) {
+                DP_TBFLAG_A64(flags, UNPRIV, 1);
+            }
+            break;
+        case ARMMMUIdx_E20_2:
+        case ARMMMUIdx_E20_2_PAN:
+        case ARMMMUIdx_GE20_2:
+        case ARMMMUIdx_GE20_2_PAN:
+            /*
+             * Note that EL20_2 is gated by HCR_EL2.E2H == 1, but EL20_0 is
+             * gated by HCR_EL2.<E2H,TGE> == '11', and so is LDTR.
+             */
+            if (env->cp15.hcr_el2 & HCR_TGE) {
+                DP_TBFLAG_A64(flags, UNPRIV, 1);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (arm_fgt_active(env, el)) {
+        DP_TBFLAG_ANY(flags, FGT_ACTIVE, 1);
+        if (REG_FIELD_EX64(env->cp15.fgt_exec[FGTREG_HFGITR], HFGITR_EL2, ERET)) {
+            DP_TBFLAG_A64(flags, TRAP_ERET, 1);
+        }
+        if (fgt_svc(env, el)) {
+            DP_TBFLAG_ANY(flags, FGT_SVC, 1);
+        }
+    }
+
+    /*
+     * ERET can also be trapped for FEAT_NV. arm_hcr_el2_eff() takes care
+     * of "is EL2 enabled" and the NV bit can only be set if FEAT_NV is present.
+     */
+    if (el == 1 && (hcr & HCR_NV)) {
+        DP_TBFLAG_A64(flags, TRAP_ERET, 1);
+        DP_TBFLAG_A64(flags, NV, 1);
+        if (hcr & HCR_NV1) {
+            DP_TBFLAG_A64(flags, NV1, 1);
+        }
+        if (hcr & HCR_NV2) {
+            DP_TBFLAG_A64(flags, NV2, 1);
+            if (hcr & HCR_E2H) {
+                DP_TBFLAG_A64(flags, NV2_MEM_E20, 1);
+            }
+            if (env->cp15.sctlr_el[2] & SCTLR_EE) {
+                DP_TBFLAG_A64(flags, NV2_MEM_BE, 1);
+            }
+        }
+    }
+
+ extensions:
     DP_TBFLAG_A64(flags, TBII, tbii);
     DP_TBFLAG_A64(flags, TBID, tbid);
+
+    if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+        /* Note that SCTLR_EL[23].BT == SCTLR_BT1.  */
+        if (sctlr & (el == 0 ? SCTLR_BT0 : SCTLR_BT1)) {
+            DP_TBFLAG_A64(flags, BT, 1);
+        }
+    }
 
     if (cpu_isar_feature(aa64_sve, env_archcpu(env))) {
         int sve_el = sve_exception_el(env, el);
@@ -295,106 +414,6 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
             if (cpu_isar_feature(aa64_sme2, env_archcpu(env))) {
                 int zt0_el = zt0_exception_el(env, el);
                 DP_TBFLAG_A64(flags, ZT0EXC_EL, zt0_el);
-            }
-        }
-    }
-
-    sctlr = regime_sctlr(env, stage1);
-
-    if (aprofile_require_alignment(env, el, sctlr)) {
-        DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);
-    }
-
-    if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
-        DP_TBFLAG_ANY(flags, BE_DATA, 1);
-    }
-
-    if (cpu_isar_feature(aa64_pauth, env_archcpu(env)) &&
-        !cpu_isar_feature(aa64_pauth_noop, env_archcpu(env))) {
-        /*
-         * In order to save space in flags, we record only whether
-         * pauth is "inactive", meaning all insns are implemented as
-         * a nop, or "active" when some action must be performed.
-         * The decision of which action to take is left to a helper.
-         */
-        if (sctlr & (SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA | SCTLR_EnDB)) {
-            DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
-        }
-    }
-
-    if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
-        /* Note that SCTLR_EL[23].BT == SCTLR_BT1.  */
-        if (sctlr & (el == 0 ? SCTLR_BT0 : SCTLR_BT1)) {
-            DP_TBFLAG_A64(flags, BT, 1);
-        }
-    }
-
-    if (cpu_isar_feature(aa64_lse2, env_archcpu(env))) {
-        if (sctlr & SCTLR_nAA) {
-            DP_TBFLAG_A64(flags, NAA, 1);
-        }
-    }
-
-    /* Compute the condition for using AccType_UNPRIV for LDTR et al. */
-    if (!(env->pstate & PSTATE_UAO)) {
-        switch (mmu_idx) {
-        case ARMMMUIdx_E10_1:
-        case ARMMMUIdx_E10_1_PAN:
-        case ARMMMUIdx_GE10_1:
-        case ARMMMUIdx_GE10_1_PAN:
-            /* FEAT_NV: NV,NV1 == 1,1 means we don't do UNPRIV accesses */
-            if ((hcr & (HCR_NV | HCR_NV1)) != (HCR_NV | HCR_NV1)) {
-                DP_TBFLAG_A64(flags, UNPRIV, 1);
-            }
-            break;
-        case ARMMMUIdx_E20_2:
-        case ARMMMUIdx_E20_2_PAN:
-        case ARMMMUIdx_GE20_2:
-        case ARMMMUIdx_GE20_2_PAN:
-            /*
-             * Note that EL20_2 is gated by HCR_EL2.E2H == 1, but EL20_0 is
-             * gated by HCR_EL2.<E2H,TGE> == '11', and so is LDTR.
-             */
-            if (env->cp15.hcr_el2 & HCR_TGE) {
-                DP_TBFLAG_A64(flags, UNPRIV, 1);
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
-    if (env->pstate & PSTATE_IL) {
-        DP_TBFLAG_ANY(flags, PSTATE__IL, 1);
-    }
-
-    if (arm_fgt_active(env, el)) {
-        DP_TBFLAG_ANY(flags, FGT_ACTIVE, 1);
-        if (REG_FIELD_EX64(env->cp15.fgt_exec[FGTREG_HFGITR], HFGITR_EL2, ERET)) {
-            DP_TBFLAG_A64(flags, TRAP_ERET, 1);
-        }
-        if (fgt_svc(env, el)) {
-            DP_TBFLAG_ANY(flags, FGT_SVC, 1);
-        }
-    }
-
-    /*
-     * ERET can also be trapped for FEAT_NV. arm_hcr_el2_eff() takes care
-     * of "is EL2 enabled" and the NV bit can only be set if FEAT_NV is present.
-     */
-    if (el == 1 && (hcr & HCR_NV)) {
-        DP_TBFLAG_A64(flags, TRAP_ERET, 1);
-        DP_TBFLAG_A64(flags, NV, 1);
-        if (hcr & HCR_NV1) {
-            DP_TBFLAG_A64(flags, NV1, 1);
-        }
-        if (hcr & HCR_NV2) {
-            DP_TBFLAG_A64(flags, NV2, 1);
-            if (hcr & HCR_E2H) {
-                DP_TBFLAG_A64(flags, NV2_MEM_E20, 1);
-            }
-            if (env->cp15.sctlr_el[2] & SCTLR_EE) {
-                DP_TBFLAG_A64(flags, NV2_MEM_BE, 1);
             }
         }
     }
@@ -449,6 +468,43 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         DP_TBFLAG_A64(flags, TCMA, aa64_va_parameter_tcma(tcr, mmu_idx));
     }
 
+    if (el == 0 && !arm_feature(env, ARM_FEATURE_EL2)) {
+        /* Match gt_counter_access, aa64_zva_access and ctr_el0_access.
+         * With no EL2 the controlling registers are always EL1's. */
+        uint64_t sctlr_el1 = env->cp15.sctlr_el[1];
+
+        DP_TBFLAG_A64(flags, EL0_CNT, env->cp15.c14_cntkctl & 3);
+        DP_TBFLAG_A64(flags, EL0_DZE, !!(sctlr_el1 & SCTLR_DZE));
+        DP_TBFLAG_A64(flags, EL0_UCT, !!(sctlr_el1 & SCTLR_UCT));
+    }
+
+    if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
+        DP_TBFLAG_ANY(flags, BE_DATA, 1);
+    }
+
+    if (cpu_isar_feature(aa64_pauth, env_archcpu(env)) &&
+        !cpu_isar_feature(aa64_pauth_noop, env_archcpu(env))) {
+        /*
+         * In order to save space in flags, we record only whether
+         * pauth is "inactive", meaning all insns are implemented as
+         * a nop, or "active" when some action must be performed.
+         * The decision of which action to take is left to a helper.
+         */
+        if (sctlr & (SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA | SCTLR_EnDB)) {
+            DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
+        }
+    }
+
+    if (cpu_isar_feature(aa64_lse2, env_archcpu(env))) {
+        if (sctlr & SCTLR_nAA) {
+            DP_TBFLAG_A64(flags, NAA, 1);
+        }
+    }
+
+    if (env->pstate & PSTATE_IL) {
+        DP_TBFLAG_ANY(flags, PSTATE__IL, 1);
+    }
+
     if (env->vfp.fpcr & FPCR_AH) {
         DP_TBFLAG_A64(flags, AH, 1);
     }
@@ -480,12 +536,15 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
 static CPUARMTBFlags rebuild_hflags_internal(CPUARMState *env)
 {
     int el = arm_current_el(env);
-    int fp_el = fp_exception_el(env, el);
-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+    int fp_el;
+    ARMMMUIdx mmu_idx;
 
     if (is_a64(env)) {
-        return rebuild_hflags_a64(env, el, fp_el, mmu_idx);
-    } else if (arm_feature(env, ARM_FEATURE_M)) {
+        return rebuild_hflags_a64(env, el);
+    }
+    fp_el = fp_exception_el(env, el);
+    mmu_idx = arm_mmu_idx_el(env, el);
+    if (arm_feature(env, ARM_FEATURE_M)) {
         return rebuild_hflags_m32(env, fp_el, mmu_idx);
     } else {
         return rebuild_hflags_a32(env, fp_el, mmu_idx);
@@ -540,10 +599,7 @@ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
 
 void HELPER(rebuild_hflags_a64)(CPUARMState *env, int el)
 {
-    int fp_el = fp_exception_el(env, el);
-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
-
-    env->hflags = rebuild_hflags_a64(env, el, fp_el, mmu_idx);
+    env->hflags = rebuild_hflags_a64(env, el);
 }
 
 static void assert_hflags_rebuild_correctly(CPUARMState *env)

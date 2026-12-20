@@ -144,6 +144,24 @@ typedef struct CPUJumpCache {
 QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 64);
 QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array) % 64);
 
+/* Shared with the A64 translator and the x86-64 return sequence. */
+#if UINTPTR_MAX == UINT64_MAX
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, ras_top) != 40);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, ras) != 64);
+QEMU_BUILD_BUG_ON(sizeof(VphoneRasEntry) != 32);
+QEMU_BUILD_BUG_ON(offsetof(VphoneRasEntry, pc) != 0);
+QEMU_BUILD_BUG_ON(offsetof(VphoneRasEntry, tb) != 8);
+QEMU_BUILD_BUG_ON(offsetof(VphoneRasEntry, slot) != 16);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array) != 9344);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array[0].tb) != 9344);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array[0].pc) != 9352);
+#ifdef VPHONE_IBC_HAS_VICTIM
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array[0].victim) != 9392);
+#endif
+#endif
+
+void vphone_tb_jmp_cache_prefetch(CPUState *cpu, vaddr pc);
+
 /* A mapping of @jc's CPU may have changed: no return-stack entry is good. */
 static inline void tb_jmp_cache_ras_stale(CPUJumpCache *jc)
 {
@@ -165,7 +183,7 @@ static inline void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t h, vaddr pc,
     jc->array[h].cs_base = tb->cs_base;
     jc->array[h].tc_ptr = tb->tc.ptr;
     jc->array[h].flags = tb->flags;
-    jc->array[h].cflags = tb->cflags;
+    jc->array[h].cflags = tb_cflags(tb);
     jc->array[h].gen = jc->gen;
     jc->array[h].bgen = jc->bgen[h >> TB_JMP_BUCKET_SHIFT];
     qatomic_set(&jc->array[h].tb, tb);

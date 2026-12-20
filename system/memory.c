@@ -425,40 +425,19 @@ static int get_cpu_index(void)
     return -1;
 }
 
-static MemTxResult  memory_region_read_accessor(MemoryRegion *mr,
-                                                hwaddr addr,
-                                                uint64_t *value,
-                                                unsigned size,
-                                                signed shift,
-                                                uint64_t mask,
-                                                MemTxAttrs attrs)
-{
-    uint64_t tmp;
-
-    tmp = mr->ops->read(mr->opaque, addr, size);
-    if (mr->subpage) {
-        trace_memory_region_subpage_read(get_cpu_index(), mr, addr, tmp, size);
-    } else if (trace_event_get_state_backends(TRACE_MEMORY_REGION_OPS_READ)) {
-        hwaddr abs_addr = memory_region_to_absolute_addr(mr, addr);
-        trace_memory_region_ops_read(get_cpu_index(), mr, abs_addr, tmp, size,
-                                     memory_region_name(mr));
-    }
-    memory_region_shift_read_access(value, shift, mask, tmp);
-    return MEMTX_OK;
-}
-
-static MemTxResult memory_region_read_with_attrs_accessor(MemoryRegion *mr,
-                                                          hwaddr addr,
-                                                          uint64_t *value,
-                                                          unsigned size,
-                                                          signed shift,
-                                                          uint64_t mask,
-                                                          MemTxAttrs attrs)
+static inline QEMU_ALWAYS_INLINE MemTxResult
+memory_region_read_accessor(MemoryRegion *mr, hwaddr addr, uint64_t *value,
+                            unsigned size, signed shift, uint64_t mask,
+                            MemTxAttrs attrs, bool with_attrs)
 {
     uint64_t tmp = 0;
-    MemTxResult r;
+    MemTxResult r = MEMTX_OK;
 
-    r = mr->ops->read_with_attrs(mr->opaque, addr, &tmp, size, attrs);
+    if (with_attrs) {
+        r = mr->ops->read_with_attrs(mr->opaque, addr, &tmp, size, attrs);
+    } else {
+        tmp = mr->ops->read(mr->opaque, addr, size);
+    }
     if (mr->subpage) {
         trace_memory_region_subpage_read(get_cpu_index(), mr, addr, tmp, size);
     } else if (trace_event_get_state_backends(TRACE_MEMORY_REGION_OPS_READ)) {
@@ -470,13 +449,10 @@ static MemTxResult memory_region_read_with_attrs_accessor(MemoryRegion *mr,
     return r;
 }
 
-static MemTxResult memory_region_write_accessor(MemoryRegion *mr,
-                                                hwaddr addr,
-                                                uint64_t *value,
-                                                unsigned size,
-                                                signed shift,
-                                                uint64_t mask,
-                                                MemTxAttrs attrs)
+static inline QEMU_ALWAYS_INLINE MemTxResult
+memory_region_write_accessor(MemoryRegion *mr, hwaddr addr, uint64_t *value,
+                             unsigned size, signed shift, uint64_t mask,
+                             MemTxAttrs attrs, bool with_attrs)
 {
     uint64_t tmp = memory_region_shift_write_access(value, shift, mask);
 
@@ -486,47 +462,27 @@ static MemTxResult memory_region_write_accessor(MemoryRegion *mr,
         hwaddr abs_addr = memory_region_to_absolute_addr(mr, addr);
         trace_memory_region_ops_write(get_cpu_index(), mr, abs_addr, tmp, size,
                                       memory_region_name(mr));
+    }
+    if (with_attrs) {
+        return mr->ops->write_with_attrs(mr->opaque, addr, tmp, size, attrs);
     }
     mr->ops->write(mr->opaque, addr, tmp, size);
     return MEMTX_OK;
 }
 
-static MemTxResult memory_region_write_with_attrs_accessor(MemoryRegion *mr,
-                                                           hwaddr addr,
-                                                           uint64_t *value,
-                                                           unsigned size,
-                                                           signed shift,
-                                                           uint64_t mask,
-                                                           MemTxAttrs attrs)
-{
-    uint64_t tmp = memory_region_shift_write_access(value, shift, mask);
+/* Select the callback family once per transaction, even across splits. */
+typedef MemTxResult MemoryRegionAccessor(MemoryRegion *mr, hwaddr addr,
+                                         uint64_t *value, unsigned size,
+                                         int shift, uint64_t mask,
+                                         MemTxAttrs attrs, bool with_attrs);
 
-    if (mr->subpage) {
-        trace_memory_region_subpage_write(get_cpu_index(), mr, addr, tmp, size);
-    } else if (trace_event_get_state_backends(TRACE_MEMORY_REGION_OPS_WRITE)) {
-        hwaddr abs_addr = memory_region_to_absolute_addr(mr, addr);
-        trace_memory_region_ops_write(get_cpu_index(), mr, abs_addr, tmp, size,
-                                      memory_region_name(mr));
-    }
-    return mr->ops->write_with_attrs(mr->opaque, addr, tmp, size, attrs);
-}
-
-static MemTxResult access_with_adjusted_size(hwaddr addr,
-                                      uint64_t *value,
-                                      unsigned size,
-                                      unsigned access_size_min,
-                                      unsigned access_size_max,
-                                      MemTxResult (*access_fn)
-                                                  (MemoryRegion *mr,
-                                                   hwaddr addr,
-                                                   uint64_t *value,
-                                                   unsigned size,
-                                                   signed shift,
-                                                   uint64_t mask,
-                                                   MemTxAttrs attrs),
-                                      MemoryRegion *mr,
-                                      MemTxAttrs attrs)
+static inline QEMU_ALWAYS_INLINE MemTxResult
+access_with_adjusted_size(MemoryRegion *mr, hwaddr addr, uint64_t *value,
+                          unsigned size, MemTxAttrs attrs,
+                          MemoryRegionAccessor *access_fn, bool with_attrs)
 {
+    unsigned access_size_min = mr->ops->impl.min_access_size;
+    unsigned access_size_max = mr->ops->impl.max_access_size;
     uint64_t access_mask;
     unsigned access_size;
     unsigned i;
@@ -556,15 +512,22 @@ static MemTxResult access_with_adjusted_size(hwaddr addr,
     /* FIXME: support unaligned access? */
     access_size = MAX(MIN(size, access_size_max), access_size_min);
     access_mask = MAKE_64BIT_MASK(0, access_size * 8);
-    if (devend_big_endian(mr->ops->endianness)) {
-        for (i = 0; i < size; i += access_size) {
-            r |= access_fn(mr, addr + i, value, access_size,
-                        (size - access_size - i) * 8, access_mask, attrs);
-        }
+
+    /* Keep the width mask even when there is no shift or split. */
+    if (likely(access_size == size)) {
+        r = access_fn(mr, addr, value, size, 0, access_mask, attrs, with_attrs);
     } else {
-        for (i = 0; i < size; i += access_size) {
-            r |= access_fn(mr, addr + i, value, access_size, i * 8,
-                        access_mask, attrs);
+        int shift = 0;
+        int step = access_size * 8;
+
+        if (devend_big_endian(mr->ops->endianness)) {
+            /* Widening a big-endian access starts at a negative shift. */
+            shift = (int)size * 8 - step;
+            step = -step;
+        }
+        for (i = 0; i < size; i += access_size, shift += step) {
+            r |= access_fn(mr, addr + i, value, access_size, shift,
+                           access_mask, attrs, with_attrs);
         }
     }
     if (mr->dev && reentrancy_guard_applied) {
@@ -1397,11 +1360,10 @@ static const MemoryRegionOps ram_device_mem_ops = {
     },
 };
 
-bool memory_region_access_valid(MemoryRegion *mr,
-                                hwaddr addr,
-                                unsigned size,
-                                bool is_write,
-                                MemTxAttrs attrs)
+static inline QEMU_ALWAYS_INLINE bool
+memory_region_access_valid_internal(MemoryRegion *mr, hwaddr addr,
+                                    unsigned size, bool is_write,
+                                    MemTxAttrs attrs)
 {
     if (mr->ops->valid.accepts
         && !mr->ops->valid.accepts(mr->opaque, addr, size, is_write, attrs)) {
@@ -1439,27 +1401,10 @@ bool memory_region_access_valid(MemoryRegion *mr,
     return true;
 }
 
-static MemTxResult memory_region_dispatch_read1(MemoryRegion *mr,
-                                                hwaddr addr,
-                                                uint64_t *pval,
-                                                unsigned size,
-                                                MemTxAttrs attrs)
+bool memory_region_access_valid(MemoryRegion *mr, hwaddr addr, unsigned size,
+                                bool is_write, MemTxAttrs attrs)
 {
-    *pval = 0;
-
-    if (mr->ops->read) {
-        return access_with_adjusted_size(addr, pval, size,
-                                         mr->ops->impl.min_access_size,
-                                         mr->ops->impl.max_access_size,
-                                         memory_region_read_accessor,
-                                         mr, attrs);
-    } else {
-        return access_with_adjusted_size(addr, pval, size,
-                                         mr->ops->impl.min_access_size,
-                                         mr->ops->impl.max_access_size,
-                                         memory_region_read_with_attrs_accessor,
-                                         mr, attrs);
-    }
+    return memory_region_access_valid_internal(mr, addr, size, is_write, attrs);
 }
 
 MemTxResult memory_region_dispatch_read(MemoryRegion *mr,
@@ -1476,12 +1421,14 @@ MemTxResult memory_region_dispatch_read(MemoryRegion *mr,
                                            mr->alias_offset + addr,
                                            pval, op, attrs);
     }
-    if (!memory_region_access_valid(mr, addr, size, false, attrs)) {
+    if (!memory_region_access_valid_internal(mr, addr, size, false, attrs)) {
         *pval = unassigned_mem_read(mr, addr, size);
         return MEMTX_DECODE_ERROR;
     }
 
-    r = memory_region_dispatch_read1(mr, addr, pval, size, attrs);
+    *pval = 0;
+    r = access_with_adjusted_size(mr, addr, pval, size, attrs,
+                                  memory_region_read_accessor, !mr->ops->read);
     adjust_endianness(mr, pval, op);
     return r;
 }
@@ -1525,7 +1472,7 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
                                             mr->alias_offset + addr,
                                             data, op, attrs);
     }
-    if (!memory_region_access_valid(mr, addr, size, true, attrs)) {
+    if (!memory_region_access_valid_internal(mr, addr, size, true, attrs)) {
         unassigned_mem_write(mr, addr, data, size);
         return MEMTX_DECODE_ERROR;
     }
@@ -1541,20 +1488,9 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
         return MEMTX_OK;
     }
 
-    if (mr->ops->write) {
-        return access_with_adjusted_size(addr, &data, size,
-                                         mr->ops->impl.min_access_size,
-                                         mr->ops->impl.max_access_size,
-                                         memory_region_write_accessor, mr,
-                                         attrs);
-    } else {
-        return
-            access_with_adjusted_size(addr, &data, size,
-                                      mr->ops->impl.min_access_size,
-                                      mr->ops->impl.max_access_size,
-                                      memory_region_write_with_attrs_accessor,
-                                      mr, attrs);
-    }
+    return access_with_adjusted_size(mr, addr, &data, size, attrs,
+                                     memory_region_write_accessor,
+                                     !mr->ops->write);
 }
 
 static void memory_region_set_ops(MemoryRegion *mr,
