@@ -1267,8 +1267,22 @@ void blk_set_disable_request_queuing(BlockBackend *blk, bool disable)
     qatomic_set(&blk->disable_request_queuing, disable);
 }
 
-static int coroutine_fn GRAPH_RDLOCK
-blk_check_byte_request(BlockBackend *blk, int64_t offset, int64_t bytes)
+static inline bool coroutine_fn GRAPH_RDLOCK
+blk_bs_is_inserted(BlockDriverState *bs)
+{
+    assert_bdrv_graph_readable();
+    return bs && bdrv_co_is_inserted(bs);
+}
+
+static inline bool coroutine_fn GRAPH_RDLOCK
+blk_bs_is_available(BlockBackend *blk, BlockDriverState *bs)
+{
+    return blk_bs_is_inserted(bs) && !blk_dev_is_tray_open(blk);
+}
+
+static inline int coroutine_fn GRAPH_RDLOCK
+blk_check_byte_request(BlockBackend *blk, BlockDriverState *bs,
+                       int64_t offset, int64_t bytes)
 {
     int64_t len;
 
@@ -1276,7 +1290,7 @@ blk_check_byte_request(BlockBackend *blk, int64_t offset, int64_t bytes)
         return -EIO;
     }
 
-    if (!blk_co_is_available(blk)) {
+    if (!blk_bs_is_available(blk, bs)) {
         return -ENOMEDIUM;
     }
 
@@ -1285,12 +1299,13 @@ blk_check_byte_request(BlockBackend *blk, int64_t offset, int64_t bytes)
     }
 
     if (!blk->allow_write_beyond_eof) {
-        len = bdrv_co_getlength(blk_bs(blk));
+        len = bdrv_co_getlength(bs);
         if (len < 0) {
             return len;
         }
 
-        if (offset > len || len - offset < bytes) {
+        /* Both operands are non-negative. A negative difference is past EOF. */
+        if (len - offset < bytes) {
             return -EIO;
         }
     }
@@ -1347,7 +1362,7 @@ blk_co_do_preadv_part(BlockBackend *blk, int64_t offset, int64_t bytes,
     bs = blk_bs(blk);
     trace_blk_co_preadv(blk, bs, offset, bytes, flags);
 
-    ret = blk_check_byte_request(blk, offset, bytes);
+    ret = blk_check_byte_request(blk, bs, offset, bytes);
     if (ret < 0) {
         return ret;
     }
@@ -1422,7 +1437,7 @@ blk_co_do_pwritev_part(BlockBackend *blk, int64_t offset, int64_t bytes,
     bs = blk_bs(blk);
     trace_blk_co_pwritev(blk, bs, offset, bytes, flags);
 
-    ret = blk_check_byte_request(blk, offset, bytes);
+    ret = blk_check_byte_request(blk, bs, offset, bytes);
     if (ret < 0) {
         return ret;
     }
@@ -1796,7 +1811,7 @@ blk_co_do_pdiscard(BlockBackend *blk, int64_t offset, int64_t bytes)
     blk_wait_while_drained(blk);
     GRAPH_RDLOCK_GUARD();
 
-    ret = blk_check_byte_request(blk, offset, bytes);
+    ret = blk_check_byte_request(blk, blk_bs(blk), offset, bytes);
     if (ret < 0) {
         return ret;
     }
@@ -2042,7 +2057,7 @@ int coroutine_fn blk_co_zone_mgmt(BlockBackend *blk, BlockZoneOp op,
     blk_wait_while_drained(blk);
     GRAPH_RDLOCK_GUARD();
 
-    ret = blk_check_byte_request(blk, offset, len);
+    ret = blk_check_byte_request(blk, blk_bs(blk), offset, len);
     if (ret < 0) {
         blk_dec_in_flight(blk);
         return ret;
@@ -2247,17 +2262,14 @@ void blk_set_enable_write_cache(BlockBackend *blk, bool wce)
 
 bool coroutine_fn blk_co_is_inserted(BlockBackend *blk)
 {
-    BlockDriverState *bs = blk_bs(blk);
     IO_CODE();
-    assert_bdrv_graph_readable();
-
-    return bs && bdrv_co_is_inserted(bs);
+    return blk_bs_is_inserted(blk_bs(blk));
 }
 
 bool coroutine_fn blk_co_is_available(BlockBackend *blk)
 {
     IO_CODE();
-    return blk_co_is_inserted(blk) && !blk_dev_is_tray_open(blk);
+    return blk_bs_is_available(blk, blk_bs(blk));
 }
 
 void coroutine_fn blk_co_lock_medium(BlockBackend *blk, bool locked)
@@ -2825,11 +2837,11 @@ int coroutine_fn blk_co_copy_range(BlockBackend *blk_in, int64_t off_in,
     IO_CODE();
     GRAPH_RDLOCK_GUARD();
 
-    r = blk_check_byte_request(blk_in, off_in, bytes);
+    r = blk_check_byte_request(blk_in, blk_bs(blk_in), off_in, bytes);
     if (r) {
         return r;
     }
-    r = blk_check_byte_request(blk_out, off_out, bytes);
+    r = blk_check_byte_request(blk_out, blk_bs(blk_out), off_out, bytes);
     if (r) {
         return r;
     }
