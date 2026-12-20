@@ -4693,6 +4693,167 @@ float32 bfdotadd_ebf(float32 sum, uint32_t e1, uint32_t e2,
     return float32_add(sum, t32, fpst);
 }
 
+enum BFOperation { BF_DOT, BF_MMLA, BF_MLAL };
+
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+/*
+ * FastTwoSum recovers the exact residual of a nearest-even sum if the
+ * larger magnitude is subtracted first. For round-to-odd, leave exact
+ * and odd results alone. Otherwise move one encoding towards the exact
+ * sum, decreasing the magnitude when the residual has the opposite sign.
+ */
+static inline FloatVec bf_add(FloatVec x, FloatVec y, float_status *s)
+{
+    FloatVec sum = x + y;
+    WordVec bits = (WordVec)sum;
+    WordVec a = (WordVec)x, b = (WordVec)y;
+    WordVec swap = (WordVec)((a & INT32_MAX) < (b & INT32_MAX));
+    WordVec both = (a ^ b) & swap;
+    FloatVec large = (FloatVec)(a ^ both);
+    FloatVec small = (FloatVec)(b ^ both);
+    FloatVec err = small - (sum - large);
+    WordVec lost = (WordVec)(err != 0);
+
+    if (s) {
+        if (any_sat((HostVector)lost)) {
+            float_raise(float_flag_inexact, s);
+        }
+        return sum;
+    } else {
+        WordVec down = (WordVec)((SignedWordVec)(bits ^ (WordVec)err) < 0);
+
+        return (FloatVec)(bits + ((down | 1) & lost &
+                                   (WordVec)((bits & 1) == 0)));
+    }
+}
+
+static inline WordVec bf_widen(WordVec x, bool high)
+{
+    return high ? x & 0xffff0000u : x << 16;
+}
+
+static inline FloatVec bf_dot_vec(WordVec n, WordVec m, FloatVec a)
+{
+    FloatVec lo = (FloatVec)bf_widen(n, false) * (FloatVec)bf_widen(m, false);
+    FloatVec hi = (FloatVec)bf_widen(n, true) * (FloatVec)bf_widen(m, true);
+
+    return bf_add(a, bf_add(lo, hi, NULL), NULL);
+}
+
+static inline WordVec bf_invalid(WordVec x)
+{
+    WordVec mag = x & INT32_MAX;
+
+    return (WordVec)((mag != 0) & ((mag - (95u << 23)) >= (64u << 23)));
+}
+
+static inline WordVec bf_pair_invalid(WordVec x)
+{
+    HalfVec mag = (HalfVec)x & 0x7fff;
+
+    return (WordVec)((mag != 0) & ((mag - (95 << 7)) >= (64 << 7)));
+}
+
+/*
+ * Accept zero and magnitudes in [2^-32, 2^32). A BF16 product has at
+ * most 16 significant bits and is a multiple of 2^-78. All intermediate
+ * sums and residuals stay normal or zero. Thus both the separate products
+ * and the product in a fused BFMLAL are exact, even without host FMA.
+ *
+ * Return the number of complete FP32 lanes committed. On a rejected
+ * segment the original loop resumes before any of its inputs are changed.
+ */
+static inline intptr_t QEMU_ALWAYS_INLINE
+bf_prefix(void *vd, void *vn, void *vm, void *va, intptr_t size,
+          enum BFOperation op, int index, bool high, bool neg, float_status *s)
+{
+    intptr_t i = 0;
+    bool half = size == 8;
+    FloatVec result = { 0 };
+
+    if (op == BF_MLAL && s->float_rounding_mode != float_round_nearest_even) {
+        return 0;
+    }
+#ifdef HAVE_A64_NEON
+    uint64_t fpcr, fpsr;
+
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr) :: "memory");
+    if (!native_vec_fp || softfloat_hardfloat_disabled || fpcr != 0) {
+        return 0;
+    }
+    asm volatile("mrs %0, fpsr" : "=r"(fpsr) :: "memory");
+#else
+    unsigned csr = vf_csr();
+
+    if (!arm_native_fp_enabled || !vf_mode() || (csr & ~0x3f) != 0x1f80) {
+        return 0;
+    }
+#endif
+    for (; i < size; i += half ? 8 : 16) {
+        WordVec n = (WordVec)load_vec(vn + i, half);
+        WordVec a = (WordVec)load_vec(va + i, half);
+        WordVec m, bad = bf_invalid(a);
+
+        if (index < 0) {
+            m = (WordVec)load_vec(vm + i, half);
+        } else {
+            uint32_t v = op == BF_MLAL
+                ? (uint32_t)((uint16_t *)(vm + i))[index] << 16
+                : ((uint32_t *)(vm + i))[index];
+
+            m = (WordVec){ v, v, v, v };
+        }
+        if (op == BF_MLAL) {
+            n = bf_widen(n, high);
+            m = bf_widen(m, index >= 0 || high);
+            bad |= bf_invalid(n) | bf_invalid(m);
+        } else {
+            bad |= bf_pair_invalid(n) | bf_pair_invalid(m);
+        }
+        if (unlikely(any_sat((HostVector)bad))) {
+            break;
+        }
+        if (op == BF_MMLA) {
+            /* Duplicate each row of N and each column of M in output order. */
+#ifdef HAVE_A64_NEON
+            result = bf_dot_vec(vtrn1q_u32(n, n), vuzp1q_u32(m, m),
+                                (FloatVec)a);
+            result = bf_dot_vec(vtrn2q_u32(n, n), vuzp2q_u32(m, m), result);
+#else
+#define BF_PERM(V, A, B, C, D) \
+    (WordVec)_mm_shuffle_epi32((__m128i)(V), _MM_SHUFFLE(D, C, B, A))
+            result = bf_dot_vec(BF_PERM(n, 0, 0, 2, 2), BF_PERM(m, 0, 2, 0, 2),
+                                (FloatVec)a);
+            result = bf_dot_vec(BF_PERM(n, 1, 1, 3, 3), BF_PERM(m, 1, 3, 1, 3),
+                                result);
+#undef BF_PERM
+#endif
+        } else if (op == BF_DOT) {
+            result = bf_dot_vec(n, m, (FloatVec)a);
+        } else {
+            FloatVec p;
+
+            if (neg) {
+                n ^= 0x80000000u;
+            }
+            p = (FloatVec)n * (FloatVec)m;
+            result = s->float_exception_flags & float_flag_inexact
+                ? p + (FloatVec)a : bf_add(p, (FloatVec)a, s);
+        }
+        store_vec(vd + i, (HostVector)result, half);
+    }
+    /* BF dot operations must not contribute exceptions to the guest. */
+#ifdef HAVE_A64_NEON
+    asm volatile("msr fpsr, %0" :: "r"(fpsr), "w"(result) : "memory");
+#else
+    vf_restore(csr, (__m128i)result);
+#endif
+    return i / 4;
+}
+#else
+#define bf_prefix(D, N, M, A, SZ, OP, IDX, HI, NEG, S) 0
+#endif
+
 void HELPER(gvec_bfdot)(void *vd, void *vn, void *vm, void *va,
                         CPUARMState *env, uint32_t desc)
 {
@@ -4706,7 +4867,9 @@ void HELPER(gvec_bfdot)(void *vd, void *vn, void *vm, void *va,
             d[i] = bfdotadd_ebf(a[i], n[i], m[i], &fpst, &fpst_odd);
         }
     } else {
-        for (i = 0; i < opr_sz / 4; ++i) {
+        i = bf_prefix(vd, vn, vm, va, opr_sz, BF_DOT, -1, false,
+                      false, NULL);
+        for (; i < opr_sz / 4; ++i) {
             d[i] = bfdotadd(a[i], n[i], m[i], &fpst);
         }
     }
@@ -4733,7 +4896,9 @@ void HELPER(gvec_bfdot_idx)(void *vd, void *vn, void *vm,
             }
         }
     } else {
-        for (i = 0; i < elements; i += eltspersegment) {
+        i = bf_prefix(vd, vn, vm, va, opr_sz, BF_DOT, index, false,
+                      false, NULL);
+        for (; i < elements; i += eltspersegment) {
             uint32_t m_idx = m[i + H4(index)];
 
             for (j = i; j < i + eltspersegment; j++) {
@@ -4824,7 +4989,9 @@ void HELPER(gvec_bfmmla)(void *vd, void *vn, void *vm, void *va,
             d[s + H4(2 + 1)] = sum11;
         }
     } else {
-        for (s = 0; s < opr_sz / 4; s += 4) {
+        s = bf_prefix(vd, vn, vm, va, opr_sz, BF_MMLA, -1, false,
+                      false, NULL);
+        for (; s < opr_sz / 4; s += 4) {
             float32 sum00, sum01, sum10, sum11;
 
             /*
@@ -4865,7 +5032,8 @@ static void do_bfmlal(float32 *d, bfloat16 *n, bfloat16 *m, float32 *a,
     intptr_t i, opr_sz = simd_oprsz(desc);
     intptr_t sel = extract32(desc, SIMD_DATA_SHIFT, 1);
 
-    for (i = 0; i < opr_sz / 4; ++i) {
+    i = bf_prefix(d, n, m, a, opr_sz, BF_MLAL, -1, sel, negx || negf, stat);
+    for (; i < opr_sz / 4; ++i) {
         float32 nn = (negx ^ n[H2(i * 2 + sel)]) << 16;
         float32 mm = m[H2(i * 2 + sel)] << 16;
         d[H4(i)] = float32_muladd(nn, mm, a[H4(i)], negf, stat);
@@ -4900,7 +5068,8 @@ static void do_bfmlal_idx(float32 *d, bfloat16 *n, bfloat16 *m, float32 *a,
     intptr_t elements = opr_sz / 4;
     intptr_t eltspersegment = MIN(16 / 4, elements);
 
-    for (i = 0; i < elements; i += eltspersegment) {
+    i = bf_prefix(d, n, m, a, opr_sz, BF_MLAL, index, sel, negx || negf, stat);
+    for (; i < elements; i += eltspersegment) {
         float32 m_idx = m[H2(2 * i + index)] << 16;
 
         for (j = i; j < i + eltspersegment; j++) {
