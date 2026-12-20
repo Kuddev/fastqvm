@@ -6921,7 +6921,8 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
     host = info.page[0].host;
 
     do {
-        uint64_t pg = *(uint64_t *)(vg + (reg_off >> 3));
+        /* The first active element can start at any predicate byte. */
+        uint64_t pg = ldq_he_p(vg + (reg_off >> 3));
         do {
             if ((pg >> (reg_off & 63)) & 1) {
                 if (unlikely(flags & TLB_WATCHPOINT) &&
