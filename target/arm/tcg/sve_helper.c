@@ -33,6 +33,13 @@
 #include "accel/tcg/cpu-ops.h"
 #include "accel/tcg/probe.h"
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !HOST_BIG_ENDIAN
+#include <arm_neon.h>
+#define SVE_HOST_NEON
+#elif defined(__x86_64__)
+#include <tmmintrin.h>
+#endif
+
 /* Return a value for NZCV as per the ARM PredTest pseudofunction.
  *
  * The return value has bit 31 set if N is set, bit 1 set if Z is clear,
@@ -1977,6 +1984,22 @@ uint32_t HELPER(sve_pfirst)(void *vd, void *vg, uint32_t pred_desc)
     uint64_t *d = vd, *g = vg;
     intptr_t i = 0;
 
+    if (likely(words == 1)) {
+        uint64_t pg = g[0];
+
+        if (pg) {
+            uint64_t result = d[0] | (pg & -pg);
+
+            d[0] = result;
+            /*
+             * N, !Z and the first-word marker are set. The larger
+             * subset contains the highest active bit of G.
+             */
+            return 0x80000006u | ((result & pg) < (~result & pg));
+        }
+        return PREDTEST_INIT;
+    }
+
     do {
         uint64_t this_d = d[i];
         uint64_t this_g = g[i];
@@ -2002,8 +2025,21 @@ uint32_t HELPER(sve_pnext)(void *vd, void *vg, uint32_t pred_desc)
     uint64_t *d = vd, *g = vg, esz_mask;
     intptr_t i, next;
 
-    next = last_active_element(vd, words, esz) + (1 << esz);
     esz_mask = pred_esz_masks[esz];
+    if (likely(words == 1)) {
+        uint64_t prev = d[0] & esz_mask;
+        uint64_t pg = g[0] & esz_mask;
+        uint64_t avail = pg;
+
+        if (prev) {
+            /* Discard everything through the highest active element. */
+            avail &= -(pow2floor(prev) << 1);
+        }
+        d[0] = avail & -avail;
+        return iter_predtest_fwd(d[0], g[0] & esz_mask, PREDTEST_INIT);
+    }
+
+    next = last_active_element(vd, words, esz) + (1 << esz);
 
     /* Similar to the pseudocode for pnext, but scaled by ESZ
        so that we find the correct bit.  */
@@ -3080,14 +3116,150 @@ DO_PMOV_VP(pmov_vp_d, 8)
 
 #undef DO_PMOV_VP
 
+#ifdef SVE_HOST_NEON
+/*
+ * Convert element indices to byte indices. Saturate before multiplication
+ * so that an out-of-range index cannot wrap into the 64-byte table.
+ */
+static inline uint8x16_t sve_tbl_index(const void *vm, unsigned size)
+{
+    uint8x16_t x = vld1q_u8(vm);
+
+    switch (size) {
+    case 2:
+        return vreinterpretq_u8_u16(
+            vminq_u16(vreinterpretq_u16_u8(x), vdupq_n_u16(127)) * 0x0202 +
+            0x0100);
+    case 4:
+        return vreinterpretq_u8_u32(
+            vminq_u32(vreinterpretq_u32_u8(x), vdupq_n_u32(63)) * 0x04040404 +
+            0x03020100);
+    case 8:
+        {
+            uint64x2_t idx = vreinterpretq_u64_u8(x);
+            uint64x2_t invalid = vcgeq_u64(idx, vdupq_n_u64(8));
+            uint8x16_t lane = { 0, 0, 0, 0, 0, 0, 0, 0,
+                                8, 8, 8, 8, 8, 8, 8, 8 };
+            uint8x16_t off = { 0, 1, 2, 3, 4, 5, 6, 7,
+                               0, 1, 2, 3, 4, 5, 6, 7 };
+
+            return ((vqtbl1q_u8(x, lane) << 3) + off) |
+                   vreinterpretq_u8_u64(invalid);
+        }
+    default:
+        return x;
+    }
+}
+
+/* Snapshot all table registers before writing any part of the result. */
+static inline bool sve_tbl_fast(void *vd, void *vn, void *vn1, void *vm,
+                                uintptr_t vl, unsigned size, bool tbx)
+{
+    uintptr_t i, len = vn1 ? vl * 2 : vl;
+
+    switch (len) {
+    case 16:
+        {
+            uint8x16_t t = vld1q_u8(vn);
+            uint8x16_t idx = sve_tbl_index(vm, size);
+
+            vst1q_u8(vd, tbx ? vqtbx1q_u8(vld1q_u8(vd), t, idx)
+                             : vqtbl1q_u8(t, idx));
+            return true;
+        }
+    case 32:
+        {
+            uint8x16x2_t t = { { vld1q_u8(vn),
+                                  vld1q_u8(vn1 ? vn1 : vn + 16) } };
+
+            for (i = 0; i < vl; i += 16) {
+                uint8x16_t idx = sve_tbl_index(vm + i, size);
+                uint8x16_t r = tbx ? vqtbx2q_u8(vld1q_u8(vd + i), t, idx)
+                                   : vqtbl2q_u8(t, idx);
+
+                vst1q_u8(vd + i, r);
+            }
+            return true;
+        }
+    case 64:
+        {
+            void *hi = vn1 ? vn1 : vn + 32;
+            uint8x16x4_t t = { { vld1q_u8(vn), vld1q_u8(vn + 16),
+                                  vld1q_u8(hi), vld1q_u8(hi + 16) } };
+
+            for (i = 0; i < vl; i += 16) {
+                uint8x16_t idx = sve_tbl_index(vm + i, size);
+                uint8x16_t r = tbx ? vqtbx4q_u8(vld1q_u8(vd + i), t, idx)
+                                   : vqtbl4q_u8(t, idx);
+
+                vst1q_u8(vd + i, r);
+            }
+            return true;
+        }
+    default:
+        return false;
+    }
+}
+#elif defined(__x86_64__)
+static void __attribute__((target("ssse3")))
+sve_tbl_bytes(void *vd, void *vn, void *vn1, void *vm, uintptr_t vl, bool tbx)
+{
+    __m128i table[4];
+    uintptr_t len = vn1 ? vl * 2 : vl;
+    uintptr_t i, j;
+
+    for (i = 0; i < vl; i += 16) {
+        table[i / 16] = _mm_loadu_si128(vn + i);
+        if (vn1) {
+            table[(vl + i) / 16] = _mm_loadu_si128(vn1 + i);
+        }
+    }
+    for (i = 0; i < vl; i += 16) {
+        __m128i idx = _mm_loadu_si128(vm + i);
+        __m128i r = _mm_setzero_si128();
+
+        for (j = 0; j < len; j += 16) {
+            /* Saturating add sets the PSHUFB zero bit outside this row. */
+            __m128i pos = _mm_sub_epi8(idx, _mm_set1_epi8(j));
+            __m128i sel = _mm_adds_epu8(pos, _mm_set1_epi8(0x70));
+
+            r |= _mm_shuffle_epi8(table[j / 16], sel);
+        }
+        if (tbx) {
+            __m128i extra = _mm_subs_epu8(idx, _mm_set1_epi8(len - 1));
+            __m128i valid = _mm_cmpeq_epi8(extra, _mm_setzero_si128());
+
+            r |= _mm_andnot_si128(valid, _mm_loadu_si128(vd + i));
+        }
+        _mm_storeu_si128(vd + i, r);
+    }
+}
+
+static inline bool sve_tbl_fast(void *vd, void *vn, void *vn1, void *vm,
+                                uintptr_t vl, unsigned size, bool tbx)
+{
+    if (size == 1 && (vn1 ? vl * 2 : vl) <= 64 &&
+        __builtin_cpu_supports("ssse3")) {
+        sve_tbl_bytes(vd, vn, vn1, vm, vl, tbx);
+        return true;
+    }
+    return false;
+}
+#else
+#define sve_tbl_fast(...) false
+#endif
+
 typedef void tb_impl_fn(void *, void *, void *, void *, uintptr_t, bool);
 
 static inline void do_tbl1(void *vd, void *vn, void *vm, uint32_t desc,
-                           bool is_tbx, tb_impl_fn *fn)
+                           bool is_tbx, unsigned size, tb_impl_fn *fn)
 {
     ARMVectorReg scratch;
     uintptr_t oprsz = simd_oprsz(desc);
 
+    if (sve_tbl_fast(vd, vn, NULL, vm, oprsz, size, is_tbx)) {
+        return;
+    }
     if (unlikely(vd == vn)) {
         vn = memcpy(&scratch, vn, oprsz);
     }
@@ -3096,11 +3268,15 @@ static inline void do_tbl1(void *vd, void *vn, void *vm, uint32_t desc,
 }
 
 static inline void do_tbl2(void *vd, void *vn0, void *vn1, void *vm,
-                           uint32_t desc, bool is_tbx, tb_impl_fn *fn)
+                           uint32_t desc, bool is_tbx, unsigned size,
+                           tb_impl_fn *fn)
 {
     ARMVectorReg scratch;
     uintptr_t oprsz = simd_oprsz(desc);
 
+    if (sve_tbl_fast(vd, vn0, vn1, vm, oprsz, size, is_tbx)) {
+        return;
+    }
     if (unlikely(vd == vn0)) {
         vn0 = memcpy(&scratch, vn0, oprsz);
         if (vd == vn1) {
@@ -3136,16 +3312,16 @@ static inline void do_tb_##SUFF(void *vd, void *vt0, void *vt1,         \
 }                                                                       \
 void HELPER(sve_tbl_##SUFF)(void *vd, void *vn, void *vm, uint32_t desc) \
 {                                                                       \
-    do_tbl1(vd, vn, vm, desc, false, do_tb_##SUFF);                     \
+    do_tbl1(vd, vn, vm, desc, false, sizeof(TYPE), do_tb_##SUFF);       \
 }                                                                       \
 void HELPER(sve2_tbl_##SUFF)(void *vd, void *vn0, void *vn1,            \
                              void *vm, uint32_t desc)                   \
 {                                                                       \
-    do_tbl2(vd, vn0, vn1, vm, desc, false, do_tb_##SUFF);               \
+    do_tbl2(vd, vn0, vn1, vm, desc, false, sizeof(TYPE), do_tb_##SUFF); \
 }                                                                       \
 void HELPER(sve2_tbx_##SUFF)(void *vd, void *vn, void *vm, uint32_t desc) \
 {                                                                       \
-    do_tbl1(vd, vn, vm, desc, true, do_tb_##SUFF);                      \
+    do_tbl1(vd, vn, vm, desc, true, sizeof(TYPE), do_tb_##SUFF);        \
 }
 
 DO_TB(b, uint8_t, H1)
@@ -3611,38 +3787,61 @@ DO_TRN(sve2_trn_q, Int128, )
 #undef DO_UZP
 #undef DO_TRN
 
-void HELPER(sve_compact_s)(void *vd, void *vn, void *vg, uint32_t desc)
+static inline void compact_copy(void *vd, void *vn, intptr_t j, intptr_t i,
+                                int esz)
 {
-    intptr_t i, j, opr_sz = simd_oprsz(desc) / 4;
-    uint32_t *d = vd, *n = vn;
-    uint8_t *pg = vg;
+    if (esz == MO_32) {
+        *(uint32_t *)(vd + H1_4(j)) = *(uint32_t *)(vn + H1_4(i));
+    } else {
+        *(uint64_t *)(vd + j) = *(uint64_t *)(vn + i);
+    }
+}
 
-    for (i = j = 0; i < opr_sz; i++) {
-        if (pg[H1(i / 2)] & (i & 1 ? 0x10 : 0x01)) {
-            d[H4(j)] = n[H4(i)];
-            j++;
+/* The write cursor never passes the read cursor, even for vd == vn. */
+static inline void sve_compact(void *vd, void *vn, uint64_t *pg,
+                               uint32_t desc, int esz)
+{
+    intptr_t size = simd_oprsz(desc);
+    intptr_t i, j = 0;
+
+    if (size <= 32) {
+        /* Overwrite rejected lanes with the next input or the zero tail. */
+        uint64_t bits = pg[0];
+
+        for (i = 0; i < size; i += 1 << esz) {
+            compact_copy(vd, vn, j, i, esz);
+            j += ((bits >> i) & 1) << esz;
+        }
+        swap_memzero(vd + j, size - j);
+        return;
+    }
+
+    /* For longer vectors, visit only the active lanes. */
+    for (i = 0; i < size; i += 64) {
+        uint64_t bits = pg[i / 64] & pred_esz_masks[esz];
+
+        if (size - i < 64) {
+            bits &= MAKE_64BIT_MASK(0, size - i);
+        }
+        while (bits) {
+            intptr_t off = i + ctz64(bits);
+
+            compact_copy(vd, vn, j, off, esz);
+            j += 1 << esz;
+            bits &= bits - 1;
         }
     }
-    for (; j < opr_sz; j++) {
-        d[H4(j)] = 0;
-    }
+    swap_memzero(vd + j, size - j);
+}
+
+void HELPER(sve_compact_s)(void *vd, void *vn, void *vg, uint32_t desc)
+{
+    sve_compact(vd, vn, vg, desc, MO_32);
 }
 
 void HELPER(sve_compact_d)(void *vd, void *vn, void *vg, uint32_t desc)
 {
-    intptr_t i, j, opr_sz = simd_oprsz(desc) / 8;
-    uint64_t *d = vd, *n = vn;
-    uint8_t *pg = vg;
-
-    for (i = j = 0; i < opr_sz; i++) {
-        if (pg[H1(i)] & 1) {
-            d[j] = n[i];
-            j++;
-        }
-    }
-    for (; j < opr_sz; j++) {
-        d[j] = 0;
-    }
+    sve_compact(vd, vn, vg, desc, MO_64);
 }
 
 /* Similar to the ARM LastActiveElement pseudocode function, except the
@@ -4058,12 +4257,38 @@ static bool compute_brk(uint64_t *retb, uint64_t n, uint64_t g,
     return brk;
 }
 
+/* With no match, subtracting one from the isolated low bit gives -1. */
+static inline uint64_t brk_word(uint64_t n, uint64_t g, bool after)
+{
+    uint64_t first = n & g;
+
+    first &= -first;
+    return g & ((first - 1) | (after ? first : 0));
+}
+
+static inline uint32_t brk_flags(uint64_t result, uint64_t g)
+{
+    /* The active result is a prefix of G, so N and !Z are identical. */
+    if (!g) {
+        return PREDTEST_INIT;
+    }
+    return 4 | (result ? 0x80000002u : 0) | (result != g);
+}
+
 /* Compute a zeroing BRK.  */
 static void compute_brk_z(uint64_t *d, uint64_t *n, uint64_t *g,
                           intptr_t oprsz, bool after)
 {
     bool brk = false;
     intptr_t i;
+
+    if (likely(oprsz <= 8)) {
+        uint64_t pg = g[0];
+        uint64_t result = brk_word(n[0], pg, after);
+
+        d[0] = result;
+        return;
+    }
 
     for (i = 0; i < DIV_ROUND_UP(oprsz, 8); ++i) {
         uint64_t this_b, this_g = g[i];
@@ -4080,6 +4305,14 @@ static uint32_t compute_brks_z(uint64_t *d, uint64_t *n, uint64_t *g,
     uint32_t flags = PREDTEST_INIT;
     bool brk = false;
     intptr_t i;
+
+    if (likely(oprsz <= 8)) {
+        uint64_t pg = g[0];
+        uint64_t result = brk_word(n[0], pg, after);
+
+        d[0] = result;
+        return brk_flags(result, pg);
+    }
 
     for (i = 0; i < DIV_ROUND_UP(oprsz, 8); ++i) {
         uint64_t this_b, this_d, this_g = g[i];
@@ -4098,6 +4331,14 @@ static void compute_brk_m(uint64_t *d, uint64_t *n, uint64_t *g,
     bool brk = false;
     intptr_t i;
 
+    if (likely(oprsz <= 8)) {
+        uint64_t pg = g[0];
+        uint64_t result = brk_word(n[0], pg, after);
+
+        d[0] = result | (d[0] & ~pg);
+        return;
+    }
+
     for (i = 0; i < DIV_ROUND_UP(oprsz, 8); ++i) {
         uint64_t this_b, this_g = g[i];
 
@@ -4113,6 +4354,14 @@ static uint32_t compute_brks_m(uint64_t *d, uint64_t *n, uint64_t *g,
     uint32_t flags = PREDTEST_INIT;
     bool brk = false;
     intptr_t i;
+
+    if (likely(oprsz == 8)) {
+        uint64_t pg = g[0];
+        uint64_t result = brk_word(n[0], pg, after);
+
+        d[0] = result | (d[0] & ~pg);
+        return brk_flags(result, pg);
+    }
 
     for (i = 0; i < oprsz / 8; ++i) {
         uint64_t this_b, this_d = d[i], this_g = g[i];
@@ -4255,6 +4504,22 @@ uint64_t HELPER(sve_cntp)(void *vn, void *vg, uint32_t pred_desc)
     uint64_t *n = vn, *g = vg, sum = 0, mask = pred_esz_masks[esz];
     intptr_t i;
 
+#ifdef SVE_HOST_NEON
+    if (likely(words == 1)) {
+        return ctpop64(n[0] & g[0] & mask);
+    }
+    if (words == 2 || words == 4) {
+        uint64x2_t m = vdupq_n_u64(mask);
+        uint64x2_t x = vld1q_u64(n) & vld1q_u64(g) & m;
+        uint8x16_t c = vcntq_u8(vreinterpretq_u8_u64(x));
+
+        if (words == 4) {
+            x = vld1q_u64(n + 2) & vld1q_u64(g + 2) & m;
+            c += vcntq_u8(vreinterpretq_u8_u64(x));
+        }
+        return vaddlvq_u8(c);
+    }
+#endif
     for (i = 0; i < words; ++i) {
         uint64_t t = n[i] & g[i] & mask;
         sum += ctpop64(t);
@@ -6181,6 +6446,27 @@ void sve_cont_ldst_mte_check(SVEContLdSt *info, CPUARMState *env,
 }
 
 /*
+ * The single-page bounds are exact. Check every interior bit as well
+ * before using a block transfer for a fully active byte vector.
+ */
+static inline bool sve_full_bytes(const SVEContLdSt *info, const uint64_t *pg,
+                                  intptr_t size)
+{
+    intptr_t i;
+
+    if (info->page_split >= 0 || info->reg_off_first[0] != 0 ||
+        info->reg_off_last[0] != size - 1) {
+        return false;
+    }
+    for (i = 0; i < size / 64; i++) {
+        if (pg[i] != UINT64_MAX) {
+            return false;
+        }
+    }
+    return !(size & 63) || pg[i] == MAKE_64BIT_MASK(0, size & 63);
+}
+
+/*
  * Common helper for all contiguous 1,2,3,4-register predicated stores.
  */
 static inline QEMU_ALWAYS_INLINE
@@ -6263,6 +6549,11 @@ void sve_ldN_r(CPUARMState *env, uint64_t *vg, const target_ulong addr,
     }
 
     /* The entire operation is in RAM, on valid pages. */
+    if (!HOST_BIG_ENDIAN && N == 1 && esz == MO_8 &&
+        sve_full_bytes(&info, vg, reg_max)) {
+        memcpy(&env->vfp.zregs[rd], info.page[0].host, reg_max);
+        return;
+    }
 
     for (i = 0; i < N; ++i) {
         memset(&env->vfp.zregs[(rd + i) & 31], 0, reg_max);
@@ -6534,6 +6825,13 @@ void sve_ldnfff1_r(CPUARMState *env, void *vg, const target_ulong addr,
      */
     if (!info.page[0].tagged) {
         mtedesc = 0;
+    }
+
+    /* No further faults or FFR updates are possible on this path. */
+    if (!HOST_BIG_ENDIAN && esz == MO_8 && !flags && !mtedesc &&
+        sve_full_bytes(&info, vg, reg_max)) {
+        memcpy(vd, info.page[0].host, reg_max);
+        return;
     }
 
     if (fault == FAULT_FIRST) {
@@ -6862,6 +7160,15 @@ void sve_stN_r(CPUARMState *env, uint64_t *vg, target_ulong addr,
                 mem_off += N << msz;
             } while (reg_off & 63);
         } while (reg_off <= reg_last);
+        return;
+    }
+
+    if (!HOST_BIG_ENDIAN && N == 1 && esz == MO_8 &&
+        sve_full_bytes(&info, vg, reg_max)) {
+        /* Write each byte once, including for non-power-of-two VL. */
+        for (i = 0; i < reg_max; i += 16) {
+            memcpy(info.page[0].host + i, (void *)&env->vfp.zregs[rd] + i, 16);
+        }
         return;
     }
 
