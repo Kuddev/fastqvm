@@ -2329,12 +2329,21 @@ static coroutine_fn int qcow2_add_task(BlockDriverState *bs,
 }
 
 static int coroutine_fn GRAPH_RDLOCK
+qcow2_co_preadv_normal(BlockDriverState *bs, uint64_t host_offset,
+                       uint64_t bytes, QEMUIOVector *qiov, size_t qiov_offset)
+{
+    BDRVQcow2State *s = bs->opaque;
+
+    BLKDBG_CO_EVENT(bs->file, BLKDBG_READ_AIO);
+    return bdrv_co_preadv_part(s->data_file, host_offset, bytes, qiov,
+                               qiov_offset, 0);
+}
+
+static int coroutine_fn GRAPH_RDLOCK
 qcow2_co_preadv_task(BlockDriverState *bs, QCow2SubclusterType subc_type,
                      uint64_t host_offset, uint64_t offset, uint64_t bytes,
                      QEMUIOVector *qiov, size_t qiov_offset)
 {
-    BDRVQcow2State *s = bs->opaque;
-
     switch (subc_type) {
     case QCOW2_SUBCLUSTER_ZERO_PLAIN:
     case QCOW2_SUBCLUSTER_ZERO_ALLOC:
@@ -2359,9 +2368,8 @@ qcow2_co_preadv_task(BlockDriverState *bs, QCow2SubclusterType subc_type,
                                              offset, bytes, qiov, qiov_offset);
         }
 
-        BLKDBG_CO_EVENT(bs->file, BLKDBG_READ_AIO);
-        return bdrv_co_preadv_part(s->data_file, host_offset,
-                                   bytes, qiov, qiov_offset, 0);
+        return qcow2_co_preadv_normal(bs, host_offset, bytes, qiov,
+                                      qiov_offset);
 
     default:
         assert_not_reached();
@@ -2396,8 +2404,9 @@ qcow2_co_preadv_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
     uint64_t host_offset = 0;
     QCow2SubclusterType type;
     AioTaskPool *aio = NULL;
+    const int64_t orig_bytes = bytes;
 
-    while (bytes != 0 && aio_task_pool_status(aio) == 0) {
+    while (bytes != 0 && (!aio || aio_task_pool_status(aio) == 0)) {
         /* prepare next request */
         cur_bytes = MIN(bytes, INT_MAX);
         if (s->crypto) {
@@ -2411,6 +2420,15 @@ qcow2_co_preadv_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
         qemu_co_mutex_unlock(&s->lock);
         if (ret < 0) {
             goto out;
+        }
+
+        /* A preceding zero extent may have left aio NULL. */
+        if (!aio && cur_bytes == orig_bytes &&
+            type == QCOW2_SUBCLUSTER_NORMAL && !bs->encrypted &&
+            !bs->backing &&
+            !trace_event_get_state_backends(TRACE_QCOW2_ADD_TASK)) {
+            return qcow2_co_preadv_normal(bs, host_offset, cur_bytes,
+                                          qiov, qiov_offset);
         }
 
         if (type == QCOW2_SUBCLUSTER_ZERO_PLAIN ||
@@ -2687,14 +2705,15 @@ qcow2_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
     uint64_t host_offset;
     QCowL2Meta *l2meta = NULL;
     AioTaskPool *aio = NULL;
+    Coroutine *co = qemu_coroutine_self();
 
-    trace_qcow2_writev_start_req(qemu_coroutine_self(), offset, bytes);
+    trace_qcow2_writev_start_req(co, offset, bytes);
 
-    while (bytes != 0 && aio_task_pool_status(aio) == 0) {
+    while (bytes != 0 && (!aio || aio_task_pool_status(aio) == 0)) {
 
         l2meta = NULL;
 
-        trace_qcow2_writev_start_part(qemu_coroutine_self());
+        trace_qcow2_writev_start_part(co);
         offset_in_cluster = offset_into_cluster(s, offset);
         cur_bytes = MIN(bytes, INT_MAX);
         if (bs->encrypted) {
@@ -2719,12 +2738,20 @@ qcow2_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
 
         qemu_co_mutex_unlock(&s->lock);
 
-        if (!aio && cur_bytes != bytes) {
-            aio = aio_task_pool_new(QCOW2_MAX_WORKERS);
+        /* Keep the task's post-write locking even for in-place writes. */
+        if (!aio && cur_bytes == bytes && !l2meta && !bs->encrypted &&
+            !bs->backing &&
+            !trace_event_get_state_backends(TRACE_QCOW2_ADD_TASK)) {
+            ret = qcow2_co_pwritev_task(bs, host_offset, offset, cur_bytes,
+                                        qiov, qiov_offset, NULL);
+        } else {
+            if (!aio && cur_bytes != bytes) {
+                aio = aio_task_pool_new(QCOW2_MAX_WORKERS);
+            }
+            ret = qcow2_add_task(bs, aio, qcow2_co_pwritev_task_entry, 0,
+                                 host_offset, offset,
+                                 cur_bytes, qiov, qiov_offset, l2meta);
         }
-        ret = qcow2_add_task(bs, aio, qcow2_co_pwritev_task_entry, 0,
-                             host_offset, offset,
-                             cur_bytes, qiov, qiov_offset, l2meta);
         l2meta = NULL; /* l2meta is consumed by qcow2_co_pwritev_task() */
         if (ret < 0) {
             goto fail_nometa;
@@ -2733,7 +2760,7 @@ qcow2_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
         bytes -= cur_bytes;
         offset += cur_bytes;
         qiov_offset += cur_bytes;
-        trace_qcow2_writev_done_part(qemu_coroutine_self(), cur_bytes);
+        trace_qcow2_writev_done_part(co, cur_bytes);
     }
     ret = 0;
 
@@ -2753,7 +2780,7 @@ fail_nometa:
         g_free(aio);
     }
 
-    trace_qcow2_writev_done_req(qemu_coroutine_self(), ret);
+    trace_qcow2_writev_done_req(co, ret);
 
     return ret;
 }
