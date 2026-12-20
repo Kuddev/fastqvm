@@ -2964,6 +2964,16 @@ void HELPER(NAME)(void *vd, void *vq, void *vn, void *vm, uint32_t desc)   \
 {                                                                          \
     intptr_t size = simd_oprsz(desc);                                      \
     HostVector qc = { 0 };                                                 \
+    if (sizeof(TYPEN) == 8 && likely(desc == (2 << SIMD_OPRSZ_SHIFT) + 1)) {\
+        HostVector r = sat_vec(load_vec(vn, false), load_vec(vm, false),   \
+                               64, TYPE_SIGNED(TYPEN), TYPE_SIGNED(TYPEM), \
+                               false, &qc);                                \
+        store_vec(vd, r, false);                                           \
+        if (any_sat(qc)) {                                                 \
+            *(uint32_t *)vq = 1;                                           \
+        }                                                                  \
+        return;                                                            \
+    }                                                                      \
     for (intptr_t i = 0; i < size; i += 16) {                              \
         bool half = size == 8;                                             \
         HostVector n = load_vec(vn + i, half);                             \

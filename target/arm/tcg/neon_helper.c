@@ -1454,16 +1454,16 @@ neon_narrow_sat16(CPUARMState *env, uint64_t x, bool src_signed, bool dst_signed
     }
 
 #ifdef HAVE_A64_NEON
-    uint32x2_t v = vcreate_u32(x);
+    uint32x4_t v = vcombine_u32(vcreate_u32(x), vdup_n_u32(0));
+    uint16x4_t r;
 
     if (src_signed) {
-        int32x2_t s = vmax_s32((int32x2_t)v, vdup_n_s32(dst_signed ? INT16_MIN : 0));
-
-        v = (uint32x2_t)vmin_s32(s, vdup_n_s32(dst_signed ? INT16_MAX : UINT16_MAX));
+        r = dst_signed ? (uint16x4_t)vqmovn_s32((int32x4_t)v)
+                       : vqmovun_s32((int32x4_t)v);
     } else {
-        v = vmin_u32(v, vdup_n_u32(UINT16_MAX));
+        r = vqmovn_u32(v);
     }
-    return vget_lane_u32((uint32x2_t)vuzp1_u16((uint16x4_t)v, (uint16x4_t)v), 0);
+    return vget_lane_u32((uint32x2_t)r, 0);
 #else
     __m128i v = _mm_cvtsi64_si128(x);
 
@@ -1702,14 +1702,16 @@ uint64_t HELPER(neon_addlp_s16)(uint64_t a)
 uint64_t HELPER(neon_addl_saturate_s32)(CPUARMState *env, uint64_t a, uint64_t b)
 {
 #ifdef HAVE_A64_NEON
-    int32x2_t x = vcreate_s32(a);
-    int32x2_t y = vcreate_s32(b);
-    int32x2_t r = vqadd_s32(x, y);
+    const uint64_t mask = 0x7fffffff7fffffffULL;
+    uint64_t sum = (a & mask) + (b & mask);
 
-    if (vget_lane_u64((uint64x1_t)(r ^ vadd_s32(x, y)), 0)) {
+    /* Equal sign bits cancel in the sum. Mask them before adding so
+     * carry from the low word cannot propagate to the high word. */
+    if (((a ^ sum) & ~(a ^ b)) & ~mask) {
         SET_QC();
     }
-    return vget_lane_u64((uint64x1_t)r, 0);
+    return vget_lane_u64((uint64x1_t)vqadd_s32(vcreate_s32(a),
+                                               vcreate_s32(b)), 0);
 #elif defined(HAVE_X86_SSE2)
     __m128i x = _mm_cvtsi64_si128(a);
     __m128i y = _mm_cvtsi64_si128(b);
