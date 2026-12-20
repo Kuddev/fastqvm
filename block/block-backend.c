@@ -1305,23 +1305,28 @@ bool blk_in_drain(BlockBackend *blk)
     return qatomic_read(&blk->quiesce_counter);
 }
 
+static void coroutine_fn blk_queue_while_drained(BlockBackend *blk)
+{
+    /*
+     * Take lock before decrementing in flight counter so main loop thread
+     * waits for us to enqueue ourselves before it can leave the drained
+     * section.
+     */
+    qemu_mutex_lock(&blk->queued_requests_lock);
+    /* blk_root_drained_end() has the corresponding blk_inc_in_flight() */
+    blk_dec_in_flight(blk);
+    qemu_co_queue_wait(&blk->queued_requests, &blk->queued_requests_lock);
+    qemu_mutex_unlock(&blk->queued_requests_lock);
+}
+
 /* To be called between exactly one pair of blk_inc/dec_in_flight() */
-static void coroutine_fn blk_wait_while_drained(BlockBackend *blk)
+static inline void coroutine_fn blk_wait_while_drained(BlockBackend *blk)
 {
     assert(blk->in_flight > 0);
 
-    if (qatomic_read(&blk->quiesce_counter) &&
+    if (unlikely(qatomic_read(&blk->quiesce_counter)) &&
         !qatomic_read(&blk->disable_request_queuing)) {
-        /*
-         * Take lock before decrementing in flight counter so main loop thread
-         * waits for us to enqueue ourselves before it can leave the drained
-         * section.
-         */
-        qemu_mutex_lock(&blk->queued_requests_lock);
-        /* blk_root_drained_end() has the corresponding blk_inc_in_flight() */
-        blk_dec_in_flight(blk);
-        qemu_co_queue_wait(&blk->queued_requests, &blk->queued_requests_lock);
-        qemu_mutex_unlock(&blk->queued_requests_lock);
+        blk_queue_while_drained(blk);
     }
 }
 
