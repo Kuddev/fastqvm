@@ -2867,49 +2867,40 @@ static bool trans_BL(DisasContext *s, arg_i *a)
 }
 
 
-static bool trans_CBZ(DisasContext *s, arg_cbz *a)
+static bool gen_test_branch(DisasContext *s, int rt, bool nz, uint64_t mask,
+                            int64_t imm)
 {
     DisasLabel match;
-    TCGv_i64 tcg_cmp;
+    TCGv_i64 reg = cpu_reg(s, rt);
 
-    tcg_cmp = a64_ir_opt && a->sf ? cpu_reg(s, a->rt)
-                                  : read_cpu_reg(s, a->rt, a->sf);
     reset_btype(s);
-
     match = gen_disas_label(s);
-    tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
-                        tcg_cmp, 0, match.label);
-    if (sinapis_side_exit_ok(s, a->imm)) {
-        sinapis_side_exit(s, match, a->imm);
+    if (mask == UINT64_MAX) {
+        tcg_gen_brcondi_i64(nz ? TCG_COND_NE : TCG_COND_EQ, reg, 0,
+                            match.label);
+    } else {
+        tcg_gen_brcondi_i64(nz ? TCG_COND_TSTNE : TCG_COND_TSTEQ, reg,
+                            mask, match.label);
+    }
+    if (sinapis_side_exit_ok(s, imm)) {
+        sinapis_side_exit(s, match, imm);
         return true;
     }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm);
+    gen_goto_tb(s, 1, imm);
     return true;
+}
+
+static bool trans_CBZ(DisasContext *s, arg_cbz *a)
+{
+    return gen_test_branch(s, a->rt, a->nz, a->sf ? UINT64_MAX : UINT32_MAX,
+                           a->imm);
 }
 
 static bool trans_TBZ(DisasContext *s, arg_tbz *a)
 {
-    DisasLabel match;
-    TCGv_i64 tcg_cmp;
-
-    tcg_cmp = tcg_temp_new_i64();
-    tcg_gen_andi_i64(tcg_cmp, cpu_reg(s, a->rt), 1ULL << a->bitpos);
-
-    reset_btype(s);
-
-    match = gen_disas_label(s);
-    tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
-                        tcg_cmp, 0, match.label);
-    if (sinapis_side_exit_ok(s, a->imm)) {
-        sinapis_side_exit(s, match, a->imm);
-        return true;
-    }
-    gen_goto_tb(s, 0, 4);
-    set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm);
-    return true;
+    return gen_test_branch(s, a->rt, a->nz, 1ULL << a->bitpos, a->imm);
 }
 
 static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
@@ -6726,7 +6717,7 @@ static bool trans_MOVK(DisasContext *s, arg_movw *a)
 static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_tmp = read_cpu_reg(s, a->rn, 1);
+    TCGv_i64 src = cpu_reg(s, a->rn);
     unsigned int bitsize = a->sf ? 64 : 32;
     unsigned int ri = a->immr;
     unsigned int si = a->imms;
@@ -6735,7 +6726,7 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
     if (si >= ri) {
         /* Wd<s-r:0> = Wn<s:r> */
         len = (si - ri) + 1;
-        tcg_gen_sextract_i64(tcg_rd, tcg_tmp, ri, len);
+        tcg_gen_sextract_i64(tcg_rd, src, ri, len);
         if (!a->sf) {
             tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
         }
@@ -6750,7 +6741,8 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
              * balance of the word.  Let the deposit below insert all
              * of those sign bits.
              */
-            tcg_gen_sextract_i64(tcg_tmp, tcg_tmp, 0, len);
+            tcg_gen_sextract_i64(tcg_rd, src, 0, len);
+            src = tcg_rd;
             len = ri;
         }
 
@@ -6758,7 +6750,7 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
          * We start with zero, and we haven't modified any bits outside
          * bitsize, therefore no final zero-extension is unneeded for !sf.
          */
-        tcg_gen_deposit_z_i64(tcg_rd, tcg_tmp, pos, len);
+        tcg_gen_deposit_z_i64(tcg_rd, src, pos, len);
     }
     return true;
 }
@@ -6766,24 +6758,21 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
 static bool trans_UBFM(DisasContext *s, arg_UBFM *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_tmp = read_cpu_reg(s, a->rn, 1);
+    TCGv_i64 src = cpu_reg(s, a->rn);
     unsigned int bitsize = a->sf ? 64 : 32;
     unsigned int ri = a->immr;
     unsigned int si = a->imms;
     unsigned int pos, len;
 
-    tcg_rd = cpu_reg(s, a->rd);
-    tcg_tmp = read_cpu_reg(s, a->rn, 1);
-
     if (si >= ri) {
         /* Wd<s-r:0> = Wn<s:r> */
         len = (si - ri) + 1;
-        tcg_gen_extract_i64(tcg_rd, tcg_tmp, ri, len);
+        tcg_gen_extract_i64(tcg_rd, src, ri, len);
     } else {
         /* Wd<32+s-r,32-r> = Wn<s:0> */
         len = si + 1;
         pos = (bitsize - ri) & (bitsize - 1);
-        tcg_gen_deposit_z_i64(tcg_rd, tcg_tmp, pos, len);
+        tcg_gen_deposit_z_i64(tcg_rd, src, pos, len);
     }
     return true;
 }
@@ -6791,18 +6780,20 @@ static bool trans_UBFM(DisasContext *s, arg_UBFM *a)
 static bool trans_BFM(DisasContext *s, arg_BFM *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_tmp = read_cpu_reg(s, a->rn, 1);
+    TCGv_i64 src = cpu_reg(s, a->rn);
     unsigned int bitsize = a->sf ? 64 : 32;
     unsigned int ri = a->immr;
     unsigned int si = a->imms;
     unsigned int pos, len;
 
-    tcg_rd = cpu_reg(s, a->rd);
-    tcg_tmp = read_cpu_reg(s, a->rn, 1);
-
     if (si >= ri) {
         /* Wd<s-r:0> = Wn<s:r> */
-        tcg_gen_shri_i64(tcg_tmp, tcg_tmp, ri);
+        if (ri) {
+            TCGv_i64 shifted = tcg_temp_new_i64();
+
+            tcg_gen_shri_i64(shifted, src, ri);
+            src = shifted;
+        }
         len = (si - ri) + 1;
         pos = 0;
     } else {
@@ -6811,7 +6802,7 @@ static bool trans_BFM(DisasContext *s, arg_BFM *a)
         pos = (bitsize - ri) & (bitsize - 1);
     }
 
-    tcg_gen_deposit_i64(tcg_rd, tcg_rd, tcg_tmp, pos, len);
+    tcg_gen_deposit_i64(tcg_rd, tcg_rd, src, pos, len);
     if (!a->sf) {
         tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
     }
@@ -6910,6 +6901,33 @@ static bool do_simd_permute(DisasContext *s, arg_qrrr_e *a,
         return true;
     }
 #endif
+    if (op == SINAPIS_NEON_TRN && elements >= 4) {
+        TCGType type = a->q ? TCG_TYPE_V128 : TCG_TYPE_V64;
+        TCGOpcode shift = part ? INDEX_op_shri_vec : INDEX_op_shli_vec;
+
+        /* Treat adjacent elements as a pair. Keep one half in place
+         * and shift the other source into the opposite half. */
+        if (tcg_op_supported(INDEX_op_ld_vec, type, 0) &&
+            tcg_can_emit_vec_op(shift, type, esz + 1)) {
+            int bits = 8 << esz;
+            TCGv_vec mask = tcg_constant_vec(type, esz + 1,
+                                             MAKE_64BIT_MASK(0, bits));
+            TCGv_vec n = tcg_temp_new_vec(type);
+            TCGv_vec m = tcg_temp_new_vec(type);
+
+            tcg_gen_ld_vec(n, tcg_env, vec_full_reg_offset(s, a->rn));
+            tcg_gen_ld_vec(m, tcg_env, vec_full_reg_offset(s, a->rm));
+            if (part) {
+                tcg_gen_shri_vec(esz + 1, n, n, bits);
+            } else {
+                tcg_gen_shli_vec(esz + 1, m, m, bits);
+            }
+            tcg_gen_bitsel_vec(esz, n, mask, n, m);
+            tcg_gen_st_vec(n, tcg_env, vec_full_reg_offset(s, a->rd));
+            clear_vec_high(s, a->q, a->rd);
+            return true;
+        }
+    }
     tcg_res[0] = tcg_temp_new_i64();
     tcg_res[1] = a->q ? tcg_temp_new_i64() : NULL;
     tcg_ele = tcg_temp_new_i64();
@@ -12274,14 +12292,19 @@ static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
         }
     } else {
         TCGv_i64 t_true = cpu_reg(s, a->rn);
-        TCGv_i64 t_false = read_cpu_reg(s, a->rm, 1);
+        TCGv_i64 rm = cpu_reg(s, a->rm);
+        TCGv_i64 t_false = rm;
+
+        if (a->else_inv || a->else_inc) {
+            t_false = tcg_temp_new_i64();
+        }
 
         if (a->else_inv && a->else_inc) {
-            tcg_gen_neg_i64(t_false, t_false);
+            tcg_gen_neg_i64(t_false, rm);
         } else if (a->else_inv) {
-            tcg_gen_not_i64(t_false, t_false);
+            tcg_gen_not_i64(t_false, rm);
         } else if (a->else_inc) {
-            tcg_gen_addi_i64(t_false, t_false, 1);
+            tcg_gen_addi_i64(t_false, rm, 1);
         }
         tcg_gen_movcond_i64(c.cond, tcg_rd, c.lhs, c.rhs, t_true, t_false);
     }
