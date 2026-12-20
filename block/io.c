@@ -1475,6 +1475,13 @@ typedef struct BdrvRequestPadding {
     QEMUIOVector pre_collapse_qiov;
 } BdrvRequestPadding;
 
+static bool bdrv_request_needs_padding(BlockDriverState *bs,
+                                       int64_t offset, int64_t bytes)
+{
+    /* BlockLimits requires a power-of-two request alignment. */
+    return (offset | bytes) & (bs->bl.request_alignment - 1);
+}
+
 static bool bdrv_init_padding(BlockDriverState *bs,
                               int64_t offset, int64_t bytes,
                               bool write,
@@ -1720,16 +1727,9 @@ static int bdrv_pad_request(BlockDriverState *bs,
     int sliced_niov;
     size_t sliced_head, sliced_tail;
 
-    /* Should have been checked by the caller already */
-    ret = bdrv_check_request32(*offset, *bytes, *qiov, *qiov_offset);
-    if (ret < 0) {
-        return ret;
-    }
-
-    if (!bdrv_init_padding(bs, *offset, *bytes, write, pad)) {
-        if (padded) {
-            *padded = false;
-        }
+    /* Both callers have checked the request and vector bounds. */
+    *padded = bdrv_init_padding(bs, *offset, *bytes, write, pad);
+    if (!*padded) {
         return 0;
     }
 
@@ -1756,13 +1756,8 @@ static int bdrv_pad_request(BlockDriverState *bs,
 
     *bytes += pad->head + pad->tail;
     *offset -= pad->head;
-    if (padded) {
-        *padded = true;
-    }
-    if (flags) {
-        /* Can't use optimization hint with bounce buffer */
-        *flags &= ~BDRV_REQ_REGISTERED_BUF;
-    }
+    /* Can't use optimization hint with bounce buffer */
+    *flags &= ~BDRV_REQ_REGISTERED_BUF;
 
     return 0;
 }
@@ -1781,8 +1776,10 @@ int coroutine_fn bdrv_co_preadv_part(BdrvChild *child,
     BdrvRequestFlags flags)
 {
     BlockDriverState *bs = child->bs;
-    BdrvTrackedRequest req;
-    BdrvRequestPadding pad;
+    /* tracked_request_begin initializes req. Only a padded request uses pad. */
+    BdrvTrackedRequest req QEMU_UNINITIALIZED;
+    BdrvRequestPadding pad QEMU_UNINITIALIZED;
+    bool padded = false;
     int ret;
     IO_CODE();
 
@@ -1816,10 +1813,12 @@ int coroutine_fn bdrv_co_preadv_part(BdrvChild *child,
         flags |= BDRV_REQ_COPY_ON_READ;
     }
 
-    ret = bdrv_pad_request(bs, &qiov, &qiov_offset, &offset, &bytes, false,
-                           &pad, NULL, &flags);
-    if (ret < 0) {
-        goto fail;
+    if (unlikely(bdrv_request_needs_padding(bs, offset, bytes))) {
+        ret = bdrv_pad_request(bs, &qiov, &qiov_offset, &offset, &bytes, false,
+                               &pad, &padded, &flags);
+        if (ret < 0) {
+            goto fail;
+        }
     }
 
     tracked_request_begin(&req, bs, offset, bytes, BDRV_TRACKED_READ);
@@ -1827,7 +1826,9 @@ int coroutine_fn bdrv_co_preadv_part(BdrvChild *child,
                               bs->bl.request_alignment,
                               qiov, qiov_offset, flags);
     tracked_request_end(&req);
-    bdrv_padding_finalize(&pad);
+    if (padded) {
+        bdrv_padding_finalize(&pad);
+    }
 
 fail:
     bdrv_dec_in_flight(bs);
@@ -2233,9 +2234,10 @@ int coroutine_fn bdrv_co_pwritev_part(BdrvChild *child,
     BdrvRequestFlags flags)
 {
     BlockDriverState *bs = child->bs;
-    BdrvTrackedRequest req;
+    /* tracked_request_begin initializes req. Only a padded request uses pad. */
+    BdrvTrackedRequest req QEMU_UNINITIALIZED;
     uint64_t align = bs->bl.request_alignment;
-    BdrvRequestPadding pad;
+    BdrvRequestPadding pad QEMU_UNINITIALIZED;
     int ret;
     bool padded = false;
     IO_CODE();
@@ -2274,7 +2276,8 @@ int coroutine_fn bdrv_co_pwritev_part(BdrvChild *child,
         return 0;
     }
 
-    if (!(flags & BDRV_REQ_ZERO_WRITE)) {
+    if (!(flags & BDRV_REQ_ZERO_WRITE) &&
+        unlikely(bdrv_request_needs_padding(bs, offset, bytes))) {
         /*
          * Pad request for following read-modify-write cycle.
          * bdrv_co_do_zero_pwritev() does aligning by itself, so, we do
@@ -2311,7 +2314,9 @@ int coroutine_fn bdrv_co_pwritev_part(BdrvChild *child,
     ret = bdrv_aligned_pwritev(child, &req, offset, bytes, align,
                                qiov, qiov_offset, flags);
 
-    bdrv_padding_finalize(&pad);
+    if (padded) {
+        bdrv_padding_finalize(&pad);
+    }
 
 out:
     tracked_request_end(&req);
