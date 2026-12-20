@@ -179,8 +179,12 @@ static CoWaitRecord *pop_waiter(CoMutex *mutex)
 
 static bool has_waiters(CoMutex *mutex)
 {
-    return QSLIST_EMPTY(&mutex->to_pop) ||
-           !qatomic_read(&QSLIST_FIRST(&mutex->from_push));
+    /*
+     * A handoff starts only after pop_waiter() found both queues empty.
+     * Until someone claims it, new waiters can only be in from_push.
+     * After that, only the winner may access to_pop.
+     */
+    return qatomic_read(&QSLIST_FIRST(&mutex->from_push)) != NULL;
 }
 
 void qemu_co_mutex_init(CoMutex *mutex)
