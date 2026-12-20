@@ -3352,6 +3352,31 @@ DO_SHR_ALL(d, 64)
 #undef DO_SHR
 #undef SHR_LOOP
 
+#if defined(HAVE_A64_NEON) || defined(HAVE_X86_SSE2)
+/* Shift whole 64-bit chunks. A repeated lane mask discards all bits
+ * crossing element boundaries and preserves the unaffected bits of Vd. */
+#define DO_SHIFT_INSERT(NAME, TYPE, OP)                                    \
+void HELPER(NAME)(void *vd, void *vn, uint32_t desc)                       \
+{                                                                          \
+    typedef TYPE Vec __attribute__((vector_size(16)));                     \
+    typedef uint64_t Chunks __attribute__((vector_size(16)));              \
+    intptr_t size = simd_oprsz(desc);                                      \
+    int shift = simd_data(desc);                                           \
+    TYPE bits = (uint64_t)TYPE_MAXIMUM(TYPE) OP shift;                     \
+    Vec mask = (Vec){ 0 } + bits;                                          \
+    for (intptr_t i = 0; i < size; i += 16) {                              \
+        bool half = size == 8;                                             \
+        Chunks x = (Chunks)load_vec(vn + i, half);                         \
+        Vec a = (Vec)load_vec(vd + i, half);                               \
+        Vec r = (a & ~mask) | ((Vec)(x OP shift) & mask);                  \
+        store_vec(vd + i, (HostVector)r, half);                            \
+    }                                                                      \
+    clear_tail(vd, size, simd_maxsz(desc));                                \
+}
+
+#define DO_SRI(NAME, TYPE) DO_SHIFT_INSERT(NAME, TYPE, >>)
+#define DO_SLI(NAME, TYPE) DO_SHIFT_INSERT(NAME, TYPE, <<)
+#else
 #define DO_SRI(NAME, TYPE)                              \
 void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
 {                                                       \
@@ -3364,13 +3389,6 @@ void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
     clear_tail(d, oprsz, simd_maxsz(desc));             \
 }
 
-DO_SRI(gvec_sri_b, uint8_t)
-DO_SRI(gvec_sri_h, uint16_t)
-DO_SRI(gvec_sri_s, uint32_t)
-DO_SRI(gvec_sri_d, uint64_t)
-
-#undef DO_SRI
-
 #define DO_SLI(NAME, TYPE)                              \
 void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
 {                                                       \
@@ -3382,13 +3400,21 @@ void HELPER(NAME)(void *vd, void *vn, uint32_t desc)    \
     }                                                   \
     clear_tail(d, oprsz, simd_maxsz(desc));             \
 }
+#endif
+
+DO_SRI(gvec_sri_b, uint8_t)
+DO_SRI(gvec_sri_h, uint16_t)
+DO_SRI(gvec_sri_s, uint32_t)
+DO_SRI(gvec_sri_d, uint64_t)
 
 DO_SLI(gvec_sli_b, uint8_t)
 DO_SLI(gvec_sli_h, uint16_t)
 DO_SLI(gvec_sli_s, uint32_t)
 DO_SLI(gvec_sli_d, uint64_t)
 
+#undef DO_SRI
 #undef DO_SLI
+#undef DO_SHIFT_INSERT
 
 /*
  * Convert float16 to float32, raising no exceptions and
