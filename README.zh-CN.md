@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Engine-v0.1.0-11BCAC?style=for-the-badge" alt="Engine Version 0.1.0" />
   <img src="https://img.shields.io/badge/Target-Windows%20x64%20%7C%20Linux%20x64-193952?style=for-the-badge" alt="Targets" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0-071623?style=for-the-badge" alt="License GPL-2.0" /></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/%E5%8F%8B%E9%93%BE-linux.do-FFB003?style=for-the-badge&logo=discourse&logoColor=white" alt="Linux.do 社区" /></a>
 </p>
 
 <p>
