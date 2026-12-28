@@ -885,8 +885,8 @@ do_qht_iter(struct qht *ht, const struct qht_iter *iter, void *userp)
 {
     struct qht_map *map;
 
-    map = qatomic_rcu_read(&ht->map);
-    qht_map_lock_buckets(map);
+    /* A concurrent reset may have retired a still-populated map. */
+    qht_map_lock_buckets__no_stale(ht, &map);
     qht_map_iter__all_locked(map, iter, userp);
     qht_map_unlock_buckets(map);
 }
@@ -943,19 +943,23 @@ static void qht_do_resize_reset(struct qht *ht, struct qht_map *new, bool reset)
     old = ht->map;
     qht_map_lock_buckets(old);
 
-    if (reset) {
-        qht_map_reset__all_locked(old);
-    }
-
     if (new == NULL) {
+        assert(reset);
+        qht_map_reset__all_locked(old);
         qht_map_unlock_buckets(old);
         return;
     }
 
     assert(new->n_buckets != old->n_buckets);
-    data.ht = ht;
-    data.new = new;
-    qht_map_iter__all_locked(old, &iter, &data);
+    /*
+     * For reset, publish the empty map directly. Readers already using old
+     * can finish under RCU; its buckets and chains are freed after grace.
+     */
+    if (!reset) {
+        data.ht = ht;
+        data.new = new;
+        qht_map_iter__all_locked(old, &iter, &data);
+    }
     qht_map_debug__all_locked(new);
 
     qatomic_rcu_set(&ht->map, new);
