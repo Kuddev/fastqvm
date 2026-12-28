@@ -14,7 +14,7 @@
 #include "ui/console.h"
 #endif
 #include "ui/sinapis_frames.h"
-#include "sinapis-pixels.h"
+#include "sinapis-direct.h"
 #ifdef _WIN32
 #include "qemu/main-loop.h"
 #include <io.h>
@@ -55,10 +55,13 @@ struct SinapisFrameWrite {
     int refs, slot, previous;
     uint32_t preferred_slots;
     unsigned first, end, left, right;
+    SinapisDamage damage;
+    SinapisUploadRect plan[SINAPIS_DAMAGE_BANDS];
+    unsigned plan_count;
     uint64_t bind_gen;
-    uint64_t generation;
     bool pending_invalidate;
-    uint64_t *row_versions;
+    /* Fallback only: slots matching each row of the last publication. */
+    uint8_t *row_matches;
     uint8_t *scratch;
 #ifdef _WIN32
     SinapisD3D11 *shared;
@@ -231,7 +234,9 @@ static bool sinapis_packed_readback_enabled(void)
     static int cached = -1;
     int v = qatomic_read(&cached);
     if (G_UNLIKELY(v < 0)) {
-        v = g_strcmp0(g_getenv("SINAPIS_PACKED_READBACK"), "1") == 0 ? 1 : 0;
+        /* The binding still validates the client-selected size and version.
+         * Keep aligned v1 mappings working, and allow an explicit opt-out. */
+        v = g_strcmp0(g_getenv("SINAPIS_PACKED_READBACK"), "0") != 0;
         qatomic_set(&cached, v);
     }
     return v != 0;
@@ -240,7 +245,7 @@ static bool sinapis_packed_readback_enabled(void)
 static SinapisDisplay *selected(uint32_t id, Error **errp)
 {
     if (id >= DISPLAY_LIMIT || !displays[id].request) {
-        error_setg(errp, "Sinapis display %u is unavailable", id);
+        error_setg(errp, "ReimV display %u is unavailable", id);
         return NULL;
     }
     return &displays[id];
@@ -264,7 +269,7 @@ static void binding_unref(SinapisFrameWrite *w)
 #else
         munmap(w->frames, w->bytes);
 #endif
-        g_free(w->row_versions);
+        g_free(w->row_matches);
         g_free(w->scratch);
         g_free(w);
     }
@@ -385,8 +390,7 @@ void sinapis_display_invalidate(int id)
     if (w->slot < 0) {
         w->previous = -1;
         w->pending_invalidate = false;
-        memset(w->row_versions, 0,
-               (size_t)SINAPIS_FRAME_SLOTS * w->out_height * sizeof(*w->row_versions));
+        g_clear_pointer(&w->row_matches, g_free);
 #ifdef _WIN32
         if (w->shared) {
             sinapis_d3d11_invalidate_all(w->shared);
@@ -458,9 +462,10 @@ SinapisFrameWrite *sinapis_display_begin(int id, uint32_t width, uint32_t height
     }
     timer_del(d->timer);
     w->refs++;
-    w->generation++;
     w->first = w->out_height;
     w->end = 0;
+    w->damage = (SinapisDamage){0};
+    w->plan_count = 0;
     w->timing = (SinapisDisplayTiming){ 0 };
     return w;
 }
@@ -494,137 +499,79 @@ uint8_t *sinapis_display_readback(SinapisFrameWrite *w, size_t *stride)
     if (sinapis_packed_readback_enabled() && w->stride != packed_stride) {
         return NULL;
     }
-    /* A failed readback can leave any subset of the old rows overwritten. */
-    memset(w->row_versions + (size_t)w->slot * w->out_height, 0,
-           (size_t)w->out_height * sizeof(*w->row_versions));
+    /* Direct readback overwrites slot contents even before damage is known. */
+    g_clear_pointer(&w->row_matches, g_free);
     *stride = w->stride;
     return slot_pixels(w, w->slot);
 }
 
-static void convert_bgra(SinapisFrameWrite *w, const uint8_t *pixels, size_t stride)
+static bool convert_bgra(SinapisFrameWrite *w, const uint8_t *pixels, size_t stride)
 {
     if (!w || !pixels || w->slot < 0 || (unsigned)w->slot >= SINAPIS_FRAME_SLOTS ||
         !w->out_width || !w->out_height) {
-        return;
+        return false;
     }
     uint8_t *out = slot_pixels(w, w->slot);
     uint8_t *previous = w->previous >= 0 ? slot_pixels(w, w->previous) : NULL;
-    uint64_t *versions = w->row_versions + (size_t)w->slot * w->out_height;
-    size_t row_bytes = (size_t)w->out_width * 4;
-    if (pixels == out) {
-        if (stride != w->stride) {
-            return;
-        }
-        unsigned first = 0, end = w->out_height;
-        unsigned normalize = 0;
-        if (previous) {
-            /* The last publication is opaque. Byte-identical rows need
-             * neither an RGB comparison nor another write to the slot. */
-            while (first < end && !memcmp(out + (size_t)first * stride,
-                                          previous + (size_t)first * stride, row_bytes)) {
-                first++;
-            }
-            normalize = first;
-            while (first < end && same_rgb(out + (size_t)first * stride,
-                                           previous + (size_t)first * stride, w->out_width)) {
-                first++;
-            }
-            if (first == end) {
-                return;
-            }
-            while (end > first + 1 && !memcmp(out + (size_t)(end - 1) * stride,
-                                               previous + (size_t)(end - 1) * stride, row_bytes)) {
-                end--;
-            }
-            /* A visible change is certain now. Repair alpha-only rows
-             * while still in cache, keeping them out of the dirty bounds. */
-            while (end > first + 1 && same_rgb(out + (size_t)(end - 1) * stride,
-                                               previous + (size_t)(end - 1) * stride, w->out_width)) {
-                end--;
-                uint8_t *row = out + (size_t)end * stride;
-                opaque_row(row, row, w->out_width);
-            }
-        }
-        for (unsigned y = normalize; y < end; y++) {
-            uint8_t *row = out + (size_t)y * stride;
-            opaque_row(row, row, w->out_width);
-        }
-        for (unsigned y = 0; y < w->out_height; y++) {
-            versions[y] = w->generation;
-        }
-        w->first = first;
-        w->end = end;
-        return;
+    bool direct = pixels == out;
+    if (direct ? stride != w->stride : stride < (size_t)w->width * 4) {
+        return false;
     }
-    if (stride < (size_t)w->width * 4) {
-        return;
+    QEMU_BUILD_BUG_ON(SINAPIS_FRAME_SLOTS > 8);
+    uint8_t slot_bit = 1u << w->slot;
+    unsigned width = w->out_width, height = w->out_height;
+    if (!direct && !w->row_matches) {
+        w->row_matches = g_new0(uint8_t, height);
     }
-    for (unsigned y = 0; y < w->out_height; y++) {
-        const uint8_t *row = pixels + (size_t)y * w->scale * stride;
-        uint8_t *dst = out + (size_t)y * w->stride;
-        const uint8_t *last = previous ? previous + (size_t)y * w->stride : NULL;
-        bool same;
-        if (w->scale == 1) {
-            same = last && same_rgb(row, last, w->width);
-            if (!same) {
-                opaque_row(dst, row, w->width);
-            }
-        } else {
-            unsigned ny = MIN(w->scale, w->height - y * w->scale);
-            box_row(w->scratch, row, stride, w->width, ny, w->scale);
-            same = last && !memcmp(w->scratch, last, row_bytes);
-            if (!same) {
-                memcpy(dst, w->scratch, row_bytes);
-            }
-        }
-        if (same) {
-            uint64_t version = w->row_versions[(size_t)w->previous * w->out_height + y];
-            if (versions[y] != version) {
-                memcpy(dst, last, row_bytes);
-                versions[y] = version;
-            }
-        } else {
-            versions[y] = w->generation;
-            w->first = MIN(w->first, y);
-            w->end = y + 1;
-        }
-    }
-}
 
-/* Both images now have opaque alpha. Only compare columns outside the
- * current bounds; a full-width change stops the search immediately. */
-static void bound_columns(SinapisFrameWrite *w)
-{
-    unsigned width = w->out_width;
-    if (w->previous < 0) {
-        w->left = 0;
-        w->right = width;
-        return;
-    }
-    const uint8_t *out = slot_pixels(w, w->slot);
-    const uint8_t *last = slot_pixels(w, w->previous);
-    unsigned left = width, right = 0;
-    for (unsigned y = w->first; y < w->end && (left || right < width); y++) {
-        const uint8_t *a = out + (size_t)y * w->stride;
-        const uint8_t *b = last + (size_t)y * w->stride;
-        if (left && memcmp(a, b, (size_t)4 * left)) {
-            unsigned x = 0;
-            while (x < left && load_pixel(a + (size_t)x * 4) == load_pixel(b + (size_t)x * 4)) {
-                x++;
+    /* Keep damage in output coordinates, including scaled or padded frames.
+     * Each texture can be several publications old. Do not fill in the gaps
+     * between distant edits before merging with its outstanding damage. */
+    unsigned rows = sinapis_band_height(height);
+    SinapisUploadRect bounds = { 0 };
+    for (unsigned i = 0, top = 0; top < height; ++i, top += rows) {
+        unsigned stop = MIN(height, top + rows);
+        SinapisUploadRect band = { 0 };
+        if (direct) {
+            band = sinapis_direct_band(out, previous, stride, width, top, stop);
+        } else {
+            unsigned left = previous ? width : 0;
+            unsigned right = previous ? 0 : width;
+            for (unsigned y = top; y < stop; ++y) {
+                size_t off = (size_t)y * w->stride;
+                const uint8_t *row = pixels + (size_t)y * w->scale * stride;
+                const uint8_t *last = previous ? previous + off : NULL;
+                unsigned ny = MIN(w->scale, w->height - y * w->scale);
+                if (sinapis_convert_row(out + off, row, last, stride, w->width,
+                                        ny, w->scale, w->scratch, slot_bit,
+                                        &w->row_matches[y], &left, &right)) {
+                    if (!band.bottom) {
+                        band.top = y;
+                    }
+                    band.bottom = y + 1;
+                }
             }
-            left = x;
-        }
-        if (right < width && memcmp(a + (size_t)4 * right, b + (size_t)4 * right,
-                                    (size_t)4 * (width - right))) {
-            unsigned x = width;
-            while (x > right && load_pixel(a + (size_t)(x - 1) * 4) == load_pixel(b + (size_t)(x - 1) * 4)) {
-                x--;
+            if (band.bottom) {
+                band.left = left;
+                band.right = right;
             }
-            right = x;
         }
+        w->damage.bands[i] = band;
+        bounds = sinapis_union_rect(bounds, band);
     }
-    w->left = left;
-    w->right = right;
+    if (!bounds.bottom) {
+        return false;
+    }
+    w->first = bounds.top;
+    w->end = bounds.bottom;
+    w->left = bounds.left;
+    w->right = bounds.right;
+    /* Only the packed v2 mapping can publish multiple CPU rectangles. D3D11
+     * plans its own cover after accumulating all changes for the slot. */
+    if (w->stride & 63) {
+        w->plan_count = sinapis_damage_plan(&w->damage, width, w->plan);
+    }
+    return true;
 }
 
 void sinapis_display_convert(SinapisFrameWrite *w, const uint8_t *pixels, size_t stride)
@@ -634,12 +581,12 @@ void sinapis_display_convert(SinapisFrameWrite *w, const uint8_t *pixels, size_t
     if (timed) {
         w->timing = (SinapisDisplayTiming){ 0 };
     }
-    convert_bgra(w, pixels, stride);
+    bool changed = convert_bgra(w, pixels, stride);
     int64_t t1 = timed ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     if (timed) {
         w->timing.convert_ns = t1 - t0;
     }
-    if (!w || !w->end) {
+    if (!changed) {
 #ifdef _WIN32
         if (timed && w && w->shared) {
             SinapisD3D11 *d = w->shared;
@@ -650,10 +597,9 @@ void sinapis_display_convert(SinapisFrameWrite *w, const uint8_t *pixels, size_t
 #endif
         return;
     }
-    bound_columns(w);
-    int64_t t2 = timed ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     if (timed) {
-        w->timing.bound_ns = t2 - t1;
+        /* Damage bounds are computed during conversion. */
+        w->timing.bound_ns = 0;
         w->timing.dirty_w = w->right > w->left ? w->right - w->left : 0;
         w->timing.dirty_h = w->end > w->first ? w->end - w->first : 0;
     }
@@ -670,12 +616,11 @@ void sinapis_display_convert(SinapisFrameWrite *w, const uint8_t *pixels, size_t
     }
     /* Always track dirty bounds across all slots, even while async prepare is
      * still in flight and this frame delivers immediately via CPU shared mem. */
-    sinapis_d3d11_damage(d, w->left, w->first, w->right, w->end);
+    sinapis_d3d11_damage_bands(d, &w->damage);
     bool uploaded = false;
     int64_t tu0 = timed ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     if (st == SINAPIS_D3D11_READY && (unsigned)w->slot < d->texture_count) {
-        /* F7 is single-producer. Unchanged and cancelled jobs advance generation
-         * but not seq. Predict exactly the value sinapis_frame_commit will use. */
+        /* F7 is single-producer. Only committed jobs advance seq. */
         uint64_t seq = atomic_load_explicit(&w->frames->seq, memory_order_relaxed) + 1;
         uint8_t *out = slot_pixels(w, w->slot);
         uploaded = sinapis_d3d11_upload(d, (unsigned)w->slot, seq, out, w->stride);
@@ -686,7 +631,7 @@ void sinapis_display_convert(SinapisFrameWrite *w, const uint8_t *pixels, size_t
     }
     if (timed) {
         int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        w->timing.d3d11_ns = now_ns - t2;
+        w->timing.d3d11_ns = now_ns - t1;
         w->timing.d3d11_upload_ns = now_ns - tu0;
         w->timing.d3d11_device_ns = atomic_load_explicit(&d->init_device_ns, memory_order_relaxed);
         w->timing.d3d11_tex_ns = atomic_load_explicit(&d->create_tex_ns, memory_order_relaxed);
@@ -726,10 +671,22 @@ uint64_t sinapis_display_finish_ex(int id, SinapisFrameWrite *w, bool present,
         reason = SINAPIS_PUB_CANCELLED;
     } else {
         uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        f->slots[slot].dirty_count = 1;
-        f->slots[slot].dirty[0] = (struct sinapis_dirty_rect){
-            w->left, w->first, w->right - w->left, w->end - w->first
-        };
+        if (w->plan_count && (w->stride & 63)) {
+            /* Only negotiated v2 clients receive the multi-box cover. */
+            QEMU_BUILD_BUG_ON(SINAPIS_DAMAGE_BANDS > ARRAY_SIZE(f->slots[0].dirty));
+            f->slots[slot].dirty_count = w->plan_count;
+            for (unsigned i = 0; i < w->plan_count; ++i) {
+                SinapisUploadRect r = w->plan[w->plan_count - 1 - i];
+                f->slots[slot].dirty[i] = (struct sinapis_dirty_rect){
+                    r.left, r.top, r.right - r.left, r.bottom - r.top
+                };
+            }
+        } else {
+            f->slots[slot].dirty_count = 1;
+            f->slots[slot].dirty[0] = (struct sinapis_dirty_rect){
+                w->left, w->first, w->right - w->left, w->end - w->first
+            };
+        }
         sinapis_frame_commit(f, (unsigned)slot, now);
         published_seq = atomic_load_explicit(&f->seq, memory_order_acquire);
         w->previous = slot;
@@ -738,11 +695,10 @@ uint64_t sinapis_display_finish_ex(int id, SinapisFrameWrite *w, bool present,
     }
 
     if (published_seq == 0 && slot >= 0 && (unsigned)slot < SINAPIS_FRAME_SLOTS) {
-        /* Conversion or readback may have partially overwritten this slot.
-         * Reset row_versions on failure/cancel so stale rows are never reused. */
-        if (!present) {
-            memset(w->row_versions + (size_t)slot * w->out_height, 0,
-                   (size_t)w->out_height * sizeof(*w->row_versions));
+        /* Changed rows now describe an unpublished image. Unchanged jobs
+         * only add known-good matches and can retain the cache. */
+        if (!present || w->end) {
+            g_clear_pointer(&w->row_matches, g_free);
         }
 #ifdef _WIN32
         if (w->shared && w->end) {
@@ -761,8 +717,7 @@ uint64_t sinapis_display_finish_ex(int id, SinapisFrameWrite *w, bool present,
     if (w->pending_invalidate) {
         w->pending_invalidate = false;
         w->previous = -1;
-        memset(w->row_versions, 0,
-               (size_t)SINAPIS_FRAME_SLOTS * w->out_height * sizeof(*w->row_versions));
+        g_clear_pointer(&w->row_matches, g_free);
 #ifdef _WIN32
         if (w->shared) {
             sinapis_d3d11_invalidate_all(w->shared);
@@ -825,8 +780,7 @@ static void desktop_present(void *opaque)
         } else {
             dst = slot_pixels(w, w->slot);
             pitch = w->stride;
-            memset(w->row_versions + (size_t)w->slot * w->out_height, 0,
-                   (size_t)w->out_height * sizeof(*w->row_versions));
+            g_clear_pointer(&w->row_matches, g_free);
             for (unsigned y = 0; y < w->out_height; y++) {
                 unsigned src_y = y * w->scale;
                 unsigned n = MIN(w->scale, w->height - src_y);
@@ -894,6 +848,7 @@ SinapisDisplayInfo *qmp_x_sinapis_display_info(uint32_t display, Error **errp)
     SinapisDisplayInfo *info = g_new0(SinapisDisplayInfo, 1);
     info->width = d->width;
     info->height = d->height;
+    info->packed_bgra = sinapis_packed_readback_enabled();
     return info;
 }
 
@@ -915,23 +870,27 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
     if (!g_path_is_absolute(path) || !fps || fps > 240 ||
         (scale != 1 && scale != 2 && scale != 4) ||
         !d->width || !d->height || d->width > 8192 || d->height > 8192) {
-        error_setg(errp, "Invalid Sinapis display mode, FPS or scale");
+        error_setg(errp, "Invalid ReimV display mode, FPS or scale");
         return;
     }
     uint32_t width = (d->width + scale - 1) / scale;
     uint32_t height = (d->height + scale - 1) / scale;
     uint32_t stride = (width * 4 + 63) & ~63u;
     if (!stride || !height || (size_t)height > SIZE_MAX / stride) {
-        error_setg(errp, "Sinapis frame dimensions overflow");
+        error_setg(errp, "ReimV frame dimensions overflow");
         return;
     }
     size_t slot_bytes = (size_t)stride * height;
     if (slot_bytes > (SIZE_MAX - SINAPIS_FRAME_HEADER_BYTES) / SINAPIS_FRAME_SLOTS) {
-        error_setg(errp, "Sinapis frame mapping size overflow");
+        error_setg(errp, "ReimV frame mapping size overflow");
         return;
     }
     size_t bytes = SINAPIS_FRAME_HEADER_BYTES +
                    (size_t)SINAPIS_FRAME_SLOTS * slot_bytes;
+    const size_t packed_bytes = SINAPIS_FRAME_HEADER_BYTES +
+        (size_t)SINAPIS_FRAME_SLOTS * width * 4 * height;
+    bool packed = scale == 1 && packed_bytes != bytes &&
+                  sinapis_packed_readback_enabled();
     struct sinapis_frames *frames;
 #ifdef _WIN32
     g_autofree gunichar2 *wide = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
@@ -940,7 +899,7 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
                                     NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL)
                        : INVALID_HANDLE_VALUE;
     if (file == INVALID_HANDLE_VALUE) {
-        error_setg(errp, "Could not open Sinapis frame file");
+        error_setg(errp, "Could not open ReimV frame file");
         return;
     }
     BY_HANDLE_FILE_INFORMATION info;
@@ -948,11 +907,13 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
     if (GetFileType(file) != FILE_TYPE_DISK ||
         !GetFileInformationByHandle(file, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        !GetFileSizeEx(file, &size) || size.QuadPart != bytes) {
+        !GetFileSizeEx(file, &size) ||
+        (size.QuadPart != bytes && !(packed && size.QuadPart == packed_bytes))) {
         CloseHandle(file);
-        error_setg(errp, "Invalid Sinapis frame mapping size or file type");
+        error_setg(errp, "Invalid ReimV frame mapping size or file type");
         return;
     }
+    bytes = size.QuadPart;
     HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL);
     frames = mapping ? MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, bytes) : NULL;
     if (mapping) {
@@ -965,11 +926,13 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
         return;
     }
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != bytes) {
-        error_setg(errp, "Invalid Sinapis frame mapping size or file type");
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        (st.st_size != bytes && !(packed && st.st_size == packed_bytes))) {
+        error_setg(errp, "Invalid ReimV frame mapping size or file type");
         close(fd);
         return;
     }
+    bytes = st.st_size;
     frames = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (frames == MAP_FAILED) {
         frames = NULL;
@@ -977,10 +940,17 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
     close(fd);
 #endif
     if (!frames) {
-        error_setg(errp, "Could not map Sinapis frame file");
+        error_setg(errp, "Could not map ReimV frame file");
         return;
     }
-    if (frames->magic != SINAPIS_FRAME_MAGIC || frames->version != SINAPIS_FRAME_VERSION ||
+    /* Derive the layout from the validated file length, never from an
+     * untrusted, concurrently writable stride. Old launchers still use v1. */
+    packed = packed && bytes == packed_bytes;
+    if (packed) {
+        stride = width * 4;
+    }
+    uint32_t version = packed ? SINAPIS_FRAME_PACKED_VERSION : SINAPIS_FRAME_VERSION;
+    if (frames->magic != SINAPIS_FRAME_MAGIC || frames->version != version ||
         frames->header_bytes != SINAPIS_FRAME_HEADER_BYTES || frames->format != SINAPIS_FRAME_BGRA8 ||
         frames->width != width || frames->height != height || frames->stride != stride ||
         frames->slot_bytes != (uint64_t)stride * height) {
@@ -989,7 +959,7 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
 #else
         munmap(frames, bytes);
 #endif
-        error_setg(errp, "Sinapis frame header does not match the display");
+        error_setg(errp, "ReimV frame header does not match the display");
         return;
     }
     unbind(d);
@@ -1006,9 +976,22 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
     w->stride = stride;
     w->slot_bytes = (size_t)stride * height;
     w->slot = w->previous = -1;
-    w->preferred_slots = g_strcmp0(g_getenv("SINAPIS_FRAME_TEXTURES"), "2") == 0
-                         ? 2 : SINAPIS_FRAME_SLOTS;
-    w->row_versions = g_new0(uint64_t, (size_t)SINAPIS_FRAME_SLOTS * height);
+    {
+        const char *tex_env = g_getenv("SINAPIS_FRAME_TEXTURES");
+        if (tex_env && *tex_env) {
+            w->preferred_slots = g_strcmp0(tex_env, "2") == 0
+                                 ? 2 : SINAPIS_FRAME_SLOTS;
+        } else {
+#ifdef _WIN32
+            /* Default to 2 textures (~13.8 MiB VRAM saved) when D3D11 sharing
+             * is active; slot 2 remains available as a CPU spill slot. */
+            w->preferred_slots = g_strcmp0(g_getenv("SINAPIS_D3D11_SHARED"), "1") == 0
+                                 ? 2 : SINAPIS_FRAME_SLOTS;
+#else
+            w->preferred_slots = SINAPIS_FRAME_SLOTS;
+#endif
+        }
+    }
     w->scratch = scale > 1 ? g_malloc((size_t)width * 4) : NULL;
     d->fps = fps;
     d->binding = w;
@@ -1017,6 +1000,7 @@ void qmp_x_sinapis_display_bind(uint32_t display, const char *path,
     w->shared = sinapis_d3d11_new(path, w->bind_gen, width, height,
                                   w->preferred_slots);
     if (w->shared) {
+        w->shared->packed_bgra = packed;
         /* Kick off D3D11 device + shared texture creation off-thread so the
          * first frame publishes immediately over CPU shared memory. */
         sinapis_d3d11_start_async(w->shared);

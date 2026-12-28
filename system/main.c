@@ -66,8 +66,28 @@ static int os_darwin_cfrunloop_main(void)
 int (*qemu_main)(void) = os_darwin_cfrunloop_main;
 #endif
 
+/* Normalize the public ReimV options once, before QOM and worker threads.
+ * The pinned renderer and earlier engine builds use the original names. */
+static void reimv_options(void)
+{
+    g_auto(GStrv) names = g_listenv();
+
+    for (char **p = names; p && *p; p++) {
+        if (g_str_has_prefix(*p, "REIMV_") && (*p)[6] &&
+            strcmp(*p, "REIMV_AGENT_TOKEN") &&
+            !g_str_has_prefix(*p, "REIMV_TEST_")) {
+            g_autofree char *key = g_strconcat("SINAPIS_", *p + 6, NULL);
+            const char *value = g_getenv(*p);
+            if (value) {
+                g_setenv(key, value, true);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
+    reimv_options();
     qemu_init(argc, argv);
 
     /*

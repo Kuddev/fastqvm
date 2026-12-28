@@ -58,36 +58,36 @@ static uint8_t *encode_sleb128(uint8_t *p, int64_t val)
  * Decode a signed leb128 sequence at *PP; increment *PP past the
  * decoded value.  Return the decoded value.
  */
-static int64_t decode_sleb128(const uint8_t **pp)
+static uint64_t decode_sleb128(const uint8_t **pp)
 {
     const uint8_t *p = *pp;
-    int64_t val = 0;
+    uint64_t val = 0;
     int byte, shift = 0;
 
     do {
         byte = *p++;
-        val |= (int64_t)(byte & 0x7f) << shift;
+        val |= (uint64_t)(byte & 0x7f) << shift;
         shift += 7;
     } while (byte & 0x80);
     if (shift < 64 && (byte & 0x40)) {
-        val |= -(int64_t)1 << shift;
+        val |= UINT64_MAX << shift;
     }
 
     *pp = p;
     return val;
 }
 
-/* Encode the data collected about the instructions while compiling TB.
-   Place the data at BLOCK, and return the number of bytes consumed.
-
-   The logical table consists of INSN_START_WORDS uint64_t's,
-   which come from the target's insn_start data, followed by a uintptr_t
-   which comes from the host pc of the end of the code implementing the insn.
-
-   Each line of the table is encoded as sleb128 deltas from the previous
-   line.  The seed for the first line is { tb->pc, 0..., tb->tc.ptr }.
-   That is, the first column is seeded with the guest pc, the last column
-   with the host pc, and the middle columns with zeros.  */
+/*
+ * The search table is private to this JIT cache. Predict the first row as
+ * { tb->pc (or 0 for PCREL), 0, ... } and each subsequent row as the last
+ * one with PC advanced by four. This is only a compression predictor; even
+ * non-sequential PCs and changes to any target-specific word are lossless.
+ *
+ * A byte below SEARCH_EXT is the host end-offset delta for a predicted row.
+ * Otherwise the low bits select the words with SLEB128 corrections, followed
+ * by the SLEB128 host delta. Zero-length host instructions still get a row.
+ */
+#define SEARCH_EXT (256 - (1 << INSN_START_WORDS))
 
 static int encode_search(TranslationBlock *tb, uint8_t *block)
 {
@@ -99,16 +99,30 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
     uint8_t *p = block;
     int i, j, n;
 
+    QEMU_BUILD_BUG_ON(INSN_START_WORDS != 3);
     if (!(tb_cflags(tb) & CF_PCREL)) {
         prev[0] = tb->pc;
     }
     for (i = 0, n = tb->icount; i < n; ++i) {
-        for (j = 0; j < INSN_START_WORDS; ++j) {
-            uint64_t curr = *insn_data++;
-            p = encode_sleb128(p, curr - prev[j]);
-            prev[j] = curr;
+        int len = insn_end_off[i] - prev_end;
+        unsigned mask = (insn_data[0] != prev[0]) |
+                        ((insn_data[1] != prev[1]) << 1) |
+                        ((insn_data[2] != prev[2]) << 2);
+
+        if (likely(!mask && (unsigned)len < SEARCH_EXT)) {
+            *p++ = len;
+        } else {
+            *p++ = SEARCH_EXT | mask;
+            for (j = 0; j < INSN_START_WORDS; ++j) {
+                if (mask & (1u << j)) {
+                    p = encode_sleb128(p, insn_data[j] - prev[j]);
+                    prev[j] = insn_data[j];
+                }
+            }
+            p = encode_sleb128(p, len);
         }
-        p = encode_sleb128(p, insn_end_off[i] - prev_end);
+        prev[0] += 4;
+        insn_data += INSN_START_WORDS;
         prev_end = insn_end_off[i];
 
         /* Test for (pending) buffer overflow.  The assumption is that any
@@ -146,13 +160,22 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
      * at which the end of the insn exceeds host_pc.
      */
     for (i = 0; i < num_insns; ++i) {
-        for (j = 0; j < INSN_START_WORDS; ++j) {
-            data[j] += decode_sleb128(&p);
+        unsigned tag = *p++;
+
+        if (likely(tag < SEARCH_EXT)) {
+            iter_pc += tag;
+        } else {
+            for (j = 0; j < INSN_START_WORDS; ++j) {
+                if (tag & (1u << j)) {
+                    data[j] += decode_sleb128(&p);
+                }
+            }
+            iter_pc += decode_sleb128(&p);
         }
-        iter_pc += decode_sleb128(&p);
         if (iter_pc > host_pc) {
             return num_insns - i;
         }
+        data[0] += 4;
     }
     return -1;
 }

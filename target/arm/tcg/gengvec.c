@@ -1243,26 +1243,118 @@ void gen_gvec_sshl(unsigned vece, uint32_t rd_ofs, uint32_t rn_ofs,
     tcg_gen_gvec_3(rd_ofs, rn_ofs, rm_ofs, opr_sz, max_sz, &ops[vece]);
 }
 
+static void gen_rshl_vec(unsigned vece, TCGv_vec dst, TCGv_vec src,
+                         TCGv_vec shift, bool sign)
+{
+    TCGv_vec mask = tcg_constant_vec_matching(dst, vece, 0xff);
+    TCGv_vec width = tcg_constant_vec_matching(dst, vece, 8 << vece);
+    TCGv_vec lsh = tcg_temp_new_vec_matching(dst);
+    TCGv_vec rsh = tcg_temp_new_vec_matching(dst);
+    TCGv_vec right = tcg_temp_new_vec_matching(dst);
+    TCGCond lt = vece == MO_8 ? TCG_COND_LTU : TCG_COND_LT;
+
+    /*
+     * Only the low byte counts. For shift = -k, its complement is k - 1:
+     * stop at the rounding bit, then halve with rounding. The two byte
+     * counts sum to 255, so at most one direction can be in range.
+     */
+    tcg_gen_and_vec(vece, lsh, shift, mask);
+    tcg_gen_andc_vec(vece, rsh, mask, shift);
+
+    /*
+     * Discard unspecified out-of-range shift results, even on hosts
+     * that reduce the shift count modulo the element width.
+     */
+    tcg_gen_shlv_vec(vece, dst, src, lsh);
+    tcg_gen_cmp_vec(lt, vece, lsh, lsh, width);
+    tcg_gen_and_vec(vece, dst, dst, lsh);
+
+    if (sign) {
+        TCGv_vec max = tcg_constant_vec_matching(dst, vece, (8 << vece) - 1);
+
+        /* A sign-only lane rounds to zero, including the inactive side. */
+        tcg_gen_umin_vec(vece, rsh, rsh, max);
+        tcg_gen_sarv_vec(vece, right, src, rsh);
+        gen_srshr_vec(vece, right, right, 1);
+    } else {
+        /* k == width still contributes the original top bit. */
+        tcg_gen_shrv_vec(vece, right, src, rsh);
+        tcg_gen_cmp_vec(lt, vece, rsh, rsh, width);
+        tcg_gen_and_vec(vece, right, right, rsh);
+        gen_urshr_vec(vece, right, right, 1);
+    }
+    tcg_gen_or_vec(vece, dst, dst, right);
+}
+
+static void gen_srshl_vec(unsigned vece, TCGv_vec dst, TCGv_vec src,
+                          TCGv_vec shift)
+{
+    gen_rshl_vec(vece, dst, src, shift, true);
+}
+
 void gen_gvec_srshl(unsigned vece, uint32_t rd_ofs, uint32_t rn_ofs,
                     uint32_t rm_ofs, uint32_t opr_sz, uint32_t max_sz)
 {
-    static gen_helper_gvec_3 * const fns[] = {
-        gen_helper_gvec_srshl_b, gen_helper_gvec_srshl_h,
-        gen_helper_gvec_srshl_s, gen_helper_gvec_srshl_d,
+    static const TCGOpcode vecop_list[] = {
+        INDEX_op_shlv_vec, INDEX_op_cmp_vec, INDEX_op_umin_vec,
+        INDEX_op_sarv_vec, INDEX_op_shri_vec, INDEX_op_sari_vec,
+        INDEX_op_add_vec, 0
+    };
+    static const GVecGen3 ops[4] = {
+        { .fniv = gen_srshl_vec,
+          .fno = gen_helper_gvec_srshl_b,
+          .opt_opc = vecop_list,
+          .vece = MO_8 },
+        { .fniv = gen_srshl_vec,
+          .fno = gen_helper_gvec_srshl_h,
+          .opt_opc = vecop_list,
+          .vece = MO_16 },
+        { .fniv = gen_srshl_vec,
+          .fno = gen_helper_gvec_srshl_s,
+          .opt_opc = vecop_list,
+          .vece = MO_32 },
+        { .fniv = gen_srshl_vec,
+          .fno = gen_helper_gvec_srshl_d,
+          .opt_opc = vecop_list,
+          .vece = MO_64 },
     };
     tcg_debug_assert(vece <= MO_64);
-    tcg_gen_gvec_3_ool(rd_ofs, rn_ofs, rm_ofs, opr_sz, max_sz, 0, fns[vece]);
+    tcg_gen_gvec_3(rd_ofs, rn_ofs, rm_ofs, opr_sz, max_sz, &ops[vece]);
+}
+
+static void gen_urshl_vec(unsigned vece, TCGv_vec dst, TCGv_vec src,
+                          TCGv_vec shift)
+{
+    gen_rshl_vec(vece, dst, src, shift, false);
 }
 
 void gen_gvec_urshl(unsigned vece, uint32_t rd_ofs, uint32_t rn_ofs,
                     uint32_t rm_ofs, uint32_t opr_sz, uint32_t max_sz)
 {
-    static gen_helper_gvec_3 * const fns[] = {
-        gen_helper_gvec_urshl_b, gen_helper_gvec_urshl_h,
-        gen_helper_gvec_urshl_s, gen_helper_gvec_urshl_d,
+    static const TCGOpcode vecop_list[] = {
+        INDEX_op_shlv_vec, INDEX_op_cmp_vec, INDEX_op_shrv_vec,
+        INDEX_op_shri_vec, INDEX_op_add_vec, 0
+    };
+    static const GVecGen3 ops[4] = {
+        { .fniv = gen_urshl_vec,
+          .fno = gen_helper_gvec_urshl_b,
+          .opt_opc = vecop_list,
+          .vece = MO_8 },
+        { .fniv = gen_urshl_vec,
+          .fno = gen_helper_gvec_urshl_h,
+          .opt_opc = vecop_list,
+          .vece = MO_16 },
+        { .fniv = gen_urshl_vec,
+          .fno = gen_helper_gvec_urshl_s,
+          .opt_opc = vecop_list,
+          .vece = MO_32 },
+        { .fniv = gen_urshl_vec,
+          .fno = gen_helper_gvec_urshl_d,
+          .opt_opc = vecop_list,
+          .vece = MO_64 },
     };
     tcg_debug_assert(vece <= MO_64);
-    tcg_gen_gvec_3_ool(rd_ofs, rn_ofs, rm_ofs, opr_sz, max_sz, 0, fns[vece]);
+    tcg_gen_gvec_3(rd_ofs, rn_ofs, rm_ofs, opr_sz, max_sz, &ops[vece]);
 }
 
 void gen_neon_sqshl(unsigned vece, uint32_t rd_ofs, uint32_t rn_ofs,

@@ -58,15 +58,15 @@ ninja fastqvm qemu-img
 
 ### 1. AArch64 TCG 与翻译缓存优化
 
-- **5 出口长翻译块与 192 B 紧凑布局（`SINAPIS_TCG_LONG_TB=3`，`=0` 关闭）**：在保留 Line 0 只读热字段（0–63 B）和 32 位 `TBLink` 的前提下扩展 3 个前向条件分支侧出口，并默认合并同页前向 `B`，结构体尺寸较上游非紧凑 5 出口布局（320 B）减少 **40%**。
-- **独立 `tb_arena` 与退页联动（`SINAPIS_TCG_TB_ARENA=1`，`=0` 关闭）**：将 `TranslationBlock` 移出代码缓冲区，并与 `SINAPIS_TCG_FLUSH_POLICY` 退页联动，使 Windows 宿主在缓存 flush 时快速回收内存。
+- **5 出口长翻译块与 192 B 紧凑布局（`REIMV_TCG_LONG_TB=3`，`=0` 关闭）**：在保留 Line 0 只读热字段（0–63 B）和 32 位 `TBLink` 的前提下扩展 3 个前向条件分支侧出口，并默认合并同页前向 `B`，结构体尺寸较上游非紧凑 5 出口布局（320 B）减少 **40%**。
+- **独立 `tb_arena` 与退页联动（`REIMV_TCG_TB_ARENA=1`，`=0` 关闭）**：将 `TranslationBlock` 移出代码缓冲区，并与 `REIMV_TCG_FLUSH_POLICY` 退页联动，使 Windows 宿主在缓存 flush 时快速回收内存。
 - **ARM64 全栈加速报告**：覆盖 JIT 热路径、PTW/PWC、CPUTLB、NEON/SVE/SME、PAuth、GVEC、VirtIO、NVMe 与 `qcow2` I/O 的各阶段实测报告均归档在 [`docs/`](docs/) 目录。
 
-### 2. x64 向量窄化（`SINAPIS_TCG_NEON`）
+### 2. x64 向量窄化（`REIMV_TCG_NEON`）
 
-启动进程前设置 `SINAPIS_TCG_NEON=narrow`，可在支持 AVX2 的 x64 宿主上复用 `pixels` 像素读写优化，并将 A64 整数向量的 `16 -> 8`、`32 -> 16` 窄化操作翻译为成组移位和打包。该路径处理截断、舍入、有符号与无符号饱和，保留 `FPSR.QC` 累积状态；`64 -> 32`、标量及浮点转换沿用既有实现。
+启动进程前设置 `REIMV_TCG_NEON=narrow`，可在支持 AVX2 的 x64 宿主上复用 `pixels` 像素读写优化，并将 A64 整数向量的 `16 -> 8`、`32 -> 16` 窄化操作翻译为成组移位和打包。该路径处理截断、舍入、有符号与无符号饱和，保留 `FPSR.QC` 累积状态；`64 -> 32`、标量及浮点转换沿用既有实现。
 
-对照时将变量设为 `pixels` 并重启引擎；可通过 `tcg-compare.py neon-narrow` 核对结果一致性，真实应用耗时使用 `SinapisBench` 单独采集。
+对照时将变量设为 `pixels` 并重启引擎；可通过 `tcg-compare.py neon-narrow` 核对结果一致性，真实应用耗时使用 `ReimVBench` 单独采集。
 
 ### 3. Windows 多线程 TCG 采样（`FASTQVM_CPU_PROFILE`）
 
@@ -81,7 +81,7 @@ ninja fastqvm qemu-img
 
 - 配套启动器读取引擎清单中的 `capabilities`。
 - `input_keyboard` 对应 `vresearch101` 的 USB 键盘；RTC 使用宿主 UTC，客体代理单独同步时区（客体自身时间偏移仍可能造成时间差）。
-- `virtio_sound` 提供 VirtIO 音频设备，Windows 端基于 DirectSound 单输出流播放，需配合匹配的客体 HAL 组件。隔离测试中设置 `FASTQVM_AUDIO_CHECK=1` 可统计 `SinapisBench` 参考音缓冲连续性（仅记录数字，不验证实体扬声器输出）。
+- `virtio_sound` 提供 VirtIO 音频设备，Windows 端基于 DirectSound 单输出流播放，需配合匹配的客体 HAL 组件。隔离测试中设置 `FASTQVM_AUDIO_CHECK=1` 可统计 `ReimVBench` 参考音缓冲连续性（仅记录数字，不验证实体扬声器输出）。
 
 ---
 

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdatomic.h>
 #define SINAPIS_FRAME_VERSION 1u
+/* v2 keeps the same metadata and atomic protocol, with byte-tight BGRA. */
+#define SINAPIS_FRAME_PACKED_VERSION 2u
 #define SINAPIS_FRAME_HEADER_BYTES 4096u
 #define SINAPIS_FRAME_BGRA8 1u
 /* Optional slot.reserved2 tag ("D3D1"). BGRA remains complete for v1 readers. */

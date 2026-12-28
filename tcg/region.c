@@ -129,6 +129,7 @@ const char *tcg_region_flush_reason_name(uint32_t reason);
 void tcg_hotspot_maybe_dump(bool force);
 
 #define TCG_DEFAULT_BOUNDED_RETAIN_MB   512ULL
+#define TCG_REGION_TREE_RETAIN_CAP      1024U
 #define TCG_DEFAULT_MEM_LOW_MB         1024ULL
 #define TCG_DEFAULT_MEM_HIGH_MB        1536ULL
 #define TCG_DEFAULT_MEM_HYST_MIN_MB     128ULL
@@ -186,10 +187,26 @@ typedef struct TcgHotspotState {
 static TcgHotspotState hotspot_state;
 static __thread uint32_t hotspot_tls_counter;
 
+#ifdef SINAPIS_X64_COMPACT_TB
+/* The arena grows up and inline TBs grow down. Use unsigned TBLink
+ * arithmetic for both directions, with a fixed bound on lookup work. */
+static TBLink tb_index_stride;
+
+typedef struct TBIndexRun {
+    uint32_t first;
+    TBLink base;
+} TBIndexRun;
+#endif
+
 struct tcg_region_tree {
     QemuMutex lock;
-    TranslationBlock **blocks;
+    TBLink *blocks;
     size_t count, capacity;
+#ifdef SINAPIS_X64_COMPACT_TB
+    /* While blocks == NULL, runs partition [0, count) by descriptor stride. */
+    unsigned nruns;
+    TBIndexRun runs[16];
+#endif
     /* padding to avoid false sharing is computed at run-time */
 };
 
@@ -366,16 +383,91 @@ static int ptr_cmp_tb_tc(const void *ptr, const struct tb_tc *s)
     return 0;
 }
 
-/* Each region has one translator allocating forward. A sorted pointer vector
- * makes insertion an append and keeps exact host-PC recovery logarithmic.
- * Keep a lower bound for rollback, out-of-order insertion and address reuse. */
+#ifdef SINAPIS_X64_COMPACT_TB
+static inline TBLink tb_run_ref(const TBIndexRun *run, uint32_t i)
+{
+    return run->base + (i - run->first) * tb_index_stride;
+}
+
+static TBLink tb_index_ref(const struct tcg_region_tree *rt, size_t i)
+{
+    unsigned lo = 0, hi = rt->nruns;
+
+    /* The last run covers the append check and often the whole region. */
+    if (i >= rt->runs[hi - 1].first) {
+        return tb_run_ref(&rt->runs[hi - 1], i);
+    }
+    while (lo + 1 < hi) {
+        unsigned mid = (lo + hi) / 2;
+
+        if (i < rt->runs[mid].first) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return tb_run_ref(&rt->runs[lo], i);
+}
+
+static bool tb_index_append_run(struct tcg_region_tree *rt, TBLink ref)
+{
+    /* Never infer membership from the code address. Check each actual
+     * descriptor, starting a run on a chunk boundary or other hole. */
+    if (!rt->nruns || tb_run_ref(&rt->runs[rt->nruns - 1], rt->count) != ref) {
+        if (rt->nruns == ARRAY_SIZE(rt->runs)) {
+            return false;
+        }
+        /* Distinct compact TBs have distinct nonzero 32-bit offsets. */
+        rt->runs[rt->nruns++] = (TBIndexRun){ rt->count, ref };
+    }
+    rt->count++;
+    return true;
+}
+#endif
+
+/* Index entries use the same compact TB references as page lists, untagged. */
+static inline TranslationBlock *tb_at(const struct tcg_region_tree *rt, size_t i)
+{
+#ifdef SINAPIS_X64_COMPACT_TB
+    if (!rt->blocks) {
+        return tb_link_ptr(tb_index_ref(rt, i), NULL);
+    }
+#endif
+    return tb_link_ptr(rt->blocks[i], NULL);
+}
+
+/* Irregular edits and highly fragmented regions use the original flat
+ * vector until reset. Expand under rt->lock before changing any index. */
+static void tb_index_reserve(struct tcg_region_tree *rt)
+{
+    if (!rt->blocks) {
+        rt->capacity = 256;
+        while (rt->capacity <= rt->count) {
+            rt->capacity *= 2;
+        }
+        rt->blocks = g_new(TBLink, rt->capacity);
+#ifdef SINAPIS_X64_COMPACT_TB
+        for (size_t i = 0; i < rt->count; i++) {
+            rt->blocks[i] = tb_index_ref(rt, i);
+        }
+        rt->nruns = 0;
+#endif
+    } else if (rt->count == rt->capacity) {
+        rt->capacity *= 2;
+        rt->blocks = g_renew(TBLink, rt->blocks, rt->capacity);
+    }
+}
+
+/* Each region has one translator allocating forward. A sorted vector makes
+ * insertion an append and keeps exact host-PC recovery logarithmic. Keep a
+ * lower bound for rollback, out-of-order insertion and address reuse. */
 static size_t tb_lower_bound(const struct tcg_region_tree *rt, const void *pc)
 {
     size_t lo = 0, hi = rt->count;
 
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (rt->blocks[mid]->tc.ptr < pc) {
+        if (tb_at(rt, mid)->tc.ptr < pc) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -394,6 +486,10 @@ static void tcg_region_trees_init(void)
 {
     size_t i;
 
+#ifdef SINAPIS_X64_COMPACT_TB
+    tb_index_stride = tb_arena.enabled ? (TBLink)tb_arena.stride
+                                       : -(TBLink)TCG_TB_STRIDE;
+#endif
     tree_size = ROUND_UP(sizeof(struct tcg_region_tree), qemu_dcache_linesize);
     region_trees = qemu_memalign(qemu_dcache_linesize, region.n * tree_size);
     for (i = 0; i < region.n; i++) {
@@ -402,6 +498,9 @@ static void tcg_region_trees_init(void)
         qemu_mutex_init(&rt->lock);
         rt->blocks = NULL;
         rt->count = rt->capacity = 0;
+#ifdef SINAPIS_X64_COMPACT_TB
+        rt->nruns = 0;
+#endif
     }
 }
 
@@ -1233,29 +1332,37 @@ void tcg_tb_insert(TranslationBlock *tb)
     assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
     size_t pos = rt->count;
-    if (unlikely(pos && rt->blocks[pos - 1]->tc.ptr >= tb->tc.ptr)) {
+    TBLink ref = tb_link_ref(tb);
+
+    if (unlikely(pos && tb_at(rt, pos - 1)->tc.ptr >= tb->tc.ptr)) {
         pos = tb_lower_bound(rt, tb->tc.ptr);
-        if (rt->blocks[pos]->tc.ptr == tb->tc.ptr) {
-            assert(rt->blocks[pos]->tc.size == tb->tc.size);
-            tb_destroy(rt->blocks[pos]);
-            rt->blocks[pos] = tb;
-            qemu_mutex_unlock(&rt->lock);
-            goto out_diag;
+        if (tb_at(rt, pos)->tc.ptr == tb->tc.ptr) {
+            assert(tb_at(rt, pos)->tc.size == tb->tc.size);
+            tb_destroy(tb_at(rt, pos));
+            if (!rt->blocks) {
+                tb_index_reserve(rt);
+            }
+            rt->blocks[pos] = ref;
+            goto inserted;
         }
     }
-    if (unlikely(rt->count == rt->capacity)) {
-        rt->capacity = rt->capacity ? rt->capacity * 2 : 256;
-        rt->blocks = g_renew(TranslationBlock *, rt->blocks, rt->capacity);
+#ifdef SINAPIS_X64_COMPACT_TB
+    if (!rt->blocks && pos == rt->count && tb_index_append_run(rt, ref)) {
+        goto inserted;
+    }
+#endif
+    if (unlikely(!rt->blocks || rt->count == rt->capacity)) {
+        tb_index_reserve(rt);
     }
     if (unlikely(pos < rt->count)) {
         memmove(rt->blocks + pos + 1, rt->blocks + pos,
                 (rt->count - pos) * sizeof(*rt->blocks));
     }
-    rt->blocks[pos] = tb;
+    rt->blocks[pos] = ref;
     rt->count++;
-    qemu_mutex_unlock(&rt->lock);
 
- out_diag:
+ inserted:
+    qemu_mutex_unlock(&rt->lock);
     /* D04: close the first re-translation latency window after a full flush. */
     if (unlikely(qatomic_read(&region_retrans_pending) != 0U)) {
         if (qatomic_xchg(&region_retrans_pending, 0U) != 0U) {
@@ -1278,11 +1385,24 @@ void tcg_tb_remove(TranslationBlock *tb)
     assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
     size_t pos = tb_lower_bound(rt, tb->tc.ptr);
-    if (pos < rt->count && rt->blocks[pos]->tc.ptr == tb->tc.ptr) {
-        tb_destroy(rt->blocks[pos]);
+    if (pos < rt->count && tb_at(rt, pos)->tc.ptr == tb->tc.ptr) {
+        tb_destroy(tb_at(rt, pos));
+#ifdef SINAPIS_X64_COMPACT_TB
+        /* Losing the QHT race rolls back the last descriptor. Only a
+         * non-tail removal requires turning runs into an explicit vector. */
+        if (!rt->blocks) {
+            if (pos + 1 != rt->count) {
+                tb_index_reserve(rt);
+            } else if (rt->runs[rt->nruns - 1].first == pos) {
+                rt->nruns--;
+            }
+        }
+#endif
         rt->count--;
-        memmove(rt->blocks + pos, rt->blocks + pos + 1,
-                (rt->count - pos) * sizeof(*rt->blocks));
+        if (pos < rt->count) {
+            memmove(rt->blocks + pos, rt->blocks + pos + 1,
+                    (rt->count - pos) * sizeof(*rt->blocks));
+        }
     }
     qemu_mutex_unlock(&rt->lock);
 
@@ -1308,10 +1428,10 @@ TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr)
 
     qemu_mutex_lock(&rt->lock);
     size_t pos = tb_lower_bound(rt, pc);
-    if (pos < rt->count && rt->blocks[pos]->tc.ptr == pc) {
-        tb = rt->blocks[pos];
-    } else if (pos && !ptr_cmp_tb_tc(pc, &rt->blocks[pos - 1]->tc)) {
-        tb = rt->blocks[pos - 1];
+    if (pos < rt->count && tb_at(rt, pos)->tc.ptr == pc) {
+        tb = tb_at(rt, pos);
+    } else if (pos && !ptr_cmp_tb_tc(pc, &tb_at(rt, pos - 1)->tc)) {
+        tb = tb_at(rt, pos - 1);
     }
     qemu_mutex_unlock(&rt->lock);
     return tb;
@@ -1348,7 +1468,7 @@ void tcg_tb_foreach(GTraverseFunc func, gpointer user_data)
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
         for (size_t j = 0; j < rt->count; j++) {
-            TranslationBlock *tb = rt->blocks[j];
+            TranslationBlock *tb = tb_at(rt, j);
             if (func(&tb->tc, tb, user_data)) {
                 break;
             }
@@ -1381,13 +1501,24 @@ static size_t tcg_region_tree_reset_all(void)
     for (i = 0; i < region.n; i++) {
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
-        /* Retain storage across flushes. Spin destruction is a no-op outside
-         * TSAN builds, so a normal flush only resets the live prefix. */
+        /* Spin destruction is a no-op outside TSAN builds. Release oversized
+         * index arrays on flush so peak region vectors do not stay pinned. */
         removed_tbs += rt->count;
         for (size_t j = 0; j < rt->count; j++) {
-            tb_destroy(rt->blocks[j]);
+            tb_destroy(tb_at(rt, j));
         }
         rt->count = 0;
+#ifdef SINAPIS_X64_COMPACT_TB
+        /* Always restart with empty runs, including after a flat fallback. */
+        rt->nruns = 0;
+        g_clear_pointer(&rt->blocks, g_free);
+        rt->capacity = 0;
+#else
+        if (rt->capacity > TCG_REGION_TREE_RETAIN_CAP) {
+            g_clear_pointer(&rt->blocks, g_free);
+            rt->capacity = 0;
+        }
+#endif
     }
     tcg_region_tree_unlock_all();
     return removed_tbs;
@@ -1756,9 +1887,11 @@ TranslationBlock *tcg_tb_arena_alloc(TCGContext *s)
         if (off + VTA_CHUNK > tb_arena.committed_bytes) {
             const size_t batch_bytes = 4 * VTA_CHUNK;
             size_t min_target = off + VTA_CHUNK;
-            size_t batch_target = MIN(tb_arena.size,
-                                      ROUND_UP(min_target, batch_bytes));
-            size_t target = batch_target;
+            /* Do not charge a full batch for a cold arena after init or
+             * decommit. At most three extra commits in the first MiB;
+             * beyond that, retain the existing batch and OOM fallback. */
+            size_t target = off < batch_bytes ? min_target :
+                MIN(tb_arena.size, ROUND_UP(min_target, batch_bytes));
 #ifdef _WIN32
             size_t grow = target - tb_arena.committed_bytes;
             if (!VirtualAlloc((char *)tb_arena.base + tb_arena.committed_bytes,
@@ -1913,18 +2046,18 @@ void tcg_region_reset_all(void)
 
     if (tb_arena.enabled) {
         size_t arena_target_keep;
-        size_t arena_min_keep;
+        size_t arena_ctx_bytes = (size_t)MAX(n_ctxs, 1u) * VTA_CHUNK;
 
         qemu_mutex_lock(&tb_arena.lock);
         arena_committed_before = tb_arena.committed_bytes;
-        arena_min_keep = MIN(tb_arena.committed_bytes,
-                             (size_t)MAX(n_ctxs, 1u) * 2 * VTA_CHUNK);
 
         if (region.commit_failed || tb_arena.commit_failed ||
             region.pressure_active) {
             arena_target_keep = 0;
         } else if (region.policy == TCG_FLUSH_POLICY_DECOMMIT) {
-            arena_target_keep = arena_min_keep;
+            /* One ready chunk per context suffices: refill commits before
+             * exposing the next chunk. Keep the bounded/retain floors. */
+            arena_target_keep = MIN(tb_arena.committed_bytes, arena_ctx_bytes);
         } else if (region.retain_limit_bytes == 0) {
             arena_target_keep = tb_arena.committed_bytes;
         } else {
@@ -1932,7 +2065,7 @@ void tcg_region_reset_all(void)
                 QEMU_ALIGN_DOWN(region.retain_limit_bytes / 4,
                                 (uint64_t)VTA_CHUNK);
             arena_target_keep = (size_t)MIN((uint64_t)tb_arena.committed_bytes,
-                                            MAX((uint64_t)arena_min_keep,
+                                            MAX(2ULL * arena_ctx_bytes,
                                                 arena_budget));
         }
 

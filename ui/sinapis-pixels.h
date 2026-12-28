@@ -13,6 +13,17 @@
 #include <arm_neon.h>
 #endif
 
+/* Masks are nonzero at each call site. */
+static inline unsigned sinapis_ctz32(uint32_t value)
+{
+    return __builtin_ctz(value);
+}
+
+static inline unsigned sinapis_clz32(uint32_t value)
+{
+    return __builtin_clz(value);
+}
+
 static inline uint32_t load_pixel(const uint8_t *src)
 {
     uint32_t v;
@@ -44,6 +55,124 @@ static inline void opaque_row(uint8_t *dst, const uint8_t *src, unsigned width)
     for (; x < width; x++) {
         uint32_t v = load_pixel(src + 4 * x) | 0xff000000u;
         memcpy(dst + 4 * x, &v, 4);
+    }
+}
+
+/* One bit per differing byte (or the low bit of each differing pixel). */
+static inline void direct_expand_diff(unsigned x, uint32_t diff,
+                                      unsigned *left, unsigned *right)
+{
+    if (diff) {
+        unsigned l = x + (sinapis_ctz32(diff) >> 2);
+        unsigned r = x + ((31u - sinapis_clz32(diff)) >> 2) + 1;
+        if (l < *left) {
+            *left = l;
+        }
+        if (r > *right) {
+            *right = r;
+        }
+    }
+}
+
+/* Normalize a leased BGRA row in place. Compare the normalized values with
+ * the opaque publication, if needed, without reading the row a second time. */
+static inline void normalize_direct_row(uint8_t *row, const uint8_t *last,
+                                        unsigned width, unsigned *left,
+                                        unsigned *right)
+{
+    unsigned x = 0;
+#if !defined(SINAPIS_SCALAR) && defined(__AVX2__)
+    const __m256i alpha = _mm256_set1_epi32((int)0xff000000u);
+    for (; x + 8 <= width; x += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(row + 4 * x));
+        __m256i opaque = _mm256_or_si256(v, alpha);
+        if (!_mm256_testc_si256(v, alpha)) {
+            _mm256_storeu_si256((__m256i *)(row + 4 * x), opaque);
+        }
+        if (last) {
+            __m256i prev = _mm256_loadu_si256((const __m256i *)(last + 4 * x));
+            __m256i eq = _mm256_cmpeq_epi32(opaque, prev);
+            direct_expand_diff(x, ~(uint32_t)_mm256_movemask_epi8(eq), left, right);
+        }
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+    const __m128i alpha = _mm_set1_epi32((int)0xff000000u);
+    /* One alpha check and one damage mask per 64 bytes. Fold the four
+     * comparisons to one bit per pixel before locating either edge. */
+    for (; x + 16 <= width; x += 16) {
+        uint8_t *p = row + 4 * x;
+        __m128i a = _mm_loadu_si128((const __m128i *)p);
+        __m128i b = _mm_loadu_si128((const __m128i *)(p + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(p + 32));
+        __m128i d = _mm_loadu_si128((const __m128i *)(p + 48));
+        __m128i all = _mm_and_si128(_mm_and_si128(a, b), _mm_and_si128(c, d));
+        if ((_mm_movemask_epi8(_mm_cmpeq_epi8(all, alpha)) & 0x8888) != 0x8888) {
+            a = _mm_or_si128(a, alpha);
+            b = _mm_or_si128(b, alpha);
+            c = _mm_or_si128(c, alpha);
+            d = _mm_or_si128(d, alpha);
+            _mm_storeu_si128((__m128i *)p, a);
+            _mm_storeu_si128((__m128i *)(p + 16), b);
+            _mm_storeu_si128((__m128i *)(p + 32), c);
+            _mm_storeu_si128((__m128i *)(p + 48), d);
+        }
+        if (last) {
+            const uint8_t *q = last + 4 * x;
+            a = _mm_cmpeq_epi32(a, _mm_loadu_si128((const __m128i *)q));
+            b = _mm_cmpeq_epi32(b, _mm_loadu_si128((const __m128i *)(q + 16)));
+            c = _mm_cmpeq_epi32(c, _mm_loadu_si128((const __m128i *)(q + 32)));
+            d = _mm_cmpeq_epi32(d, _mm_loadu_si128((const __m128i *)(q + 48)));
+            __m128i eq = _mm_packs_epi16(_mm_packs_epi32(a, b), _mm_packs_epi32(c, d));
+            uint32_t diff = 0xffffu ^ _mm_movemask_epi8(eq);
+            if (diff) {
+                unsigned l = x + sinapis_ctz32(diff);
+                unsigned r = x + 32u - sinapis_clz32(diff);
+                *left = l < *left ? l : *left;
+                *right = r > *right ? r : *right;
+            }
+        }
+    }
+    for (; x + 4 <= width; x += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(row + 4 * x));
+        __m128i opaque = _mm_or_si128(v, alpha);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(v, opaque)) != 0xffff) {
+            _mm_storeu_si128((__m128i *)(row + 4 * x), opaque);
+        }
+        if (last) {
+            __m128i prev = _mm_loadu_si128((const __m128i *)(last + 4 * x));
+            __m128i eq = _mm_cmpeq_epi32(opaque, prev);
+            direct_expand_diff(x, 0xffffu ^ _mm_movemask_epi8(eq), left, right);
+        }
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t alpha = vdupq_n_u32(0xff000000u);
+    const uint32x4_t bits = { 1, 16, 256, 4096 };
+    for (; x + 4 <= width; x += 4) {
+        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(row + 4 * x));
+        uint32x4_t opaque = vorrq_u32(v, alpha);
+        if (vminvq_u32(v) < 0xff000000u) {
+            vst1q_u8(row + 4 * x, vreinterpretq_u8_u32(opaque));
+        }
+        if (last) {
+            uint32x4_t prev = vreinterpretq_u32_u8(vld1q_u8(last + 4 * x));
+            uint32x4_t eq = vceqq_u32(opaque, prev);
+            direct_expand_diff(x, vaddvq_u32(vbicq_u32(bits, eq)), left, right);
+        }
+    }
+#endif
+    for (; x < width; x++) {
+        uint8_t *p = row + 4 * x;
+        if (p[3] != 255) {
+            p[3] = 255;
+        }
+        if (last && load_pixel(p) != load_pixel(last + 4 * x)) {
+            if (x < *left) {
+                *left = x;
+            }
+            if (x + 1 > *right) {
+                *right = x + 1;
+            }
+        }
     }
 }
 
@@ -218,5 +347,239 @@ static inline bool same_rgb(const uint8_t *src, const uint8_t *last, unsigned wi
         }
     }
     return true;
+}
+
+/* Return first pixel index in [0, limit) where 32-bit pixels differ, or limit. */
+static inline unsigned find_first_diff_px(const uint8_t *a, const uint8_t *b,
+                                          unsigned limit)
+{
+    unsigned x = 0;
+#if !defined(SINAPIS_SCALAR) && defined(__AVX2__)
+    for (; x + 8 <= limit; x += 8) {
+        __m256i va = _mm256_loadu_si256((const __m256i *)(a + (size_t)4 * x));
+        __m256i vb = _mm256_loadu_si256((const __m256i *)(b + (size_t)4 * x));
+        uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb));
+        if (eq != 0xffffffffu) {
+            return x + (sinapis_ctz32(~eq) >> 2);
+        }
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+    for (; x + 4 <= limit; x += 4) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(a + (size_t)4 * x));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(b + (size_t)4 * x));
+        uint32_t eq = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi32(va, vb));
+        if (eq != 0xffffu) {
+            return x + (sinapis_ctz32((~eq) & 0xffffu) >> 2);
+        }
+    }
+#endif
+    while (x < limit && load_pixel(a + (size_t)4 * x) == load_pixel(b + (size_t)4 * x)) {
+        x++;
+    }
+    return x;
+}
+
+/* Return one past the last pixel index in [right, width) where 32-bit pixels differ,
+ * or right if all pixels in [right, width) match. */
+static inline unsigned find_last_diff_px(const uint8_t *a, const uint8_t *b,
+                                         unsigned right, unsigned width)
+{
+    unsigned x = width;
+#if !defined(SINAPIS_SCALAR) && defined(__AVX2__)
+    while (x >= right + 8) {
+        x -= 8;
+        __m256i va = _mm256_loadu_si256((const __m256i *)(a + (size_t)4 * x));
+        __m256i vb = _mm256_loadu_si256((const __m256i *)(b + (size_t)4 * x));
+        uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb));
+        if (eq != 0xffffffffu) {
+            return x + 8u - (sinapis_clz32(~eq) >> 2);
+        }
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+    while (x >= right + 4) {
+        x -= 4;
+        __m128i va = _mm_loadu_si128((const __m128i *)(a + (size_t)4 * x));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(b + (size_t)4 * x));
+        uint32_t diff = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi32(va, vb))) & 0xffffu;
+        if (diff) {
+            return x + ((31u - sinapis_clz32(diff)) >> 2) + 1u;
+        }
+    }
+#endif
+    while (x > right &&
+           load_pixel(a + (size_t)(x - 1) * 4) == load_pixel(b + (size_t)(x - 1) * 4)) {
+        x--;
+    }
+    return x;
+}
+
+/* Single-pass fused RGB diff + opaque alpha write + dirty column tracking.
+ * Precondition: `last` has opaque alpha (0xff in byte 3).
+ * Returns false if all RGB channels in the row match `last` (dst untouched).
+ * Returns true if any RGB channel differs, having written the full opaque row
+ * to `dst` (skipping prefix copy when `dst_matches_last` is true) and expanded
+ * [*left_io, *right_io) to cover all differing columns in this row. */
+static inline bool opaque_diff_row(uint8_t *dst, const uint8_t *src,
+                                   const uint8_t *last, unsigned width,
+                                   bool dst_matches_last,
+                                   unsigned *left_io, unsigned *right_io)
+{
+    unsigned x = 0;
+    unsigned first_diff = width;
+
+#if !defined(SINAPIS_SCALAR) && defined(__AVX2__)
+    const __m256i alpha256 = _mm256_set1_epi32((int)0xff000000u);
+    for (; x + 8 <= width; x += 8) {
+        __m256i s = _mm256_loadu_si256((const __m256i *)(src + (size_t)4 * x));
+        __m256i so = _mm256_or_si256(s, alpha256);
+        __m256i l = _mm256_loadu_si256((const __m256i *)(last + (size_t)4 * x));
+        uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi32(so, l));
+        if (eq != 0xffffffffu) {
+            first_diff = x + (sinapis_ctz32(~eq) >> 2);
+            break;
+        }
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+    const __m128i alpha128 = _mm_set1_epi32((int)0xff000000u);
+    for (; x + 4 <= width; x += 4) {
+        __m128i s = _mm_loadu_si128((const __m128i *)(src + (size_t)4 * x));
+        __m128i so = _mm_or_si128(s, alpha128);
+        __m128i l = _mm_loadu_si128((const __m128i *)(last + (size_t)4 * x));
+        uint32_t eq = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi32(so, l));
+        if (eq != 0xffffu) {
+            first_diff = x + (sinapis_ctz32((~eq) & 0xffffu) >> 2);
+            break;
+        }
+    }
+#endif
+    if (first_diff == width) {
+        for (; x < width; x++) {
+            uint32_t so = load_pixel(src + (size_t)4 * x) | 0xff000000u;
+            if (so != load_pixel(last + (size_t)4 * x)) {
+                first_diff = x;
+                break;
+            }
+        }
+        if (first_diff == width) {
+            return false;
+        }
+    }
+
+    if (first_diff < *left_io) {
+        *left_io = first_diff;
+    }
+    if (first_diff + 1 > *right_io) {
+        *right_io = first_diff + 1;
+    }
+
+    if (x > 0 && !dst_matches_last) {
+        memcpy(dst, last, (size_t)4 * x);
+    }
+
+    unsigned cur_right = *right_io;
+    if (cur_right >= width) {
+        opaque_row(dst + (size_t)4 * x, src + (size_t)4 * x, width - x);
+        return true;
+    }
+
+    if (cur_right > x) {
+        opaque_row(dst + (size_t)4 * x, src + (size_t)4 * x, cur_right - x);
+        x = cur_right;
+    }
+
+    unsigned last_diff_end = cur_right;
+#if !defined(SINAPIS_SCALAR) && defined(__AVX2__)
+    unsigned last_vec_x = 0;
+    uint32_t last_vec_mask = 0;
+    for (; x + 8 <= width; x += 8) {
+        __m256i s = _mm256_loadu_si256((const __m256i *)(src + (size_t)4 * x));
+        __m256i so = _mm256_or_si256(s, alpha256);
+        _mm256_storeu_si256((__m256i *)(dst + (size_t)4 * x), so);
+        __m256i l = _mm256_loadu_si256((const __m256i *)(last + (size_t)4 * x));
+        uint32_t diff = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi32(so, l));
+        if (diff) {
+            last_vec_x = x;
+            last_vec_mask = diff;
+        }
+    }
+    if (last_vec_mask) {
+        last_diff_end = last_vec_x + 8u - (sinapis_clz32(last_vec_mask) >> 2);
+    }
+#elif !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+    unsigned last_vec_x = 0;
+    uint32_t last_vec_mask = 0;
+    for (; x + 4 <= width; x += 4) {
+        __m128i s = _mm_loadu_si128((const __m128i *)(src + (size_t)4 * x));
+        __m128i so = _mm_or_si128(s, alpha128);
+        _mm_storeu_si128((__m128i *)(dst + (size_t)4 * x), so);
+        __m128i l = _mm_loadu_si128((const __m128i *)(last + (size_t)4 * x));
+        uint32_t diff = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi32(so, l))) & 0xffffu;
+        if (diff) {
+            last_vec_x = x;
+            last_vec_mask = diff;
+        }
+    }
+    if (last_vec_mask) {
+        last_diff_end = last_vec_x + ((31u - sinapis_clz32(last_vec_mask)) >> 2) + 1u;
+    }
+#endif
+    for (; x < width; x++) {
+        uint32_t so = load_pixel(src + (size_t)4 * x) | 0xff000000u;
+        memcpy(dst + (size_t)4 * x, &so, 4);
+        if (so != load_pixel(last + (size_t)4 * x)) {
+            last_diff_end = x + 1;
+        }
+    }
+    if (last_diff_end > *right_io) {
+        *right_io = last_diff_end;
+    }
+    return true;
+}
+
+/* Materialize a fallback row. A stale slot needs a write even for unchanged
+ * pixels: filter into it directly. Only use scratch when a static row can
+ * avoid that write. A change invalidates all other slots for this row. */
+static inline bool sinapis_convert_row(uint8_t *dst, const uint8_t *src,
+                                       const uint8_t *last, size_t stride,
+                                       unsigned width, unsigned ny, unsigned scale,
+                                       uint8_t *scratch, uint8_t bit, uint8_t *slots,
+                                       unsigned *left, unsigned *right)
+{
+    bool matches = (*slots & bit) != 0;
+    bool changed = true;
+    if (scale == 1) {
+        if (!last) {
+            opaque_row(dst, src, width);
+        } else {
+            changed = opaque_diff_row(dst, src, last, width, matches, left, right);
+            if (!changed && !matches) {
+                memcpy(dst, last, (size_t)width * 4);
+            }
+        }
+    } else {
+        uint8_t *filtered = matches ? scratch : dst;
+        unsigned n = (width + scale - 1) / scale;
+        box_row(filtered, src, stride, width, ny, scale);
+        if (last) {
+            unsigned first = find_first_diff_px(filtered, last, n);
+            changed = first != n;
+            if (changed) {
+                if (matches) {
+                    memcpy(dst, filtered, (size_t)n * 4);
+                }
+                if (first < *left) {
+                    *left = first;
+                }
+                if (first + 1 > *right) {
+                    *right = first + 1;
+                }
+                if (*right < n) {
+                    *right = find_last_diff_px(filtered, last, *right, n);
+                }
+            }
+        }
+    }
+    *slots = changed ? bit : (*slots | bit);
+    return changed;
 }
 #endif

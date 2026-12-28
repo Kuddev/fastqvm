@@ -3517,6 +3517,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
         return -1;
     }
 
+    /*
+     * For RAM, tlb_set_page_full already computed the ram_addr_t bias.
+     * ROMD also supplies a host pointer, but its offset is region-relative.
+     */
+    if (likely(memory_region_is_ram(full->section->mr))) {
+        return full->xlat_offset + addr;
+    }
     return qemu_ram_addr_from_host_nofail(p);
 }
 

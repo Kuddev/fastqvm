@@ -36,9 +36,7 @@ static inline void sinapis_d3d11_close_slot(SinapisD3D11Slot *s)
 }
 #endif
 
-typedef struct SinapisUploadRect {
-    uint32_t left, top, right, bottom;
-} SinapisUploadRect;
+#include "sinapis-damage.h"
 
 typedef struct SinapisD3D11 {
     _Atomic gint refcount;
@@ -48,11 +46,12 @@ typedef struct SinapisD3D11 {
     char *digest;
     uint32_t conflicts, texture_count;
     uint32_t width, height;
-    SinapisUploadRect pending[SINAPIS_FRAME_SLOTS];
+    SinapisDamage pending[SINAPIS_FRAME_SLOTS];
     uint64_t keys[SINAPIS_FRAME_SLOTS];
     _Atomic int64_t init_device_ns;
     _Atomic int64_t create_tex_ns;
     bool damage_primed;
+    bool packed_bgra;
 #ifdef _WIN32
     bool sync_init;
     bool no_flush;
@@ -70,15 +69,23 @@ typedef struct SinapisD3D11 {
 static inline void sinapis_d3d11_damage(SinapisD3D11 *d, uint32_t left, uint32_t top,
                                         uint32_t right, uint32_t bottom)
 {
-    if (!d || left >= right || top >= bottom) {
+    if (!d || left >= right || top >= bottom || right > d->width || bottom > d->height) {
         return;
     }
+    SinapisUploadRect r = { left, top, right, bottom };
     for (unsigned i = 0; i < SINAPIS_FRAME_SLOTS; i++) {
-        SinapisUploadRect *p = &d->pending[i];
-        p->left = p->bottom ? MIN(p->left, left) : left;
-        p->top = p->bottom ? MIN(p->top, top) : top;
-        p->right = MAX(p->right, right);
-        p->bottom = MAX(p->bottom, bottom);
+        sinapis_damage_insert(&d->pending[i], r, d->height);
+    }
+}
+
+static inline void sinapis_d3d11_damage_bands(SinapisD3D11 *d,
+                                              const SinapisDamage *damage)
+{
+    for (unsigned i = 0; i < SINAPIS_FRAME_SLOTS; ++i) {
+        for (unsigned b = 0; b < SINAPIS_DAMAGE_BANDS; ++b) {
+            d->pending[i].bands[b] = sinapis_union_rect(d->pending[i].bands[b],
+                                                        damage->bands[b]);
+        }
     }
 }
 
@@ -87,7 +94,8 @@ static inline void sinapis_d3d11_invalidate(SinapisD3D11 *d, unsigned i)
     if (!d || i >= SINAPIS_FRAME_SLOTS) {
         return;
     }
-    d->pending[i] = (SinapisUploadRect){ 0, 0, d->width, d->height };
+    SinapisUploadRect full = { 0, 0, d->width, d->height };
+    sinapis_damage_insert(&d->pending[i], full, d->height);
 }
 
 static inline void sinapis_d3d11_invalidate_all(SinapisD3D11 *d)
@@ -96,7 +104,7 @@ static inline void sinapis_d3d11_invalidate_all(SinapisD3D11 *d)
         return;
     }
     for (unsigned i = 0; i < SINAPIS_FRAME_SLOTS; i++) {
-        d->pending[i] = (SinapisUploadRect){ 0, 0, d->width, d->height };
+        sinapis_d3d11_invalidate(d, i);
     }
 }
 
@@ -106,9 +114,10 @@ static inline const uint8_t *sinapis_d3d11_source(SinapisUploadRect r,
     return pixels + (size_t)r.top * stride + (size_t)4 * r.left;
 }
 
-static inline char *sinapis_d3d11_name(const char *digest, unsigned slot)
+static inline char *sinapis_d3d11_name(const SinapisD3D11 *d, unsigned slot)
 {
-    return g_strdup_printf("Local\\Sinapis.F7.%s.%u", digest, slot);
+    return g_strdup_printf("Local\\%s.F7.%s.%u",
+                           d->packed_bgra ? "ReimV" : "Sinapis", d->digest, slot);
 }
 
 static inline SinapisD3D11 *sinapis_d3d11_ref(SinapisD3D11 *d)
@@ -256,7 +265,7 @@ static inline void sinapis_d3d11_create_slot(SinapisD3D11 *d, unsigned i,
         tex->lpVtbl->QueryInterface(tex, &resource1_iid, (void **)&resource) != S_OK) {
         return;
     }
-    g_autofree char *name = sinapis_d3d11_name(d->digest, i);
+    g_autofree char *name = sinapis_d3d11_name(d, i);
     g_autofree gunichar2 *wide = g_utf8_to_utf16(name, -1, NULL, NULL, NULL);
     if (!wide) {
         resource->lpVtbl->Release(resource);
@@ -470,12 +479,18 @@ static inline bool sinapis_d3d11_upload(SinapisD3D11 *d, unsigned i, uint64_t se
         sinapis_d3d11_invalidate_all(d);
         d->damage_primed = true;
     }
-    SinapisUploadRect r = d->pending[i];
+    SinapisUploadRect boxes[SINAPIS_DAMAGE_BANDS];
+    unsigned count = sinapis_damage_plan(&d->pending[i], d->width, boxes);
     if (!d->slots[i].handle || !d->slots[i].mutex || !d->slots[i].texture ||
-        d->slots[i].disabled ||
-        r.left >= r.right || r.right > d->width ||
-        r.top >= r.bottom || r.bottom > d->height) {
+        d->slots[i].disabled || !count) {
         return false;
+    }
+    for (unsigned j = 0; j < count; ++j) {
+        SinapisUploadRect r = boxes[j];
+        if (r.left >= r.right || r.right > d->width ||
+            r.top >= r.bottom || r.bottom > d->height) {
+            return false;
+        }
     }
     IDXGIKeyedMutex *mutex = d->slots[i].mutex;
     HRESULT hr = mutex->lpVtbl->AcquireSync(mutex, d->keys[i], 0);
@@ -493,10 +508,13 @@ static inline bool sinapis_d3d11_upload(SinapisD3D11 *d, unsigned i, uint64_t se
     }
     ID3D11DeviceContext *ctx = d->context;
     ID3D11Resource *dst = (ID3D11Resource *)d->slots[i].texture;
-    const D3D11_BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
-    bool full = !r.left && !r.top && r.right == d->width && r.bottom == d->height;
-    ctx->lpVtbl->UpdateSubresource(ctx, dst, 0, full ? NULL : &box,
-                                  sinapis_d3d11_source(r, pixels, stride), stride, 0);
+    for (unsigned j = 0; j < count; ++j) {
+        SinapisUploadRect r = boxes[j];
+        const D3D11_BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
+        bool full = !r.left && !r.top && r.right == d->width && r.bottom == d->height;
+        ctx->lpVtbl->UpdateSubresource(ctx, dst, 0, full ? NULL : &box,
+                                      sinapis_d3d11_source(r, pixels, stride), stride, 0);
+    }
     if (!d->no_flush) {
         ctx->lpVtbl->Flush(ctx);
     }
@@ -509,7 +527,7 @@ static inline bool sinapis_d3d11_upload(SinapisD3D11 *d, unsigned i, uint64_t se
         return false;
     }
     d->keys[i] = release_key;
-    d->pending[i] = (SinapisUploadRect){0};
+    d->pending[i] = (SinapisDamage){0};
     return true;
 }
 #endif

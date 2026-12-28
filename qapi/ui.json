@@ -1729,11 +1729,12 @@
 #
 # @width: Width in physical pixels.
 # @height: Height in physical pixels.
+# @packed-bgra: Also accepts F7 v2 tightly packed BGRA for unscaled output.
 #
 # Since: 10.2
 ##
 { 'struct': 'SinapisDisplayInfo',
-  'data': { 'width': 'uint32', 'height': 'uint32' } }
+  'data': { 'width': 'uint32', 'height': 'uint32', 'packed-bgra': 'bool' } }
 
 ##
 # @x-sinapis-display-info:
@@ -1750,7 +1751,7 @@
 ##
 # @x-sinapis-display-bind:
 #
-# Bind a daemon-owned, initialized sinapis_frames v1 file. A mode change
+# Bind a daemon-owned, initialized sinapis_frames v1 or packed v2 file. A mode change
 # detaches it; the daemon then creates a new mapping. No pixels cross QMP.
 #
 # @display: Source index.

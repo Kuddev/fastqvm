@@ -13,34 +13,6 @@
 #include "exec/translation-block.h"
 #include "accel/tcg/tb-cpu-state.h"
 
-/* The prologue and code grow from the buffer base. A descriptor is
- * always beyond both, so no valid reference aliases either sentinel. */
-static inline TBLink tb_link_ref(const TranslationBlock *tb)
-{
-#ifdef SINAPIS_X64_COMPACT_TB
-    uintptr_t offset = (uintptr_t)tb - tcg_tb_base;
-    assert(offset > TB_JMP_TAG_MASK && offset <= UINT32_MAX &&
-           !(offset & TB_JMP_TAG_MASK));
-    return offset;
-#else
-    assert(!((uintptr_t)tb & TB_JMP_TAG_MASK));
-    return (uintptr_t)tb;
-#endif
-}
-
-static inline TranslationBlock *tb_link_ptr(TBLink ref, int *index)
-{
-    if (index) {
-        *index = ref & TB_JMP_TAG_MASK;
-    }
-    ref &= ~(TBLink)TB_JMP_TAG_MASK;
-#ifdef SINAPIS_X64_COMPACT_TB
-    return ref ? (TranslationBlock *)(tcg_tb_base + ref) : NULL;
-#else
-    return (TranslationBlock *)ref;
-#endif
-}
-
 extern int64_t max_delay;
 extern int64_t max_advance;
 

@@ -10,6 +10,7 @@
 #include "host/cpuinfo.h"
 
 #define have_bmi1         (cpuinfo & CPUINFO_BMI1)
+#define have_bmi2         (cpuinfo & CPUINFO_BMI2)
 #define have_popcnt       (cpuinfo & CPUINFO_POPCNT)
 #define have_avx1         (cpuinfo & CPUINFO_AVX1)
 #define have_avx2         (cpuinfo & CPUINFO_AVX2)
@@ -101,6 +102,14 @@ static inline bool
 tcg_target_extract_valid(TCGType type, unsigned ofs, unsigned len)
 {
     if (type == TCG_TYPE_I64 && ofs + len == 32) {
+        return true;
+    }
+    /* Keep a shifted field together for RORX + AND/MOVZX. Leave fields
+     * ending at a byte or word boundary to MOVZX + SHR. */
+    if (TCG_TARGET_REG_BITS == 64 && have_bmi2 && ofs > 1 &&
+        (len <= 8 || len == 16 || len == 32) &&
+        ofs + len != 8 && ofs + len != 16 &&
+        ofs + len < (type == TCG_TYPE_I32 ? 32 : 64)) {
         return true;
     }
     switch (ofs) {

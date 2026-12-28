@@ -30,7 +30,7 @@ struct tb_tc {
 #if defined(HOST_X86_64) && !defined(CONFIG_TCG_INTERPRETER) && \
     UINTPTR_MAX == UINT64_MAX && !defined(SINAPIS_LEGACY_TB)
 #define SINAPIS_X64_COMPACT_TB 1
-/* All TB links refer to the RW view of one <= 2 GiB buffer. The low bits
+/* All TB links refer to the same arena or inline RW buffer. The low bits
  * (TB_JMP_TAG_MASK) retain the list index or invalidation tag. Offsets
  * 0..TB_JMP_TAG_MASK are sentinels. */
 typedef uint32_t TBLink;
@@ -205,6 +205,34 @@ QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, jmp_dest) != 128);
 QEMU_BUILD_BUG_ON(TCG_TB_STRIDE != 192);
 QEMU_BUILD_BUG_ON(TCG_TB_STRIDE % 64 != 0);
 #endif
+
+/* The arena skips its first slot; inline descriptors follow the prologue.
+ * Thus no valid descriptor offset aliases a tagged null reference. */
+static inline TBLink tb_link_ref(const TranslationBlock *tb)
+{
+#ifdef SINAPIS_X64_COMPACT_TB
+    uintptr_t offset = (uintptr_t)tb - tcg_tb_base;
+    assert(offset > TB_JMP_TAG_MASK && offset <= UINT32_MAX &&
+           !(offset & TB_JMP_TAG_MASK));
+    return offset;
+#else
+    assert(!((uintptr_t)tb & TB_JMP_TAG_MASK));
+    return (uintptr_t)tb;
+#endif
+}
+
+static inline TranslationBlock *tb_link_ptr(TBLink ref, int *index)
+{
+    if (index) {
+        *index = ref & TB_JMP_TAG_MASK;
+    }
+    ref &= ~(TBLink)TB_JMP_TAG_MASK;
+#ifdef SINAPIS_X64_COMPACT_TB
+    return ref ? (TranslationBlock *)(tcg_tb_base + ref) : NULL;
+#else
+    return (TranslationBlock *)ref;
+#endif
+}
 
 /* Hide the qatomic_read to make code a little easier on the eyes */
 static inline uint32_t tb_cflags(const TranslationBlock *tb)

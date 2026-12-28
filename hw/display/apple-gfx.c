@@ -68,7 +68,7 @@ typedef struct AppleGFXRenderJob {
     uint8_t *pixels;
     uint8_t *owned;
     size_t stride;
-    /* The frame was encoded and its pixels read */
+    /* The frame was encoded and any required readback succeeded. */
     bool encoded;
     bool stale_gen;
     SinapisFrameWrite *write;
@@ -304,6 +304,15 @@ static bool apple_gfx_readback_and_convert(AppleGFXDisplay *d,
             *stale_out = true;
         }
         return false;
+    }
+    /*
+     * A forced gfx_update can reach here without a native slot. In RVG
+     * window mode the library draws its own image and console_watched is
+     * always false. With neither consumer, finish the job without reading
+     * pixels. A later bind requests its own frame, not this job's pixels.
+     */
+    if (!write && d->state->window) {
+        return true;
     }
     size_t total_bytes = 0;
     if (!apple_gfx_dims_valid(width, height) ||
@@ -2229,7 +2238,7 @@ static bool apple_gfx_parse_resolution(const char *str, uint16_t *width,
 bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                               RvgDeviceConfig *config, Error **errp)
 {
-    static const char display_name[] = "Sinapis Display";
+    static const char display_name[] = "ReimV Display";
 #ifdef _WIN32
     g_autofree SinapisMemorySection *sections = NULL;
 #endif
@@ -2338,7 +2347,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         ram_addr_t offset;
         RAMBlock *block = qemu_ram_block_from_host(range->host_address, false, &offset);
         if (!block || !(sections[index].handle = sinapis_memory_section(block->mr))) {
-            error_setg(errp, "Sinapis GPU requires section-backed guest RAM");
+            error_setg(errp, "ReimV GPU requires section-backed guest RAM");
             goto fail;
         }
         sections[index].offset = offset;

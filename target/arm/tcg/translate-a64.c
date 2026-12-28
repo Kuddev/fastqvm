@@ -1937,6 +1937,8 @@ static bool a64_can_defer_nzcv(uint32_t insn)
            (insn & 0x7fe00000) == 0x1b000000 || /* MADD/MSUB */
            (insn & 0x3fe00800) == 0x1a800000 || /* CSEL family */
            (insn & 0x3fe00410) == 0x3a400000 || /* CCMP/CCMN */
+           (insn & 0xfc000000) == 0x14000000 || /* B (not BL) */
+           (insn & 0x7c000000) == 0x34000000 || /* CBZ/CBNZ/TBZ/TBNZ */
            (insn & 0xff000000) == 0x54000000;   /* B.cond / BC.cond */
 }
 
@@ -1961,18 +1963,34 @@ static bool a64_compare_operands(DisasContext *s, DisasCompare64 *c, int cc)
         c->lhs = c->rhs = tcg_constant_i64(0);
         return true;
     }
-    if (f->kind == A64_NZCV_SUB && (cc < 4 || cc >= 8)) {
+    if (cc < 4 || cc >= 8) {
         static const TCGCond sub_cond[14] = {
             TCG_COND_EQ, TCG_COND_NE, TCG_COND_GEU, TCG_COND_LTU,
             0, 0, 0, 0, /* MI/PL need the difference, VS/VC need V. */
             TCG_COND_GTU, TCG_COND_LEU, TCG_COND_GE, TCG_COND_LT,
             TCG_COND_GT, TCG_COND_LE,
         };
+        TCGv_i64 rhs = NULL;
 
-        c->cond = sub_cond[cc];
-        c->lhs = f->lhs;
-        c->rhs = f->rhs;
-        return true;
+        if (f->kind == A64_NZCV_SUB) {
+            rhs = f->rhs;
+        } else if (a64_ir_opt && f->kind == A64_NZCV_ADD &&
+                   (cc >= 2 || !f->res)) {
+            TCGTemp *imm = tcgv_i64_temp(f->rhs);
+
+            /* CMN #k is CMP #-k at either width for positive signed k.
+             * Zero differs in C; keep testing an existing sum for EQ/NE. */
+            if (imm->kind == TEMP_CONST && imm->val > 0 &&
+                imm->val <= INT32_MAX) {
+                rhs = tcg_constant_i64(-imm->val);
+            }
+        }
+        if (rhs) {
+            c->cond = sub_cond[cc];
+            c->lhs = f->lhs;
+            c->rhs = rhs;
+            return true;
+        }
     }
     if (f->kind == A64_NZCV_LOGIC) {
         /* C = V = 0. HI is false, GE is PL and GT tests a positive result. */
@@ -2067,6 +2085,23 @@ static bool a64_test_w_mask(DisasCompare64 *c)
     }
     if (is_tst_cond(c->cond)) {
         c->rhs = tcg_constant_i64((uint32_t)rhs->val);
+        return true;
+    }
+    if (is_unsigned_cond(c->cond)) {
+        uint32_t bound = rhs->val;
+        bool below = c->cond == TCG_COND_LTU || c->cond == TCG_COND_LEU;
+
+        /* Normalize HI/LS against 2^k - 1 to HS/LO against 2^k.
+         * Wn < 2^k iff bits [31:k] are clear, regardless of Xn[63:32].
+         * A wrapped bound of zero fails the power-of-two check. */
+        if (c->cond == TCG_COND_GTU || c->cond == TCG_COND_LEU) {
+            bound++;
+        }
+        if (!is_power_of_2(bound)) {
+            return false;
+        }
+        c->cond = below ? TCG_COND_TSTEQ : TCG_COND_TSTNE;
+        c->rhs = tcg_constant_i64(-bound);
         return true;
     }
     if ((uint32_t)rhs->val != 0) {
@@ -2767,15 +2802,43 @@ static bool sinapis_side_exit_ok(DisasContext *s, int64_t diff)
            tcg_ctx->nb_ops < 1500;
 }
 
+/*
+ * CMP/TST; B.cond; <full flag writer>: test the operands directly and
+ * materialize NZCV only on the side exit. Avoid extending operand lifetimes
+ * for producers with a GPR result or a conditional-compare fallback.
+ * The RAM lookahead is only a profitability hint. If translation stops or
+ * the next instruction changes, the normal fall-through flush rules apply.
+ */
+static bool sinapis_defer_side_nzcv(DisasContext *s, int cc)
+{
+    DisasContextBase *db = &s->base;
+    A64NZCV *f = &s->nzcv;
+    uint32_t next;
+
+    if (!a64_ir_opt || f->res || f->failed ||
+        !((f->kind == A64_NZCV_SUB && (cc < 4 || cc >= 8)) ||
+          (f->kind == A64_NZCV_LOGIC && cc < 2)) ||
+        db->num_insns >= db->max_insns || !db->host_addr[0] ||
+        db->fake_insn || !translator_is_same_page(db, db->pc_next)) {
+        return false;
+    }
+    next = arm_ldl_code(cpu_env(tcg_ctx->cpu), db, db->pc_next, s->sctlr_b);
+    return (next & 0x3f800000) == 0x31000000 || /* ADDS/SUBS immediate */
+           (next & 0x3f000000) == 0x2b000000 || /* ADDS/SUBS register */
+           (next & 0x7f800000) == 0x72000000 || /* ANDS immediate */
+           (next & 0x7f000000) == 0x6a000000;   /* ANDS/BICS register */
+}
+
 /* Queue the taken side exit to be emitted after the TB's main exit. */
 static void sinapis_side_exit(DisasContext *s, DisasLabel l, int64_t diff)
 {
     int i = s->vphone_nside++;
 
-    tcg_debug_assert(s->nzcv.kind == A64_NZCV_NONE);
     s->vphone_side[i].l = l;
     s->vphone_side[i].pc_curr = s->pc_curr;
     s->vphone_side[i].diff = diff;
+    /* The producer's operands are TB temporaries or constants, not GPRs. */
+    s->vphone_side[i].nzcv = s->nzcv;
 }
 
 static void sinapis_gen_side_exits(DisasContext *s)
@@ -2783,6 +2846,8 @@ static void sinapis_gen_side_exits(DisasContext *s)
     for (int i = 0; i < s->vphone_nside; i++) {
         set_disas_label(s, s->vphone_side[i].l);
         s->pc_curr = s->vphone_side[i].pc_curr;
+        s->nzcv = s->vphone_side[i].nzcv;
+        a64_flush_nzcv(s);
         gen_goto_tb(s, 2 + i, s->vphone_side[i].diff);
     }
 }
@@ -2829,6 +2894,16 @@ static bool sinapis_follow_b(DisasContext *s, int64_t offset)
     return true;
 }
 #else
+static inline bool sinapis_follow_b(DisasContext *s, int64_t offset)
+{
+    return false;
+}
+
+static inline bool sinapis_defer_side_nzcv(DisasContext *s, int cc)
+{
+    return false;
+}
+
 static inline bool sinapis_side_exit_ok(DisasContext *s, int64_t diff)
 {
     return false;
@@ -2847,11 +2922,10 @@ static inline void sinapis_gen_side_exits(DisasContext *s)
 static bool trans_B(DisasContext *s, arg_i *a)
 {
     reset_btype(s);
-#if defined(__x86_64__) && defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
     if (sinapis_follow_b(s, a->imm)) {
         return true;
     }
-#endif
+    a64_flush_nzcv(s);
     gen_goto_tb(s, 0, a->imm);
     return true;
 }
@@ -2871,9 +2945,15 @@ static bool gen_test_branch(DisasContext *s, int rt, bool nz, uint64_t mask,
                             int64_t imm)
 {
     DisasLabel match;
-    TCGv_i64 reg = cpu_reg(s, rt);
+    TCGv_i64 reg;
 
     reset_btype(s);
+    /* Both edges coincide for +4; a test of ZR has a known outcome. */
+    if ((imm == 4 || rt == 31) && sinapis_follow_b(s, nz ? 4 : imm)) {
+        return true;
+    }
+    a64_flush_nzcv(s);
+    reg = cpu_reg(s, rt);
     match = gen_disas_label(s);
     if (mask == UINT64_MAX) {
         tcg_gen_brcondi_i64(nz ? TCG_COND_NE : TCG_COND_EQ, reg, 0,
@@ -2910,22 +2990,29 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         return false;
     }
     reset_btype(s);
+    if ((a->imm == 4 || a->cond >= 0x0e) && sinapis_follow_b(s, a->imm)) {
+        return true;
+    }
     if (a->cond < 0x0e) {
-        /* genuinely conditional branches */
+        /* Reserve the side exit before deciding where to write the flags. */
+        bool side = sinapis_side_exit_ok(s, a->imm);
+        bool defer = side && s->nzcv.kind != A64_NZCV_NONE &&
+                     sinapis_defer_side_nzcv(s, a->cond);
         DisasLabel match = gen_disas_label(s);
         DisasCompare64 c;
 
-        /* Both exits need NZCV. Reuse a single materialized flag instead
+        /* If both exits need NZCV, reuse a single materialized flag instead
          * of keeping the original operands live across writeback. */
-        if (s->nzcv.kind != A64_NZCV_NONE &&
+        if (!defer && s->nzcv.kind != A64_NZCV_NONE &&
             (s->nzcv.failed || (a64_ir_opt && a->cond < 6))) {
             a64_flush_nzcv(s);
         }
         if (a64_compare_operands(s, &c, a->cond)) {
             bool sf = s->nzcv.sf;
 
-            /* Both the fall-through and a queued side exit observe NZCV. */
-            a64_flush_nzcv(s);
+            if (!defer) {
+                a64_flush_nzcv(s);
+            }
             if (sf) {
                 tcg_gen_brcond_i64(c.cond, c.lhs, c.rhs, match.label);
             } else {
@@ -2935,7 +3022,7 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         } else {
             arm_gen_test_cc(a->cond, match.label);
         }
-        if (sinapis_side_exit_ok(s, a->imm)) {
+        if (side) {
             sinapis_side_exit(s, match, a->imm);
             return true;
         }

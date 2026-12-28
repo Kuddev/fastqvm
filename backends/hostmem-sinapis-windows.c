@@ -46,12 +46,12 @@ static bool allocate(HostMemoryBackend *backend, Error **errp)
     GetSystemInfo(&info);
     if (!backend->size || backend->size > SIZE_MAX ||
         backend->size % info.dwPageSize) {
-        error_setg(errp, "Sinapis guest RAM must be a nonzero multiple of %lu bytes",
+        error_setg(errp, "ReimV guest RAM must be a nonzero multiple of %lu bytes",
                    (unsigned long)info.dwPageSize);
         return false;
     }
     if (!backend->share || !backend->reserve || backend->guest_memfd) {
-        error_setg(errp, "Sinapis Windows RAM requires share=on,reserve=on,guest-memfd=off");
+        error_setg(errp, "ReimV Windows RAM requires share=on,reserve=on,guest-memfd=off");
         return false;
     }
     /* An unnamed, non-inheritable section. A GPU consumer must explicitly

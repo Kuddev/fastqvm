@@ -316,7 +316,7 @@ void sinapis_tcg_shadow_register(MemoryRegion *ram, unsigned ap_count)
     if (!cfg->observe) {
 #ifdef CONFIG_WIN32
         if (!sinapis_memory_section(ram)) {
-            warn_report("shadow: require a Sinapis RAM section");
+            warn_report("shadow: require a ReimV RAM section");
             return;
         }
         if (ram->align != SINAPIS_SHADOW_GUARD) {

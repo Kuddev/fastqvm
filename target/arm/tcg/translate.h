@@ -168,6 +168,7 @@ typedef struct DisasContext {
         DisasLabel l;
         target_ulong pc_curr;
         int64_t diff;
+        A64NZCV nzcv; /* Deferred producer on the taken edge, if any. */
     } vphone_side[TB_JMP_SIDE_SLOTS];
     bool pstate_ss;
     /* True if the insn just emitted was a load-exclusive instruction

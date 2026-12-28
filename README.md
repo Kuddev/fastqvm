@@ -60,18 +60,18 @@ ninja fastqvm qemu-img
 
 ### 1. AArch64 TCG & Translation Cache Optimizations
 
-- **5-Exit Long Translation Blocks & Compact 192 B Layout (`SINAPIS_TCG_LONG_TB=3`, set `=0` to disable):** Preserves Line-0 read-only hot fields (0–63 B) and 32-bit `TBLink`, extends 3 forward conditional branch side exits, and merges same-page forward `B` instructions by default—reducing `TranslationBlock` size by **40%** compared to upstream's non-compact 5-exit layout (320 B).
-- **Decoupled `tb_arena` & Flush-Time Decommit (`SINAPIS_TCG_TB_ARENA=1`, set `=0` to disable):** Moves `TranslationBlock` metadata out of the code generation buffer and integrates with `SINAPIS_TCG_FLUSH_POLICY` page decommit so Windows hosts reclaim memory promptly on cache flush.
+- **5-Exit Long Translation Blocks & Compact 192 B Layout (`REIMV_TCG_LONG_TB=3`, set `=0` to disable):** Preserves Line-0 read-only hot fields (0–63 B) and 32-bit `TBLink`, extends 3 forward conditional branch side exits, and merges same-page forward `B` instructions by default—reducing `TranslationBlock` size by **40%** compared to upstream's non-compact 5-exit layout (320 B).
+- **Decoupled `tb_arena` & Flush-Time Decommit (`REIMV_TCG_TB_ARENA=1`, set `=0` to disable):** Moves `TranslationBlock` metadata out of the code generation buffer and integrates with `REIMV_TCG_FLUSH_POLICY` page decommit so Windows hosts reclaim memory promptly on cache flush.
 - **ARM64 TCG / MMU / Vector / I/O Turbo Suite:** Detailed wave-by-wave engineering reports covering JIT hot paths, PTW/PWC, CPUTLB, NEON/SVE/SME, PAuth, GVEC, VirtIO, NVMe, and `qcow2` I/O are documented in [`docs/`](docs/).
 
-### 2. x64 Vector Narrowing (`SINAPIS_TCG_NEON`)
+### 2. x64 Vector Narrowing (`REIMV_TCG_NEON`)
 
-Setting `SINAPIS_TCG_NEON=narrow` before launch enables AVX2-accelerated narrowing on x64 hosts:
+Setting `REIMV_TCG_NEON=narrow` before launch enables AVX2-accelerated narrowing on x64 hosts:
 
 - Reuses the `pixels` load/store fast path and lowers AArch64 integer vector `16 -> 8` and `32 -> 16` narrowing operations into grouped shifts and packs.
 - Handles truncation, rounding, and signed/unsigned saturation while preserving cumulative `FPSR.QC` state.
 - `64 -> 32`, scalar, and floating-point conversions retain existing lowering paths.
-- To compare against baseline, set `SINAPIS_TCG_NEON=pixels` and restart the engine. Result equivalence is checked with `tcg-compare.py neon-narrow`; end-to-end application latency is measured separately with `SinapisBench`.
+- To compare against baseline, set `REIMV_TCG_NEON=pixels` and restart the engine. Result equivalence is checked with `tcg-compare.py neon-narrow`; end-to-end application latency is measured separately with `ReimVBench`.
 
 ### 3. Windows Multi-Threaded TCG Profiling (`FASTQVM_CPU_PROFILE`)
 
@@ -87,7 +87,7 @@ Set `FASTQVM_CPU_PROFILE=1` on a dedicated test host daemon before launching Fas
 
 - The companion launcher reads `capabilities` from the engine manifest.
 - `input_keyboard`: exposes the USB keyboard device for `vresearch101`. RTC runs in host UTC while the guest agent syncs timezone independently (guest-stored clock offsets may still produce time differences).
-- `virtio_sound`: exposes a VirtIO audio device backed by a single DirectSound output stream on Windows. Audio playback requires a matching guest HAL component; device enumeration alone does not guarantee sound output. In isolated tests, setting `FASTQVM_AUDIO_CHECK=1` logs buffer continuity metrics for `SinapisBench` reference audio (numeric metrics only; physical speaker output is not verified).
+- `virtio_sound`: exposes a VirtIO audio device backed by a single DirectSound output stream on Windows. Audio playback requires a matching guest HAL component; device enumeration alone does not guarantee sound output. In isolated tests, setting `FASTQVM_AUDIO_CHECK=1` logs buffer continuity metrics for `ReimVBench` reference audio (numeric metrics only; physical speaker output is not verified).
 
 ---
 

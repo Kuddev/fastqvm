@@ -57,6 +57,7 @@ typedef struct BDRVRawState {
     int type;
     char drive_path[16]; /* format: "d:\" */
     QEMUWin32AIOState *aio;
+    bool local_file;
 } BDRVRawState;
 
 typedef struct BDRVRawReopenState {
@@ -429,8 +430,12 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
         win32_aio_attach_aio_context(s->aio, bdrv_get_aio_context(bs));
     }
 
+    /* Remote buffered writes need not be visible to an extent query. */
+    s->local_file = s->drive_path[0] &&
+                    GetDriveTypeA(s->drive_path) == DRIVE_FIXED;
     /* When extending regular files, we get zeros from the OS */
     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
+    bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP | BDRV_REQ_NO_FALLBACK;
 
     ret = 0;
 fail:
@@ -473,6 +478,179 @@ static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
 {
     BDRVRawState *s = bs->opaque;
     return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
+}
+
+/* Both sparse controls run on a worker. Suppress completion-port delivery
+ * even on aio=native: the worker, not win32_aio, owns the OVERLAPPED and
+ * drains it before any request storage can go away. */
+static DWORD raw_win32_fsctl(HANDLE file, DWORD code, void *in, DWORD insize,
+                             void *out, DWORD outsize, DWORD *done)
+{
+    OVERLAPPED ov = { 0 };
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    DWORD result = ERROR_SUCCESS;
+
+    *done = 0;
+    if (!event) {
+        return ERROR_NOT_SUPPORTED;
+    }
+    /* The low bit prevents IOCP delivery for native AIO. On synchronous
+     * handles DeviceIoControl completes inline and sets the byte count. */
+    ov.hEvent = (HANDLE)((uintptr_t)event | 1);
+    if (!DeviceIoControl(file, code, in, insize, out, outsize, done, &ov)) {
+        result = GetLastError();
+        if (result == ERROR_IO_PENDING) {
+            result = GetOverlappedResult(file, &ov, done, TRUE) ?
+                     ERROR_SUCCESS : GetLastError();
+        }
+    }
+    CloseHandle(event);
+    return result;
+}
+
+typedef struct RawWin32Extent {
+    HANDLE file;
+    FILE_ALLOCATED_RANGE_BUFFER query, first;
+} RawWin32Extent;
+
+static int raw_win32_extent_worker(void *opaque)
+{
+    RawWin32Extent *req = opaque;
+    DWORD done;
+    DWORD err = raw_win32_fsctl(req->file, FSCTL_QUERY_ALLOCATED_RANGES,
+                                &req->query, sizeof(req->query),
+                                &req->first, sizeof(req->first), &done);
+
+    if (err == ERROR_SUCCESS && !done) {
+        return 0; /* The entire query is a hole. */
+    }
+    if ((err == ERROR_SUCCESS || err == ERROR_MORE_DATA) &&
+        done == sizeof(req->first)) {
+        return 1;
+    }
+    return -ENOTSUP;
+}
+
+/* Skip holes while converting an image instead of reading its full virtual
+ * capacity. Report DATA for unsupported volumes or ambiguous replies. */
+static int coroutine_fn raw_co_block_status(BlockDriverState *bs, unsigned mode,
+                                            int64_t offset, int64_t bytes,
+                                            int64_t *pnum, int64_t *map,
+                                            BlockDriverState **file)
+{
+    BDRVRawState *s = bs->opaque;
+    RawWin32Extent req = { .file = s->hfile };
+    int64_t start, length, end;
+    int result;
+    const int data = BDRV_BLOCK_DATA | BDRV_BLOCK_OFFSET_VALID;
+    const int zero = BDRV_BLOCK_ZERO | BDRV_BLOCK_OFFSET_VALID;
+
+    *map = offset;
+    *file = bs;
+    *pnum = bytes;
+    if (!(mode & BDRV_WANT_ZERO) || s->type != FTYPE_FILE ||
+        !s->local_file || offset < 0 ||
+        bytes <= 0 || bytes > INT64_MAX - offset) {
+        return data;
+    }
+    req.query.FileOffset.QuadPart = offset;
+    req.query.Length.QuadPart = bytes;
+    result = thread_pool_submit_co(raw_win32_extent_worker, &req);
+    if (result <= 0) {
+        return result == 0 ? zero : data;
+    }
+    /* The filesystem may round the query out to allocation boundaries.
+     * Never extend a hole into data or report a zero-length segment. */
+    start = req.first.FileOffset.QuadPart;
+    length = req.first.Length.QuadPart;
+    if (start < 0 || start >= offset + bytes || length <= 0 ||
+        length > INT64_MAX - start || start + length <= offset) {
+        return data;
+    }
+    if (start > offset) {
+        int64_t gap = QEMU_ALIGN_DOWN(start - offset, bs->bl.request_alignment);
+        if (gap > 0) {
+            *pnum = gap;
+            return zero;
+        }
+    }
+    end = MIN(offset + bytes, start + length);
+    *pnum = ROUND_UP(end - offset, bs->bl.request_alignment);
+    return data;
+}
+
+typedef struct RawWin32ZeroRange {
+    HANDLE file;
+    FILE_ZERO_DATA_INFORMATION range;
+} RawWin32ZeroRange;
+
+/* FSCTL_SET_ZERO_DATA zeros the exact byte range. On sparse files NTFS can
+ * also release its interior allocation units. Never round into adjacent data,
+ * change a file's sparse policy, or use it to emulate extending a file. */
+static int raw_win32_zero_worker(void *opaque)
+{
+    RawWin32ZeroRange *req = opaque;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD done, err;
+    ULARGE_INTEGER size;
+
+    if (!GetFileInformationByHandle(req->file, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE)) {
+        return -ENOTSUP;
+    }
+    size.HighPart = info.nFileSizeHigh;
+    size.LowPart = info.nFileSizeLow;
+    if ((uint64_t)req->range.BeyondFinalZero.QuadPart > size.QuadPart) {
+        return -ENOTSUP;
+    }
+    err = raw_win32_fsctl(req->file, FSCTL_SET_ZERO_DATA, &req->range,
+                          sizeof(req->range), NULL, 0, &done);
+    switch (err) {
+    case ERROR_SUCCESS:
+        return 0;
+    case ERROR_INVALID_FUNCTION:
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_NOT_SUPPORTED:
+    case ERROR_ACCESS_DENIED:
+        return -ENOTSUP;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+        return -ENOSPC;
+    default:
+        return -EIO;
+    }
+}
+
+static int coroutine_fn raw_co_pdiscard(BlockDriverState *bs,
+                                        int64_t offset, int64_t bytes)
+{
+    BDRVRawState *s = bs->opaque;
+    RawWin32ZeroRange req;
+
+    if (s->type != FTYPE_FILE) {
+        return -ENOTSUP;
+    }
+    if (offset < 0 || bytes < 0 || bytes > INT64_MAX - offset) {
+        return -EINVAL;
+    }
+    if (!bytes) {
+        return 0;
+    }
+    req.file = s->hfile;
+    req.range.FileOffset.QuadPart = offset;
+    req.range.BeyondFinalZero.QuadPart = offset + bytes;
+    return thread_pool_submit_co(raw_win32_zero_worker, &req);
+}
+
+static int coroutine_fn raw_co_pwrite_zeroes(BlockDriverState *bs,
+                                             int64_t offset, int64_t bytes,
+                                             BdrvRequestFlags flags)
+{
+    /* Ordinary writes must not silently deallocate preallocated blocks. */
+    if (!(flags & BDRV_REQ_MAY_UNMAP)) {
+        return -ENOTSUP;
+    }
+    return raw_co_pdiscard(bs, offset, bytes);
 }
 
 static void raw_close(BlockDriverState *bs)
@@ -760,6 +938,9 @@ BlockDriver bdrv_file = {
     .bdrv_aio_pwritev   = raw_aio_pwritev,
     .bdrv_aio_flush     = raw_aio_flush,
 
+    .bdrv_co_block_status = raw_co_block_status,
+    .bdrv_co_pdiscard    = raw_co_pdiscard,
+    .bdrv_co_pwrite_zeroes = raw_co_pwrite_zeroes,
     .bdrv_co_truncate   = raw_co_truncate,
     .bdrv_co_getlength  = raw_co_getlength,
     .bdrv_co_get_allocated_file_size

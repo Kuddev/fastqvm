@@ -231,20 +231,32 @@ TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s,
     TranslationBlock *tb;
 
     if (likely(qatomic_read(&entry->addr_code) == (s->pc & TARGET_PAGE_MASK))) {
-        CPUTLBEntryFull *full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+        CPUTLBEntryFull *full;
+        uintptr_t host = entry->addend + s->pc;
+
+        /* The primary already matched PC and all immutable keys. A bare
+         * fetch tag and the exact host address validate the mapping just
+         * as for the inline IBC. Only single-page TBs have vphone_host;
+         * recheck the live cflags before renewing the generations. */
+        if (stale && stale->vphone_host && stale->vphone_host == host &&
+            tb_cflags(stale) == s->cflags) {
+            tb_jmp_cache_renew(jc, h);
+            return stale;
+        }
 
 #ifdef VPHONE_IBC_HAS_VICTIM
         /* A victim carries no generation. The fetch translation and live
          * keys must agree, just as for the inline IBC. Leave both ways
          * in place so alternating targets do not rewrite the line. */
         tb = qatomic_read(&jc->array[h].victim);
-        if (tb && tb->vphone_host && tb->vphone_host == entry->addend + s->pc &&
+        if (tb && tb->vphone_host && tb->vphone_host == host &&
             tb_matches(tb, s) && vphone_victim_enabled()) {
             return tb;
         }
 #endif
         /* tlb_set_page_full stores a RAM offset only for RAM. ROMD can
          * also have a plain fetch tag, but its offset is region-relative. */
+        full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
         if (likely(full->lg_page_size >= TARGET_PAGE_BITS &&
                    memory_region_is_ram(full->section->mr))) {
             phys_pc = full->xlat_offset + s->pc;

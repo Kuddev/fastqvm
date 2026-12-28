@@ -5623,12 +5623,12 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
                 i_preferred_regs = output_pref(op, arg_ct->alias_index);
 
                 /*
-                 * If the input is readonly, then it cannot also be an
-                 * output and aliased to itself.  If the input is not
-                 * dead after the instruction, we must allocate a new
-                 * register and move it.
+                 * A fixed register cannot become an output, but a dying
+                 * TEMP_CONST can lend its register: release_dead_inputs
+                 * restores TEMP_VAL_CONST before the output takes it.
+                 * Live inputs still need a separate copy.
                  */
-                if (temp_readonly(ts) || !IS_DEAD_ARG(i)
+                if (ts->kind == TEMP_FIXED || !IS_DEAD_ARG(i)
                     || args_ct[arg_ct->alias_index].newreg) {
                     allocate_new_reg = true;
                 } else if (ts->val_type == TEMP_VAL_REG) {

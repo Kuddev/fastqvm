@@ -182,7 +182,6 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
 #define SOFTMMU_RESERVE_REGS \
     ((1 << TCG_REG_L0) | (1 << TCG_REG_L1))
 
-#define have_bmi2       (cpuinfo & CPUINFO_BMI2)
 #define have_lzcnt      (cpuinfo & CPUINFO_LZCNT)
 
 /* Set once before starting any translation threads. */
@@ -1541,6 +1540,22 @@ static void tcg_out_shifti(TCGContext *s, int subopc, int reg, int count)
     }
 }
 
+/* Like SHR, but the caller masks away the top 'shift' bits. RORX can
+ * therefore read a distinct source without first copying it. */
+static void tcg_out_shri_masked(TCGContext *s, TCGType type, TCGReg dst,
+                                TCGReg src, unsigned shift)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (x64_jit_extra && have_bmi2 && dst != src && shift > 1) {
+        tcg_out_vex_modrm(s, OPC_RORX | rexw, dst, 0, src);
+        tcg_out8(s, shift);
+    } else {
+        tcg_out_mov(s, type, dst, src);
+        tcg_out_shifti(s, SHIFT_SHR | rexw, dst, shift);
+    }
+}
+
 static inline void tcg_out_bswap32(TCGContext *s, int reg)
 {
     tcg_out_opc(s, OPC_BSWAP + LOWREGMASK(reg), 0, reg, 0);
@@ -2629,15 +2644,7 @@ static void tcg_out_tlb_index(TCGContext *s, TCGReg entry, TCGReg addr, int ofs)
     int shift = TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS;
 
     QEMU_BUILD_BUG_ON(CPU_TLB_INDEX_ADDR_BITS > 32);
-    /* The mask discards the rotated bits. RORX saves a MOV at a cost
-     * of one extra byte only when both registers are low. */
-    if (x64_jit_extra && have_bmi2 && entry != addr && shift > 1) {
-        tcg_out_vex_modrm(s, OPC_RORX, entry, 0, addr);
-        tcg_out8(s, shift);
-    } else {
-        tcg_out_mov(s, TCG_TYPE_I32, entry, addr);
-        tcg_out_shifti(s, SHIFT_SHR, entry, shift);
-    }
+    tcg_out_shri_masked(s, TCG_TYPE_I32, entry, addr, shift);
     tcg_out_modrm_offset(s, OPC_AND_GvEv, entry, TCG_AREG0,
                          ofs + offsetof(CPUTLBDescFast, mask));
     tcg_out_modrm_offset(s, OPC_ADD_GvEv | rexw, entry, TCG_AREG0,
@@ -2889,8 +2896,7 @@ static void tcg_out_ldst_miss(TCGContext *s, TCGLabelQemuLdst *l,
 
 static void sinapis_out_page_index(TCGContext *s, TCGReg addr)
 {
-    tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_L0, addr);
-    tcg_out_shifti(s, SHIFT_SHR, TCG_REG_L0, 14);
+    tcg_out_shri_masked(s, TCG_TYPE_I32, TCG_REG_L0, addr, 14);
     tgen_arithi(s, ARITH_AND, TCG_REG_L0, 511, 0);
 }
 
@@ -2980,7 +2986,7 @@ static bool sinapis_out_shadow_access(TCGContext *s, TCGLabelQemuLdst *l,
 /* Both the normal fast path and a direct-map miss use the same alignment,
  * page-crossing and permission checks. Leave the entry in L0 on a hit. */
 static void tcg_out_tlb_cmp(TCGContext *s, TCGLabelQemuLdst *l, unsigned align,
-                            bool shadow_miss, bool bare_page)
+                            bool shadow_miss, bool window)
 {
     MemOpIdx oi = l->oi;
     TCGReg addr = l->addr_reg;
@@ -2992,7 +2998,8 @@ static void tcg_out_tlb_cmp(TCGContext *s, TCGLabelQemuLdst *l, unsigned align,
     TCGType ttype = TCG_TYPE_I32;
     int trexw = 0;
     unsigned mem_index = get_mmuidx(oi);
-    unsigned s_mask = bare_page ? 0 : (1 << s_bits) - 1;
+    /* A window checks its entire span separately, not just this access. */
+    unsigned s_mask = window ? 0 : (1 << s_bits) - 1;
     int fast_ofs = tlb_mask_table_ofs(s, mem_index);
 
     if (TCG_TARGET_REG_BITS == 64) {
@@ -3165,6 +3172,8 @@ static bool tcg_out_ldst_window(TCGContext *s, HostAddress *h,
         unsigned span = extract32(oi, 16, 12);
         unsigned align = h->aa.align;
         unsigned size = memop_size(get_memop(oi));
+        unsigned bias = (oi & X86_LDST_REVERSE) ? span - size : 0;
+        unsigned tag_align = 0;
 
         if (!more || s->reg_to_temp[entry] ||
             (!l->is_ld && s->reg_to_temp[scratch])) {
@@ -3172,21 +3181,33 @@ static bool tcg_out_ldst_window(TCGContext *s, HostAddress *h,
         }
         tcg_debug_assert(span >= size && span <= TARGET_PAGE_SIZE);
         s->reserved_regs |= regs;
-        tcg_out_tlb_cmp(s, l, 0, false, true);
+        /* When the window start has the same alignment as addr, fold
+         * the check into the normal tag mask. On a hit the low bits
+         * are zero, so XOR still recovers the full page offset. */
+        if (x64_jit_extra && align <= MO_128 &&
+            !(bias & ((1u << align) - 1))) {
+            tag_align = align;
+        }
+        tcg_out_tlb_cmp(s, l, tag_align, false, true);
         tcg_out_ldst_miss(s, l, 0, JCC_JNE);
 
-        /* XOR with the bare tag yields the page offset. Rotate any bad
-         * alignment bits to the top for a single unsigned range test. */
-        tgen_arithr(s, ARITH_XOR, scratch, addr);
-        if (oi & X86_LDST_REVERSE) {
-            tgen_arithi(s, ARITH_SUB, scratch, span - size, 0);
+        /* A forward span fitting in one aligned unit cannot cross a page.
+         * Otherwise test the unsigned offset, including reverse underflow.
+         * Rotate only alignment bits not checked by the tag. */
+        if (bias || span > (1u << tag_align) || !x64_jit_extra) {
+            unsigned rotate = align - tag_align;
+
+            tgen_arithr(s, ARITH_XOR, scratch, addr);
+            if (bias) {
+                tgen_arithi(s, ARITH_SUB, scratch, bias, 0);
+            }
+            if (rotate) {
+                tcg_out_shifti(s, SHIFT_ROR, scratch, rotate);
+            }
+            tgen_arithi(s, ARITH_CMP, scratch,
+                        (TARGET_PAGE_SIZE - span) >> rotate, 0);
+            tcg_out_ldst_miss(s, l, 1, JCC_JA);
         }
-        if (align) {
-            tcg_out_shifti(s, SHIFT_ROR, scratch, align);
-        }
-        tgen_arithi(s, ARITH_CMP, scratch,
-                    (TARGET_PAGE_SIZE - span) >> align, 0);
-        tcg_out_ldst_miss(s, l, 1, JCC_JA);
         h->index = l->is_ld ? entry : scratch;
         tcg_out_ld(s, TCG_TYPE_PTR, h->index, entry,
                    offsetof(CPUTLBEntry, addend));
@@ -4498,6 +4519,14 @@ static void tgen_extract(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
             tcg_out_ext16u(s, a0, a1);
             tcg_out_shifti(s, SHIFT_SHR, a0, 8);
         }
+        return;
+    } else if (TCG_TARGET_REG_BITS == 64 && len <= 32) {
+        /* A 32-bit rotation suffices for fields wholly in the low word.
+         * The final 32-bit operation also zero-extends an i64 result. */
+        TCGType width = ofs + len <= 32 ? TCG_TYPE_I32 : TCG_TYPE_I64;
+
+        tcg_out_shri_masked(s, width, a0, a1, ofs);
+        tgen_arithi(s, ARITH_AND, a0, MAKE_64BIT_MASK(0, len), 0);
         return;
     }
     g_assert_not_reached();
