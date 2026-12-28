@@ -105,6 +105,45 @@ static void check_sparse_plan(void)
     free(prev);
 }
 
+/* Independent byte sums, rather than box_row on both sides. Cover every
+ * SIMD tail, clipped final rows and unaligned inputs with different pitches. */
+static void check_box_rows(void)
+{
+    uint8_t src[4 * (4 * 129 + 31) + 16];
+    uint8_t actual[4 * 129 + 32], expected[sizeof(actual)];
+
+    for (unsigned scale = 2; scale <= 4; scale *= 2) {
+        for (unsigned ny = 1; ny <= scale; ++ny) {
+            for (unsigned w = 1; w <= 129; ++w) {
+                unsigned stride = 4 * w + next_value() % 32;
+                unsigned off = next_value() % 16;
+                for (size_t i = 0; i < sizeof(src); ++i) {
+                    src[i] = next_value() >> 24;
+                }
+                memset(actual, 0x5a, sizeof(actual));
+                memcpy(expected, actual, sizeof(actual));
+                for (unsigned x = 0; x < w; x += scale) {
+                    unsigned nx = w - x < scale ? w - x : scale;
+                    unsigned n = nx * ny;
+                    uint8_t *out = expected + off + (x / scale) * 4;
+                    for (unsigned c = 0; c < 3; ++c) {
+                        unsigned sum = 0;
+                        for (unsigned j = 0; j < ny; ++j) {
+                            for (unsigned i = 0; i < nx; ++i) {
+                                sum += src[off + j * stride + 4 * (x + i) + c];
+                            }
+                        }
+                        out[c] = (sum + n / 2) / n;
+                    }
+                    out[3] = 255;
+                }
+                box_row(actual + off, src + off, stride, w, ny, scale);
+                assert(!memcmp(actual, expected, sizeof(actual)));
+            }
+        }
+    }
+}
+
 /* Rotate three fallback slots through dense motion, static/alpha-only
  * repeats, a sparse change and a discarded publication. Stale slots get
  * no scratch buffer: the filter must write them directly. */
@@ -179,6 +218,8 @@ int main(void)
             check_fallback(scale, ny);
         }
     }
+    check_box_rows();
+    puts("PASS: 774 scaled rows vs byte sums, including clipped edges");
     puts("PASS: 126 fallback rows, slot rotation, static reuse and cancellation");
     check_sparse_plan();
     puts("PASS: 3630 direct bands, exact pixels, padding and bounds; 3 sparse boxes (9600 bytes)");

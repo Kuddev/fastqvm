@@ -195,7 +195,34 @@ static inline void store_average(uint8_t *dst, uint64_t avg)
     memcpy(dst, &v, 4);
 }
 
-#if !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
+#if !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+/* Widen before adding: averaging each axis separately would round twice.
+ * Each 64-bit half holds four 16-bit channel sums for a single output. */
+static inline __m128i sum_two_boxes(const uint8_t *row, size_t stride)
+{
+    const __m128i zero = _mm_setzero_si128();
+    __m128i a = _mm_loadu_si128((const __m128i *)row);
+    __m128i b = _mm_loadu_si128((const __m128i *)(row + stride));
+    __m128i lo = _mm_add_epi16(_mm_unpacklo_epi8(a, zero),
+                               _mm_unpacklo_epi8(b, zero));
+    __m128i hi = _mm_add_epi16(_mm_unpackhi_epi8(a, zero),
+                               _mm_unpackhi_epi8(b, zero));
+    return _mm_add_epi16(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+}
+
+static inline __m128i sum_box4_pairs(const uint8_t *row, size_t stride)
+{
+    /* Keep the even and odd columns separate until two boxes are ready. */
+    const __m128i zero = _mm_setzero_si128();
+    __m128i sum = zero;
+    for (unsigned j = 0; j < 4; j++) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(row + j * stride));
+        sum = _mm_add_epi16(sum, _mm_add_epi16(_mm_unpacklo_epi8(v, zero),
+                                               _mm_unpackhi_epi8(v, zero)));
+    }
+    return sum;
+}
+#elif !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
 /* Each 64-bit lane holds one widened BGRA pixel. Round only after both
  * dimensions have been summed, including for alternating odd samples. */
 static inline uint16x8_t sum_two_boxes(const uint8_t *row, size_t stride)
@@ -228,7 +255,18 @@ static inline void box_row(uint8_t *dst, const uint8_t *row, size_t stride,
 {
     unsigned x = 0;
     if (scale == 2 && ny == 2) {
-#if !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
+#if !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+        const __m128i alpha = _mm_set1_epi32((int)0xff000000u);
+        const __m128i bias = _mm_set1_epi16(2);
+        for (; x + 8 <= width; x += 8, dst += 16, row += 32) {
+            __m128i lo = sum_two_boxes(row, stride);
+            __m128i hi = sum_two_boxes(row + 16, stride);
+            lo = _mm_srli_epi16(_mm_add_epi16(lo, bias), 2);
+            hi = _mm_srli_epi16(_mm_add_epi16(hi, bias), 2);
+            __m128i avg = _mm_packus_epi16(lo, hi);
+            _mm_storeu_si128((__m128i *)dst, _mm_or_si128(avg, alpha));
+        }
+#elif !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
         const uint8x16_t alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u));
         for (; x + 8 <= width; x += 8, dst += 16, row += 32) {
             uint16x8_t lo = sum_two_boxes(row, stride);
@@ -243,7 +281,18 @@ static inline void box_row(uint8_t *dst, const uint8_t *row, size_t stride,
             store_average(dst, (sum + UINT64_C(0x200020002)) >> 2);
         }
     } else if (scale == 4 && ny == 4) {
-#if !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
+#if !defined(SINAPIS_SCALAR) && defined(__SSE2__)
+        const __m128i alpha = _mm_set1_epi32((int)0xff000000u);
+        const __m128i bias = _mm_set1_epi16(8);
+        for (; x + 8 <= width; x += 8, dst += 8, row += 32) {
+            __m128i a = sum_box4_pairs(row, stride);
+            __m128i b = sum_box4_pairs(row + 16, stride);
+            __m128i sum = _mm_add_epi16(_mm_unpacklo_epi64(a, b),
+                                        _mm_unpackhi_epi64(a, b));
+            __m128i avg = _mm_srli_epi16(_mm_add_epi16(sum, bias), 4);
+            _mm_storel_epi64((__m128i *)dst, _mm_or_si128(_mm_packus_epi16(avg, avg), alpha));
+        }
+#elif !defined(SINAPIS_SCALAR) && defined(__aarch64__) && defined(__ARM_NEON)
         const uint8x8_t alpha = vreinterpret_u8_u32(vdup_n_u32(0xff000000u));
         for (; x + 8 <= width; x += 8, dst += 8, row += 32) {
             uint16x8_t sum = vcombine_u16(sum_box4(row, stride), sum_box4(row + 16, stride));
